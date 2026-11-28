@@ -76,6 +76,25 @@ class ActivityTests(unittest.TestCase):
                     reader.query('SELECT 1', BASE, BASE, timeout=budget)
             run.assert_not_called()
 
+    def test_disk_rank_reads_boundary_and_data_in_one_read_only_snapshot(self):
+        source = "SELECT sum(disk_sample_count)\nFROM public.activity_process_stats(1, 2, 3600)"
+        completed = reader.subprocess.CompletedProcess([], 0, '{"samples": 3}', '')
+        with patch.object(reader.shutil, 'which', return_value='docker'), \
+             patch.object(reader, '_run_query', return_value=completed) as run:
+            for disk in (True, False):
+                sql = reader.rank_history_sql(source, disk=disk)
+                self.assertEqual(reader.query("SET statement_timeout=10000;\n"+sql, BASE, BASE), [{"samples": 3}])
+                command, script, timeout = run.call_args.args
+                self.assertEqual(timeout, 25)
+                self.assertIn("PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c lock_timeout=5000", command)
+                if disk:
+                    self.assertLess(script.index("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
+                                    script.index("AS disk_rank_tail_start"))
+                    self.assertLess(script.index("AS disk_rank_tail_start"), script.index(reader.DISK_TAIL_PARAM))
+                    self.assertIn("transaction_timestamp() - clock_timestamp()", script)
+                else:
+                    self.assertNotIn("AS disk_rank_tail_start", script)
+
     def test_process_timeout_has_bounded_cleanup_without_output_pipes(self):
         with patch.object(reader.subprocess, 'Popen') as popen:
             process = popen.return_value

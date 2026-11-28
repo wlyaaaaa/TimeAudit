@@ -64,6 +64,22 @@ SELECT json_build_object(
    'last_start',(SELECT max(start_time) FROM public.app_usage_logs)));
 """
 
+RANK_BOUNDS_SQL = """
+state AS (
+    SELECT :'after_utc'::timestamptz AS first, :'until_utc'::timestamptz AS last,
+           raw_since AS cutoff, CASE WHEN summaries_ready THEN summarized_until ELSE raw_since END AS covered
+    FROM public.activity_retention_state WHERE singleton
+), bounds AS (
+    SELECT *, date_trunc('hour', greatest(first, cutoff)) +
+           CASE WHEN greatest(first, cutoff) > date_trunc('hour', greatest(first, cutoff))
+           THEN interval '1 hour' ELSE interval '0' END AS full_from,
+           least(date_trunc('hour', last), covered) AS full_to
+    FROM state
+)
+"""
+RANK_TAIL_START = "CASE WHEN full_to > full_from THEN greatest(cutoff, full_to) ELSE cutoff END"
+DISK_TAIL_PARAM = ":'disk_rank_tail_start'::timestamptz"
+
 
 class ActivityQueryError(RuntimeError):
     def __init__(self, reason, stage, exc, *, message=None, **details):
@@ -142,11 +158,27 @@ def query(sql, after, until, *, timeout=25):
     try:
         # Recompute after Docker attachment, reserving time for psql to return the error.
         deadline = time.time() + timeout
+        reserve_ms = min(1000, int(timeout * 100))
         setup = (
             "SELECT set_config('statement_timeout', greatest(1, least("
             f"{statement_ms}, floor(({deadline:.6f} - extract(epoch FROM clock_timestamp())) * 1000)"
-            f" - {min(1000, int(timeout * 100))}))::text, false) AS ta_timeout \\gset\n"
+            f" - {reserve_ms}))::text, false) AS ta_timeout \\gset\n"
         )
+        if DISK_TAIL_PARAM in sql:
+            # Literal bounds let PostgreSQL plan parallel index scans. Read them in the
+            # same snapshot as the rollup and charge the lookup to the statement budget.
+            setup += f"""\\set QUIET 1
+BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
+WITH {RANK_BOUNDS_SQL}
+SELECT coalesce((SELECT cutoff FROM bounds), 'infinity') AS disk_rank_cutoff,
+       coalesce((SELECT least(last, full_from) FROM bounds WHERE full_to > full_from), '-infinity') AS disk_rank_head_end,
+       coalesce((SELECT {RANK_TAIL_START} FROM bounds), 'infinity') AS disk_rank_tail_start
+\\gset
+SELECT set_config('statement_timeout', greatest(1, least(
+    {statement_ms} + floor(extract(epoch FROM (transaction_timestamp() - clock_timestamp())) * 1000),
+    floor(({deadline:.6f} - extract(epoch FROM clock_timestamp())) * 1000) - {reserve_ms}))::text, true)
+    AS ta_timeout \\gset
+"""
         result = _run_query(command, setup + sql, timeout)
     except (subprocess.TimeoutExpired, OSError) as exc:
         message = f"Docker exec exceeded {exc.timeout}s" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
@@ -198,27 +230,25 @@ def rank_history_sql(sql, *, disk=False, network=False):
     active = DISK_ACTIVE if disk else NETWORK_ACTIVE if network else None
     active_filter = f' AND {active}' if active else ''
     # Same full hours and half-open raw intervals as activity_process_stats.
+    raw_source = "public.fact_process_activity a"
+    head_bounds = "timestamp >= cutoff AND timestamp < least(last, full_from) AND full_to > full_from"
+    tail_bound = RANK_TAIL_START
+    if disk:
+        head_bounds = "timestamp >= :'disk_rank_cutoff'::timestamptz AND timestamp < :'disk_rank_head_end'::timestamptz"
+        tail_bound = DISK_TAIL_PARAM
+    else:
+        raw_source += " CROSS JOIN bounds b"
     ranked = f"""FROM (
-WITH state AS (
-    SELECT :'after_utc'::timestamptz AS first, :'until_utc'::timestamptz AS last,
-           raw_since AS cutoff, CASE WHEN summaries_ready THEN summarized_until ELSE raw_since END AS covered
-    FROM public.activity_retention_state WHERE singleton
-), bounds AS (
-    SELECT *, date_trunc('hour', greatest(first, cutoff)) +
-           CASE WHEN greatest(first, cutoff) > date_trunc('hour', greatest(first, cutoff))
-           THEN interval '1 hour' ELSE interval '0' END AS full_from,
-           least(date_trunc('hour', last), covered) AS full_to
-    FROM state
-), raw AS (
+WITH {RANK_BOUNDS_SQL}, raw AS (
     SELECT process_key, {', '.join(aggregates)}
     FROM (
-        SELECT a.* FROM public.fact_process_activity a CROSS JOIN bounds b
-        WHERE timestamp >= :'after_utc'::timestamptz AND timestamp < :'until_utc'::timestamptz AND timestamp >= cutoff
-          AND timestamp < least(last, full_from) AND full_to > full_from{active_filter}
-        UNION ALL
-        SELECT a.* FROM public.fact_process_activity a CROSS JOIN bounds b
+        SELECT a.* FROM {raw_source}
         WHERE timestamp >= :'after_utc'::timestamptz AND timestamp < :'until_utc'::timestamptz
-          AND timestamp >= CASE WHEN full_to > full_from THEN greatest(cutoff, full_to) ELSE cutoff END{active_filter}
+          AND {head_bounds}{active_filter}
+        UNION ALL
+        SELECT a.* FROM {raw_source}
+        WHERE timestamp >= :'after_utc'::timestamptz AND timestamp < :'until_utc'::timestamptz
+          AND timestamp >= {tail_bound}{active_filter}
     ) samples GROUP BY process_key
 )
 SELECT {IDENTITY_SQL}, {projected} FROM raw a

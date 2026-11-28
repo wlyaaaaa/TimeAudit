@@ -16,6 +16,8 @@ python personal_activity_reader.py --after 2026-09-01T00:00:00+08:00 --until 202
 
 查询失败保留原原因码及 `diagnostic`。Docker 等待超时、执行失败和 psql 非零退出给出 `query_id`（PostgreSQL 的 `application_name`）、`statement_timeout_ms`；psql 非零退出还带 `sqlstate`、退出码、查询窗口及查询类别。语句超时返回的 SQLSTATE `57014` 可核实服务器取消。只有主机超时回执时，可按同一个 `query_id` 在 `pg_stat_activity.application_name` 查该查询的后台连接是否还存在。消息复用备份入口的凭据清理，不回传成功 stdout、原始行或 SQL 上下文。
 
+实况磁盘排行在同一个 PostgreSQL 只读快照内先取小时汇总边界，再把边界作为时间常量交给原排行查询，以便使用已有时间索引并行读明细。取边界的时间计入排行的原语句预算。
+
 Python 消费方调用 `read_activity(after_datetime, until_datetime, automation=[])`。入口在各查询及返回前调用现役 `C:\ProgramData\PCConfig\AuthorityHost\tools\personal_data_access.py` 的 `check_access('factor')`，只消费共享资料期；不弹验证、不另签期限，不提供跳过检查开关。`factor` 是旧业务分类名，不创建第二次验证。失败时由所属业务处理原精确原因。`query` 是内部数据库传输函数，业务消费方应使用 `read_activity`。
 
 可选 `--automation-context <JSON路径>` 提供已知自动操作区间数组，每项包含 `after_utc`、`until_utc` 与 `source_ref`。仅用于标注交集秒数，原始测量不被扣减或改写；没有该标注不证明是人操作。读取上下文文件也先消费同一资料检查。不要凭应用名称自动判断是谁操作。
