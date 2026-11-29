@@ -97,12 +97,12 @@ def _physical_adapters():
             mac = bytes(row.mac[:row.mac_length])
             adapters[(bytes(row.guid), mac)] = row.index
     prefixes = {index: set() for index in adapters.values()}
-    metrics = {
-        (row.index, row.family): row.metric
+    enabled = {
+        (row.index, row.family)
         for row in _ip_table(iphlp.GetIpInterfaceTable, _IpInterface, socket.AF_UNSPEC)
         if not row.disable_default_routes
     }
-    defaults = {}
+    versions = {}
     for route in _ip_table(iphlp.GetIpForwardTable2, _Route, socket.AF_UNSPEC):
         if route.index not in prefixes:
             continue
@@ -111,13 +111,10 @@ def _physical_adapters():
             if destination.is_global and not destination.is_multicast and _socket_address(bytes(route.next_hop)).is_unspecified:
                 prefixes[route.index].add(ip_network((destination, route.prefix), strict=False))
             continue
-        metric = metrics.get((route.index, route.destination[0] & 0xFFFF))
-        if metric is not None and route.metric != 0xFFFFFFFF:
-            candidate = (metric + route.metric, route.index)
-            defaults[destination.version] = min(defaults.get(destination.version, candidate), candidate)
-    versions = {}
-    for version, (_, index) in defaults.items():
-        versions.setdefault(index, set()).add(version)
+        family = route.destination[0] & 0xFFFF
+        if (route.index, family) in enabled and route.metric != 0xFFFFFFFF:
+            # Explicitly bound traffic can also use a higher-cost default route.
+            versions.setdefault(route.index, set()).add(destination.version)
     return {identity: (frozenset(versions[index]), frozenset(prefixes[index]))
             for identity, index in adapters.items() if index in versions}
 
