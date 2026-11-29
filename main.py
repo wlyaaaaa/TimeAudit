@@ -121,6 +121,7 @@ from hardware_worker import HardwareTelemetryWorker
 from context_worker import WindowStateTracker
 from activity_worker import ProcessActivityWorker
 from lifecycle_worker import ProcessLifecycleWorker
+from live_metrics import LiveMetrics
 from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat
 from process_activity_retention import maintain as maintain_activity_retention
 from telemetry_pending import PendingTelemetry
@@ -674,6 +675,11 @@ async def _run_collector():
     hardware_worker = HardwareTelemetryWorker()
     activity_worker = ProcessActivityWorker()
     lifecycle_worker = ProcessLifecycleWorker(global_pid_key_map)
+    try:
+        live_metrics = LiveMetrics()
+    except OSError as exc:
+        print(f"⚠️ 无法打开 TrafficMonitor 实时共享内存: {exc}")
+        live_metrics = None
 
     wall_anchor = time.time()   # 最近一次墙钟观测；每个潜在长等待后复核，避免漏掉本轮内睡眠
     loop = asyncio.get_running_loop()
@@ -868,6 +874,10 @@ async def _run_collector():
                 )
                 resume_detected_this_slot |= detected_after_hardware
                 if not detected_after_hardware:
+                    network_rates = ((None, None) if activity_resume_reset_pending
+                                     else activity_worker.sample_public_network())
+                    if live_metrics is not None:
+                        live_metrics.publish(network_rates, hw_data)
                     hardware_worker.stamp_sample(hw_data)
                     pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
@@ -954,6 +964,8 @@ async def _run_collector():
         await _cancel_and_reap_maintenance_task(maintenance_task)
         publisher.cancel()
         await asyncio.gather(publisher, return_exceptions=True)
+        if live_metrics is not None:
+            live_metrics.close()
         activity_worker.terminate()
         lifecycle_worker.terminate()
         hardware_worker.terminate()

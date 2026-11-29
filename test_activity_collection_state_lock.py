@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 import threading
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 from activity_worker import ProcessActivityWorker
@@ -13,9 +12,8 @@ class ActivityCollectionStateLockTest(unittest.TestCase):
         worker.collection_state_lock = threading.Lock()
         worker.cpu_time_cache = {"stale": object()}
         worker.io_delta_cache = {"stale": object()}
-        worker.last_net_bytes_sent = 0
-        worker.last_net_bytes_recv = 0
-        worker.last_net_time = 0.0
+        worker.cache_lock = threading.Lock()
+        worker.public_network = mock.Mock()
         return worker
 
     def test_resume_reset_waits_for_inflight_process_collection(self):
@@ -51,29 +49,26 @@ class ActivityCollectionStateLockTest(unittest.TestCase):
         collect_thread = threading.Thread(target=run_collection, daemon=True)
         reset_thread = threading.Thread(target=run_reset, daemon=True)
 
-        with mock.patch(
-            "activity_worker.psutil.net_io_counters",
-            return_value=SimpleNamespace(bytes_sent=10, bytes_recv=20),
-        ):
-            collect_thread.start()
-            self.assertTrue(collection_entered.wait(timeout=1.0))
-            self.assertFalse(worker.is_collection_state_idle())
+        collect_thread.start()
+        self.assertTrue(collection_entered.wait(timeout=1.0))
+        self.assertFalse(worker.is_collection_state_idle())
 
-            reset_thread.start()
-            self.assertTrue(reset_entered.wait(timeout=1.0))
-            self.assertFalse(
-                reset_finished.wait(timeout=0.05),
-                "resume reset must not mutate rate baselines mid-collection",
-            )
+        reset_thread.start()
+        self.assertTrue(reset_entered.wait(timeout=1.0))
+        self.assertFalse(
+            reset_finished.wait(timeout=0.05),
+            "resume reset must not mutate rate baselines mid-collection",
+        )
 
-            release_collection.set()
-            collect_thread.join(timeout=1.0)
-            reset_thread.join(timeout=1.0)
+        release_collection.set()
+        collect_thread.join(timeout=1.0)
+        reset_thread.join(timeout=1.0)
 
         self.assertFalse(collect_thread.is_alive())
         self.assertFalse(reset_thread.is_alive())
         self.assertEqual([], thread_errors)
         self.assertTrue(reset_finished.is_set())
+        worker.public_network.reset.assert_called_once_with()
         self.assertTrue(worker.is_collection_state_idle())
         self.assertEqual({}, worker.cpu_time_cache)
         self.assertEqual({}, worker.io_delta_cache)
