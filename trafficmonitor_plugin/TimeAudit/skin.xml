@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root>
+  <skin>
+    <text_color>2768139</text_color>
+    <font name="Microsoft YaHei UI" size="8" style="1"/>
+  </skin>
+  <plugin_map>
+    <ta_upload>timeaudit.upload</ta_upload>
+    <ta_download>timeaudit.download</ta_download>
+    <ta_latency>timeaudit.ping</ta_latency>
+    <ta_cpu_load>timeaudit.cpu</ta_cpu_load>
+    <ta_cpu_clock>timeaudit.cpu_clock</ta_cpu_clock>
+    <ta_cpu_power>timeaudit.cpu_power</ta_cpu_power>
+    <ta_gpu_clock>timeaudit.gpu_clock</ta_gpu_clock>
+    <ta_gpu_power>timeaudit.gpu_power</ta_gpu_power>
+    <ta_gpu_memory_clock>timeaudit.gpu_memory_clock</ta_gpu_memory_clock>
+    <ta_ram_load>timeaudit.memory</ta_ram_load>
+    <ta_cpu_temp>timeaudit.cpu_temp</ta_cpu_temp>
+    <ta_gpu_temp>timeaudit.gpu_temp</ta_gpu_temp>
+  </plugin_map>
+  <layout text_height="19" no_label="1">
+    <layout_s width="432" height="144">
+      <ta_upload x="14" y="21" width="96" align="0" show="1"/>
+      <ta_download x="121" y="21" width="89" align="0" show="1"/>
+      <ta_latency x="220" y="21" width="87" align="0" show="1"/>
+      <ta_cpu_load x="14" y="49" width="96" align="0" show="1"/>
+      <ta_cpu_clock x="121" y="49" width="89" align="0" show="1"/>
+      <ta_cpu_power x="220" y="49" width="87" align="0" show="1"/>
+      <ta_gpu_clock x="14" y="76" width="96" align="0" show="1"/>
+      <ta_gpu_power x="121" y="76" width="89" align="0" show="1"/>
+      <ta_gpu_memory_clock x="220" y="76" width="87" align="0" show="1"/>
+      <ta_ram_load x="14" y="104" width="96" align="0" show="1"/>
+      <ta_cpu_temp x="121" y="104" width="89" align="0" show="1"/>
+      <ta_gpu_temp x="220" y="104" width="87" align="0" show="1"/>
+    </layout_s>
+    <layout_l width="432" height="144">
+      <ta_upload x="14" y="21" width="96" align="0" show="1"/>
+      <ta_download x="121" y="21" width="89" align="0" show="1"/>
+      <ta_latency x="220" y="21" width="87" align="0" show="1"/>
+      <ta_cpu_load x="14" y="49" width="96" align="0" show="1"/>
+      <ta_cpu_clock x="121" y="49" width="89" align="0" show="1"/>
+      <ta_cpu_power x="220" y="49" width="87" align="0" show="1"/>
+      <ta_gpu_clock x="14" y="76" width="96" align="0" show="1"/>
+      <ta_gpu_power x="121" y="76" width="89" align="0" show="1"/>
+      <ta_gpu_memory_clock x="220" y="76" width="87" align="0" show="1"/>
+      <ta_ram_load x="14" y="104" width="96" align="0" show="1"/>
+      <ta_cpu_temp x="121" y="104" width="89" align="0" show="1"/>
+      <ta_gpu_temp x="220" y="104" width="87" align="0" show="1"/>
+    </layout_l>
+  </layout>
+  <preview width="432" height="144"><l x="0" y="0"/><s x="0" y="0"/></preview>
+</root>

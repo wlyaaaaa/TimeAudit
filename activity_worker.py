@@ -19,6 +19,7 @@ from lifecycle_worker import check_process_elevation, check_file_signature
 from hardware_worker import NVML_LOCK
 from process_activity_retention import advance_minutes, minute_floor
 from psutil_native_guard import IsolatedConnectionSampler
+from public_network import PublicNetworkSampler
 
 class UNICODE_STRING(ctypes.Structure):
     _fields_ = [
@@ -246,34 +247,30 @@ class ProcessActivityWorker:
         else:
             print("[⚠️ GPU 进程遥测] 未能从 DirectX 注册表识别 NVIDIA 独显，将周期性重试；在此之前不做适配器过滤。")
 
-        self.last_net_bytes_sent = 0
-        self.last_net_bytes_recv = 0
-        self.last_net_time = time.monotonic()
-        self.system_net_send_rate = 0.0
-        self.system_net_recv_rate = 0.0
+        self.public_network = PublicNetworkSampler()
+        self.system_net_rates_kib = (None, None)
         
         self._init_nvml()
         try_enable_debug_privilege()
         
-        self.bg_thread = threading.Thread(target=self._background_telemetry_loop, daemon=True)
+        self.bg_thread = threading.Thread(target=self._run_background_telemetry, daemon=True)
         self.bg_thread.start()
 
     def reset_on_resume(self):
-        """【Bug5 修复】系统睡眠唤醒后由主控调用：丢弃过期的每进程速率基线。否则唤醒后第一拍会把
-        "睡眠期间几乎为零的字节增量"除以巨大的时间差(网络速率用墙钟 time.time()、CPU/IO 用可能在睡眠
-        中暂停的 monotonic)，导致网络监控图表出现一次归零式断崖或 CPU/IO 虚高。清空增量缓存即令下一拍
-        重新锚定基线(期间仅一拍速率为 0，符合"睡眠期间确无活动"的事实)。这些缓存由进程采集 lane
-        独占更新；恢复重置与整拍采集通过 collection_state_lock 互斥。"""
+        """唤醒后丢弃睡眠前的 CPU、I/O 和公网速率基线。"""
         with self.collection_state_lock:
             self.cpu_time_cache.clear()
             self.io_delta_cache.clear()
-            try:
-                net_io = psutil.net_io_counters()
-                self.last_net_bytes_sent = net_io.bytes_sent
-                self.last_net_bytes_recv = net_io.bytes_recv
-                self.last_net_time = time.monotonic()
-            except Exception:
-                pass
+            self.public_network.reset()
+            with self.cache_lock:
+                self.system_net_rates_kib = (None, None)
+
+    def sample_public_network(self):
+        """Sample (upload, download) in bytes/s and update the legacy DB inputs."""
+        rates = self.public_network.sample()
+        with self.cache_lock:
+            self.system_net_rates_kib = tuple(rate / 1024.0 if rate is not None else None for rate in rates)
+        return rates
 
     def is_collection_state_idle(self):
         """Return immediately; never queue work behind a cancelled to_thread call."""
@@ -430,6 +427,12 @@ class ProcessActivityWorker:
             pass
         return hung
 
+    def _run_background_telemetry(self):
+        try:
+            self._background_telemetry_loop()
+        finally:
+            self.public_network.close()
+
     def _background_telemetry_loop(self):
         pdh = None
         pdh_query = wintypes.HANDLE()
@@ -480,29 +483,9 @@ class ProcessActivityWorker:
         except Exception:
             pdh_initialized = False
 
-        try:
-            net_io = psutil.net_io_counters()
-            self.last_net_bytes_sent = net_io.bytes_sent
-            self.last_net_bytes_recv = net_io.bytes_recv
-        except:
-            pass
-
         while not self.stop_event.is_set():
+            self.public_network.refresh()
             temp_net_conn = self.net_connection_sampler.snapshot()
-
-            try:
-                now_net_time = time.monotonic()
-                net_io = psutil.net_io_counters()
-                dt_net = max(0.001, now_net_time - self.last_net_time)
-                
-                self.system_net_send_rate = max(0.0, (net_io.bytes_sent - self.last_net_bytes_sent) / 1024.0 / dt_net)
-                self.system_net_recv_rate = max(0.0, (net_io.bytes_recv - self.last_net_bytes_recv) / 1024.0 / dt_net)
-                
-                self.last_net_bytes_sent = net_io.bytes_sent
-                self.last_net_bytes_recv = net_io.bytes_recv
-                self.last_net_time = now_net_time
-            except Exception:
-                pass
 
             temp_shared_vram = {}
             temp_pdh_dedicated_gb = {}
@@ -699,8 +682,7 @@ class ProcessActivityWorker:
             local_vram_map = dict(self.vram_map_cache)
             local_gpu_util_map = dict(self.gpu_util_map_cache)
             local_hung_pids = set(self.hung_pids_cache)
-            system_send_rate = self.system_net_send_rate
-            system_recv_rate = self.system_net_recv_rate
+            system_send_rate, system_recv_rate = self.system_net_rates_kib
 
         if not local_vram_map and self.nvml_initialized:
             with NVML_LOCK:
@@ -879,13 +861,9 @@ class ProcessActivityWorker:
             is_dead = pid in local_hung_pids
 
             net_conn_count, net_remote = local_net_cache.get(pid, (0, None))
-            if net_conn_count > 0 and total_active_connections > 0:
-                conn_ratio = float(net_conn_count) / float(total_active_connections)
-                proc_net_send_kb = float(system_send_rate * conn_ratio)
-                proc_net_recv_kb = float(system_recv_rate * conn_ratio)
-            else:
-                proc_net_send_kb = 0.0
-                proc_net_recv_kb = 0.0
+            conn_ratio = net_conn_count / total_active_connections if total_active_connections else 0.0
+            proc_net_send_kb = system_send_rate * conn_ratio if system_send_rate is not None else None
+            proc_net_recv_kb = system_recv_rate * conn_ratio if system_recv_rate is not None else None
 
             active_list.append({
                 "os_pid": pid, "create_time": create_time, "name": name,

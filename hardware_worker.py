@@ -294,6 +294,7 @@ class HardwareTelemetryWorker:
                     "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer",
                     "\\PhysicalDisk(_Total)\\Avg. Disk sec/Transfer"
                 ])
+                self.h_cpu_usage = add_first_working_counter([r"\Processor Information(_Total)\% Processor Time"], english=True)
                 self.h_disk_idle = add_first_working_counter([r"\PhysicalDisk(*)\% Idle Time"], english=True)
                 self.h_pagefile = add_first_working_counter([r"\Paging File(_Total)\% Usage"], english=True)
                 
@@ -1553,13 +1554,13 @@ class HardwareTelemetryWorker:
 
     def _background_pdh_loop(self):
         pdh_fail_count = 0
+        last_pdh_sample_at = None
         
         while not self.stop_event.is_set():
             cpu_percents = []
             cpu_total = None
             try:
                 cpu_percents = psutil.cpu_percent(interval=None, percpu=True) or []
-                cpu_total = sum(cpu_percents) / len(cpu_percents) if cpu_percents else None
             except Exception:
                 pass
 
@@ -1580,6 +1581,15 @@ class HardwareTelemetryWorker:
                             v = PdhValue()
                             res = ctypes.windll.pdh.PdhGetFormattedCounterValue(h, 0x00000200, ctypes.byref(type_val), ctypes.byref(v))
                             return v.value if res == 0 and v.status in (0, 1) and math.isfinite(v.value) else None
+
+                        # Current Windows Task Manager reports scheduler busy time.
+                        # Skip the short query warm-up and any discontinuous interval.
+                        collected_at = time.monotonic()
+                        if last_pdh_sample_at is not None and collected_at - last_pdh_sample_at <= 5.0:
+                            usage = get_val(self.h_cpu_usage)
+                            if usage is not None and 0.0 <= usage <= 100.0:
+                                cpu_total = usage
+                        last_pdh_sample_at = collected_at
 
                         base_freq = get_val(self.h_base_freq)
                         perf_ratio = get_val(self.h_perf_pct)
@@ -1610,6 +1620,8 @@ class HardwareTelemetryWorker:
                 except Exception:
                     pdh_fail_count += 1
 
+                if pdh_fail_count:
+                    last_pdh_sample_at = None
                 if pdh_fail_count >= 3:
                     print("[⚠️ 硬件探针] PDH 查询句柄连续失效，可能遭遇系统睡眠唤醒，正在尝试重建 PDH 观测引擎...")
                     try:
