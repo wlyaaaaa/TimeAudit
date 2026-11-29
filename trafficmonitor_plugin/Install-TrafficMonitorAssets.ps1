@@ -11,14 +11,9 @@ New-Item -ItemType Directory -Force -Path $plugin, $skin, $ConfigDirectory | Out
 Expand-Archive -LiteralPath "$PSScriptRoot\TimeAudit-x64.zip" -DestinationPath $plugin -Force
 Copy-Item -LiteralPath "$source\skin.xml" -Destination $skin -Force
 
-Add-Type -AssemblyName System.Drawing
-$image = [Drawing.Image]::FromFile("$source\skin-A-v2.png")
-try {
-    $thumbnail = [Drawing.Bitmap]::new($image, 864, 288)
-    try { $thumbnail.Save("$skin\background.png", [Drawing.Imaging.ImageFormat]::Png) }
-    finally { $thumbnail.Dispose() }
-} finally { $image.Dispose() }
-Copy-Item -LiteralPath "$skin\background.png" -Destination "$skin\background_l.png" -Force
+foreach ($background in 'background.png', 'background_l.png') {
+    Copy-Item -LiteralPath "$source\skin-A-v4-transparent.png" -Destination "$skin\$background" -Force
+}
 
 $configPath = Join-Path $ConfigDirectory 'config.ini'
 $encoding = [Text.UTF8Encoding]::new($false)

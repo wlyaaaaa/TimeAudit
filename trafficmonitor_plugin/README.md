@@ -21,4 +21,4 @@ Compress-Archive -Path "$sdk\TimeAudit.dll", "$sdk\TrafficMonitor-LICENSE" -Dest
 pwsh -NoProfile -File .\Install-TrafficMonitorAssets.ps1 -InstallDirectory E:\Software\TrafficMonitor -ConfigDirectory "$env:APPDATA\TrafficMonitor"
 ```
 
-更换背景时替换两张 PNG，调整文字位置时修改 `skin.xml` 中的 `layout_s` 和 `layout_l`，重启生效。
+恢复脚本将透明 PNG 原样用于两种窗口布局，TrafficMonitor 按窗口尺寸缩放并保留圆角外的透明区域。更换背景时更新皮肤目录的原图与安装脚本的来源，调整文字位置时修改 `skin.xml` 中的 `layout_s` 和 `layout_l`，重装并重启生效。
