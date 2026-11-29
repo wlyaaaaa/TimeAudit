@@ -1,10 +1,34 @@
 from ipaddress import ip_address, ip_network
+import socket
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
-from public_network import _ETHERNET, _SNAP_LENGTH, _public_size
+from public_network import _ETHERNET, _SNAP_LENGTH, _Route, _physical_adapters, _public_size
 
 
 class PublicNetworkTest(unittest.TestCase):
+    def test_physical_default_outlets_are_rediscovered_after_switch(self):
+        adapters = [
+            SimpleNamespace(index=index, flags=physical, status=(1,), guid=bytes([index]) * 16,
+                            mac_length=6, mac=bytes([index]) * 6)
+            for index, physical in ((19, 1), (11, 1), (34, 0))
+        ]
+        interfaces = [SimpleNamespace(index=adapter.index, family=socket.AF_INET, disable_default_routes=False)
+                      for adapter in adapters]
+        for active, expected in (((19, 34), {19}), ((19, 11, 34), {19, 11}), ((11, 34), {11})):
+            routes = []
+            for index in active:
+                route = _Route()
+                route.index = index
+                route.destination[0] = socket.AF_INET
+                route.metric = index
+                routes.append(route)
+            with self.subTest(active=active), patch("public_network._ip_table", side_effect=(adapters, interfaces, routes)):
+                outlets = _physical_adapters()
+                self.assertEqual({guid[0] for guid, _ in outlets}, expected)
+                self.assertTrue(all(versions == {4} for versions, _ in outlets.values()))
+
     def test_uses_remote_endpoint_and_excludes_lan(self):
         lan = (ip_network("2001:4860:1234::/64"),)
         for source, destination, sending, expected in (
