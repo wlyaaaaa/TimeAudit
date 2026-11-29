@@ -1,33 +1,24 @@
 from ipaddress import ip_address, ip_network
-import socket
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from public_network import _ETHERNET, _SNAP_LENGTH, _Route, _physical_adapters, _public_size
+from public_network import _ETHERNET, _SNAP_LENGTH, _physical_adapters, _public_size
 
 
 class PublicNetworkTest(unittest.TestCase):
-    def test_physical_default_outlets_are_rediscovered_after_switch(self):
-        adapters = [
-            SimpleNamespace(index=index, flags=physical, status=(1,), guid=bytes([index]) * 16,
+    def test_online_physical_adapters_are_rediscovered(self):
+        wired, wireless, virtual = [
+            SimpleNamespace(index=index, flags=hardware, status=(1,), guid=bytes([index]) * 16,
                             mac_length=6, mac=bytes([index]) * 6)
-            for index, physical in ((19, 1), (11, 1), (34, 0))
+            for index, hardware in ((19, 1), (11, 1), (34, 0))
         ]
-        interfaces = [SimpleNamespace(index=adapter.index, family=socket.AF_INET, disable_default_routes=False)
-                      for adapter in adapters]
-        for active, expected in (((19, 34), {19}), ((19, 11, 34), {19, 11}), ((11, 34), {11})):
-            routes = []
-            for index in active:
-                route = _Route()
-                route.index = index
-                route.destination[0] = socket.AF_INET
-                route.metric = index
-                routes.append(route)
-            with self.subTest(active=active), patch("public_network._ip_table", side_effect=(adapters, interfaces, routes)):
-                outlets = _physical_adapters()
-                self.assertEqual({guid[0] for guid, _ in outlets}, expected)
-                self.assertTrue(all(versions == {4} for versions, _ in outlets.values()))
+        for wired_up, wireless_up, expected in ((True, False, {19}), (True, True, {19, 11}), (False, True, {11})):
+            wired.status = (1 if wired_up else 2,)
+            wireless.status = (1 if wireless_up else 2,)
+            with self.subTest(expected=expected), patch("public_network._ip_table", side_effect=((wired, wireless, virtual), ())):
+                # No route-table rows are needed to discover either physical outlet.
+                self.assertEqual({guid[0] for guid, _ in _physical_adapters()}, expected)
 
     def test_uses_remote_endpoint_and_excludes_lan(self):
         lan = (ip_network("2001:4860:1234::/64"),)
@@ -47,11 +38,9 @@ class PublicNetworkTest(unittest.TestCase):
             else:
                 frame = bytes(12) + b"\x86\xdd\x60\x00\x00\x00\x05\xb4\x06\x40" + left.packed + right.packed
             with self.subTest(peer=destination if sending else source):
-                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, (4, 6), lan), expected)
-                other_version = (6,) if left.version == 4 else (4,)
-                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, other_version, lan), 0)
+                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, lan), expected)
 
     def test_offloaded_ipv4_uses_observed_length_or_marks_clipping(self):
         frame = bytes(12) + b"\x08\x00\x45" + bytes(15) + ip_address("1.1.1.1").packed
-        self.assertEqual(_public_size(_ETHERNET, frame, 4014, True, (4,), ()), 4000)
-        self.assertIsNone(_public_size(_ETHERNET, frame, _SNAP_LENGTH, True, (4,), ()))
+        self.assertEqual(_public_size(_ETHERNET, frame, 4014, True, ()), 4000)
+        self.assertIsNone(_public_size(_ETHERNET, frame, _SNAP_LENGTH, True, ()))
