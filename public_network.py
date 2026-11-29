@@ -54,19 +54,12 @@ class _Interface(ct.Structure):  # MIB_IF_ROW2
     ]
 
 
-class _IpInterface(ct.Structure):  # MIB_IPINTERFACE_ROW, including 8-byte alignment.
-    _fields_ = [
-        ("family", _U16), ("luid", _U64), ("index", _U32), ("before_metric", _U8 * 128),
-        ("metric", _U32), ("after_metric", _U8 * 14), ("disable_default_routes", _U8),
-    ]
-
-
 class _Route(ct.Structure):  # MIB_IPFORWARD_ROW2
     _fields_ = [
         ("luid", _U64), ("index", _U32),
         ("destination", _U32 * 7), ("prefix", _U8),  # SOCKADDR_INET, prefix bits.
         ("next_hop", _U32 * 7), ("site_prefix", _U8),
-        ("lifetimes", _U32 * 2), ("metric", _U32), ("protocol", _U32), ("flags", _U8 * 4),
+        ("lifetimes_metric_protocol", _U32 * 4), ("flags", _U8 * 4),
         ("age", _U32), ("origin", _U32),
     ]
 
@@ -90,6 +83,7 @@ def _socket_address(raw):
 
 
 def _physical_adapters():
+    """Discover online hardware interfaces and their on-link public prefixes."""
     iphlp = ct.windll.iphlpapi
     adapters = {}
     for row in _ip_table(iphlp.GetIfTable2, _Interface):
@@ -97,26 +91,12 @@ def _physical_adapters():
             mac = bytes(row.mac[:row.mac_length])
             adapters[(bytes(row.guid), mac)] = row.index
     prefixes = {index: set() for index in adapters.values()}
-    enabled = {
-        (row.index, row.family)
-        for row in _ip_table(iphlp.GetIpInterfaceTable, _IpInterface, socket.AF_UNSPEC)
-        if not row.disable_default_routes
-    }
-    versions = {}
     for route in _ip_table(iphlp.GetIpForwardTable2, _Route, socket.AF_UNSPEC):
-        if route.index not in prefixes:
-            continue
-        destination = _socket_address(bytes(route.destination))
-        if route.prefix:
-            if destination.is_global and not destination.is_multicast and _socket_address(bytes(route.next_hop)).is_unspecified:
+        if route.index in prefixes and route.prefix and _socket_address(bytes(route.next_hop)).is_unspecified:
+            destination = _socket_address(bytes(route.destination))
+            if destination.is_global and not destination.is_multicast:
                 prefixes[route.index].add(ip_network((destination, route.prefix), strict=False))
-            continue
-        family = route.destination[0] & 0xFFFF
-        if (route.index, family) in enabled and route.metric != 0xFFFFFFFF:
-            # Explicitly bound traffic can also use a higher-cost default route.
-            versions.setdefault(route.index, set()).add(destination.version)
-    return {identity: (frozenset(versions[index]), frozenset(prefixes[index]))
-            for identity, index in adapters.items() if index in versions}
+    return {identity: frozenset(prefixes[index]) for identity, index in adapters.items()}
 
 
 @lru_cache(maxsize=2048)
@@ -147,17 +127,17 @@ def _ip_packet(frame_type, header):
     return b"", 0
 
 
-def _public_size(frame_type, header, captured, sending, versions, on_link):
+def _public_size(frame_type, header, captured, sending, on_link):
     """Return IP bytes, or None if a classified public frame's length was truncated."""
     packet, offset = _ip_packet(frame_type, header)
     if not packet:
         return 0
     version = packet[0] >> 4
-    if version == 4 and version in versions and len(packet) >= 20:
+    if version == 4 and len(packet) >= 20:
         peer = packet[16:20] if sending else packet[12:16]
         ip_size = int.from_bytes(packet[2:4], "big")
         min_size = 20
-    elif version == 6 and version in versions and len(packet) >= 40:
+    elif version == 6 and len(packet) >= 40:
         peer = packet[24:40] if sending else packet[8:24]
         ip_size = int.from_bytes(packet[4:6], "big") + 40
         min_size = 40
@@ -226,17 +206,15 @@ class PublicNetworkSampler:
                 return
             self.close()
             self._adapters = adapters
-            if not adapters:
-                raise OSError("no active physical default route")
             self._dll = ct.WinDLL("pktmonapi.dll")
             pp = ct.POINTER(_P)
             self._call("Initialize", [_U32, _P, pp], 0x10000, None, ct.byref(self._driver))
             self._call("CreateLiveSession", [_P, wintypes.LPCWSTR, pp],
                        self._driver, "TimeAudit Public Network", ct.byref(self._session))
             networks = {}
-            for source, scope in self._sources(adapters):
+            for source, prefixes in self._sources(adapters):
                 self._call("AddSingleDataSourceToSession", [_P, ct.POINTER(_Source)], self._session, source)
-                networks[source.contents.id] = networks[source.contents.secondary] = scope
+                networks[source.contents.id] = networks[source.contents.secondary] = prefixes
             if not networks:
                 raise OSError("no Packet Monitor physical interfaces")
             self._networks = networks
@@ -281,7 +259,7 @@ class PublicNetworkSampler:
         if direction not in (_RX, _TX) or dropped or networks is None or kind not in (_ETHERNET, _WIFI, _IP):
             return
         header = ct.string_at(raw.data + raw.packet, min(raw.length, 84))
-        size = _public_size(kind, header, raw.length, direction == _TX, *networks)
+        size = _public_size(kind, header, raw.length, direction == _TX, networks)
         if size is None:
             with self._lock:
                 self._totals[2] += 1
