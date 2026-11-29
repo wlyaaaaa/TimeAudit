@@ -23,9 +23,11 @@ class PublicNetworkTest(unittest.TestCase):
             else:
                 frame = bytes(12) + b"\x86\xdd\x60\x00\x00\x00\x05\xb4\x06\x40" + left.packed + right.packed
             with self.subTest(peer=destination if sending else source):
-                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, lan), expected)
+                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, (4, 6), lan), expected)
+                other_version = (6,) if left.version == 4 else (4,)
+                self.assertEqual(_public_size(_ETHERNET, frame, 1514, sending, other_version, lan), 0)
 
     def test_offloaded_ipv4_uses_observed_length_or_marks_clipping(self):
         frame = bytes(12) + b"\x08\x00\x45" + bytes(15) + ip_address("1.1.1.1").packed
-        self.assertEqual(_public_size(_ETHERNET, frame, 4014, True, ()), 4000)
-        self.assertIsNone(_public_size(_ETHERNET, frame, _SNAP_LENGTH, True, ()))
+        self.assertEqual(_public_size(_ETHERNET, frame, 4014, True, (4,), ()), 4000)
+        self.assertIsNone(_public_size(_ETHERNET, frame, _SNAP_LENGTH, True, (4,), ()))
