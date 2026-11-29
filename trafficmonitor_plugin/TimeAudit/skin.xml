@@ -2,7 +2,7 @@
 <root>
   <skin>
     <text_color>2768139</text_color>
-    <font name="Microsoft YaHei UI" size="8" style="1"/>
+    <font name="Microsoft YaHei UI" size="9" style="1"/>
   </skin>
   <plugin_map>
     <ta_upload>timeaudit.upload</ta_upload>

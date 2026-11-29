@@ -101,8 +101,9 @@ public:
             return Format(L"%ls%.0f%%", value);
         case CpuClock:
         case GpuClock:
-        case GpuMemoryClock:
             return Format(L"%ls%.2f GHz", value / 1e3);
+        case GpuMemoryClock:
+            return Format(L"%ls%.1f GHz", value / 1e3);
         case CpuPower:
         case GpuPower:
             return Format(L"%ls%.0f W", value);
@@ -140,7 +141,7 @@ constinit Row rows[] = {
     {L"timeaudit.cpu_power", L"CPU 功耗", L"", L"200 W", CpuPower},
     {L"timeaudit.gpu_clock", L"显卡频率", L"显卡 ", L"显卡 2.80 GHz", GpuClock},
     {L"timeaudit.gpu_power", L"显卡功耗", L"", L"400 W", GpuPower},
-    {L"timeaudit.gpu_memory_clock", L"显存频率", L"显存 ", L"显存 14.00 GHz", GpuMemoryClock},
+    {L"timeaudit.gpu_memory_clock", L"显存频率", L"显存 ", L"显存 14.0 GHz", GpuMemoryClock},
     {L"timeaudit.memory", L"内存占用", L"内存 ", L"内存 100%", Memory},
     {L"timeaudit.cpu_temp", L"CPU 温度", L"CPU ", L"CPU 100°C", CpuTemperature},
     {L"timeaudit.gpu_temp", L"显卡温度", L"显卡 ", L"显卡 100°C", GpuTemperature},
