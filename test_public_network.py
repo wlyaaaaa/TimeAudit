@@ -42,5 +42,5 @@ class PublicNetworkTest(unittest.TestCase):
 
     def test_offloaded_ipv4_uses_observed_length_or_marks_clipping(self):
         frame = bytes(12) + b"\x08\x00\x45" + bytes(15) + ip_address("1.1.1.1").packed
-        self.assertEqual(_public_size(_ETHERNET, frame, 4014, True, ()), 4000)
+        self.assertEqual(_public_size(_ETHERNET, frame, 114, True, ()), 100)
         self.assertIsNone(_public_size(_ETHERNET, frame, _SNAP_LENGTH, True, ()))

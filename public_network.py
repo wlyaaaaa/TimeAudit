@@ -11,7 +11,7 @@ from threading import Lock
 from time import monotonic
 
 _P, _U32, _U16, _U8, _U64 = ct.c_void_p, ct.c_uint32, ct.c_uint16, ct.c_uint8, ct.c_uint64
-_SNAP_LENGTH = 9000
+_SNAP_LENGTH = 128  # IP headers supply the length without filling the ring with payloads.
 _RX, _TX = 3, 4
 _ETHERNET, _WIFI, _IP = 1, 2, 3
 _METADATA = struct.Struct("<4H4xI")  # From DirectionName through DropReason.
