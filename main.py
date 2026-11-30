@@ -122,7 +122,7 @@ from context_worker import WindowStateTracker
 from activity_worker import ProcessActivityWorker
 from lifecycle_worker import ProcessLifecycleWorker
 from live_metrics import LiveMetrics
-from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat
+from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat, write_telemetry_result
 from process_activity_retention import maintain as maintain_activity_retention
 from telemetry_pending import PendingTelemetry
 
@@ -572,11 +572,12 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
     writers = {"hardware": hardware.write_to_db, "activity": activity.write_batch_to_db}
     fresh_for = {"hardware": 15.0, "activity": ACTIVITY_HEALTH_MAX_AGE_SEC}
     initial_registration = None
-    last_connection_error = None
+    last_connection_error = last_failure = None
     next_backfill_heartbeat = 0.0
     try:
         while True:
             pool = None
+            stage, backfill = "connect", False
             try:
                 pool = await asyncpg.create_pool(
                     dsn=local_dsn(), min_size=1, max_size=12,
@@ -592,6 +593,7 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                 next_context = 0.0
                 while True:
                     if loop.time() >= next_context:
+                        stage, backfill = "context", False
                         next_context = loop.time() + TELEMETRY_INTERVAL_SEC
                         try:
                             if await _await_database_step(
@@ -606,7 +608,9 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         pending.allow_direct()
                         await asyncio.sleep(0.25)
                         continue
+                    stage, backfill = "pending_read", not isinstance(pending.pending[0], tuple)
                     kind, sample_at, rows = pending.first()
+                    stage, backfill = kind, time.time() - sample_at.timestamp() > fresh_for[kind]
                     try:
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
                     except asyncpg.CheckViolationError as exc:
@@ -616,8 +620,9 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
                     pending.acknowledge()
                     if last_connection_error is not None:
+                        write_telemetry_result(*last_connection_error, failed=last_failure)
                         print("[数据库] 已恢复写入，按时间补回本机待写样本。")
-                        last_connection_error = None
+                        last_connection_error = last_failure = None
                     age = time.time() - sample_at.timestamp()
                     if 0 <= age <= fresh_for[kind]:
                         progress[kind] = loop.time()
@@ -626,9 +631,11 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         next_backfill_heartbeat = loop.time() + 10.0
             except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, RuntimeError, asyncio.TimeoutError) as exc:
                 reason = type(exc).__name__
-                if reason != last_connection_error:
+                failure = (stage, reason, backfill)
+                if failure != last_connection_error:
+                    last_failure = write_telemetry_result(*failure)
                     print(f"[数据库] 待补写暂缓 ({reason})，本机继续采集。")
-                last_connection_error = reason
+                last_connection_error = failure
             finally:
                 try:
                     pending.defer()

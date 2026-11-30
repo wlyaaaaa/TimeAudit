@@ -643,7 +643,7 @@ return
 }
 
 function Write-WatchdogOutcome {
-    param([string]$State,[object]$Components,[string]$Reason='')
+    param([string]$State,[object]$Components,[string]$Reason='',[object]$Grafana)
     if ($State -ne 'healthy') {
         $names = @($Components | Where-Object { $_ -cmatch '^[a-z][a-z_]{0,40}$' }) -join ','
         Log ('watchdog health: started={0:o} status={1} reason={2} components={3}' -f $watchdogStartedAt, $State, $Reason, $names)
@@ -654,6 +654,8 @@ function Write-WatchdogOutcome {
         status=$State; reason=$Reason; degraded_components=@($Components)
     }
     $target=Join-Path $PSScriptRoot 'log\watchdog_outcome.json'
+    if ($Grafana) { $payload.grafana = @{at=$payload.checked_at_utc; status=$Grafana.status; reason=$Grafana.reason} }
+    elseif (Test-Path -LiteralPath $target) { $payload.grafana = (Get-Content -LiteralPath $target -Raw | ConvertFrom-Json).grafana }
     $temporary=$target+'.'+$PID+'.tmp'
     try {
         [IO.File]::WriteAllText($temporary,($payload|ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
@@ -682,7 +684,7 @@ function Confirm-WatchdogHealth {
         $health=$text|ConvertFrom-Json
         if($health.schema -ne 'timeaudit.runtime-health.v1' -or $health.status -notin @('healthy','degraded')){throw 'health_contract_invalid'}
         $failureReason = 'health_receipt_write_failed'
-        Write-WatchdogOutcome $health.status $health.degraded_components
+        Write-WatchdogOutcome $health.status $health.degraded_components -Grafana $health.components.grafana
         return $health.status -eq 'healthy'
     }catch{
         Write-WatchdogOutcome 'unavailable' @() $failureReason
