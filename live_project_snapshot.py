@@ -9,6 +9,7 @@ import sys
 import time
 from urllib.parse import quote
 
+from automatic_results_lane3 import automatic_results
 from personal_activity_reader import parse_utc, seconds
 
 ROOT = Path(__file__).resolve().parent
@@ -138,6 +139,7 @@ def publish_available_core(snapshot, config, output):
             previous = {}
         current = dict(previous, v=snapshot["v"], scope=snapshot["scope"], at=dt.datetime.now(dt.timezone.utc).isoformat())
         current.setdefault("artifacts", [])
+        current["automatic_results"] = snapshot["automatic_results"]
         for group in ("metrics", "times", "scopes", "event_times"):
             saved = previous.get(group)
             current[group] = dict(saved if isinstance(saved, dict) else {}, **snapshot[group])
@@ -195,6 +197,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 previous.get("size", {}).get(k) == snapshot["size"][k] for k in ("docs_chars", "code_lines")):
             snapshot = previous
     else:
+        snapshot["automatic_results"] = automatic_results()
         snapshot["event_times"] = {}
         deadline = time.monotonic()+26  # Keep time for publishing within the watchdog's 35-second cap.
         def budget(maximum, minimum):

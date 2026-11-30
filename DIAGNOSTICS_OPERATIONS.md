@@ -295,3 +295,6 @@ Tests: project pytest regressions; native `test_timeaudit_state.ahk`; PCConfig
 `timeaudit_anomaly_increment.test.ps1`; .agents
 `Test-TimeAuditDiagnosticsSkill.ps1`. Use an E-drive task temporary directory
 and leave production dependencies unchanged when installing test-only packages.
+## 实况自动运行结果
+
+现有项目快照各版的 `automatic_results` 输出 21–24：数据库提交、CSV 入库、Grafana 自检、待写样本补入。数据库发布流程另保留最近失败阶段和时刻（`log/*_failure_lane3.json`）；既有成功心跳仍用于判最近写成。CSV 复用原入库结果及待入份数，Grafana 复用守护 `watchdog_outcome.json` 的实际自检，其他自检中断时保留原 Grafana 结果时刻。Grafana 给服务结果，逐张看板没有出图回执。

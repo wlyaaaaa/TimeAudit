@@ -59,6 +59,15 @@ def write_lifecycle_health(reason, path=LIFECYCLE_HEALTH_FILE):
     }))
 
 
+def write_telemetry_result(stage, reason, backfill, log=HEARTBEAT_FILE.parent, *, failed=None):
+    at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    result = (dict(failed, state="recovered", recovered_at=at) if failed
+              else dict(state="error", detail=f"{stage}:{reason}", at=at))
+    for name in ("telemetry", "telemetry_backfill") if backfill else ("telemetry",):
+        _write_health_file(log / f"{name}_failure_lane3.json", json.dumps(result))
+    return result
+
+
 def _write_health_file(path, content):
     target = Path(path)
     temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
