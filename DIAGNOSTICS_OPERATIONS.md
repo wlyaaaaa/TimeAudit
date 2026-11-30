@@ -33,7 +33,10 @@ read. The native reader aggregates inside Windows PowerShell before returning
 JSON, so compatibility-remoting object conversion cannot corrupt interpretation.
 
 The GUI status entry, AI health entry and watchdog acceptance use the same
-health provider. `--core-only` deliberately excludes backup/blackbox/previous
+health provider. The watchdog launches its bounded health probe at Normal
+priority when the launcher is running at a lower priority. This keeps the
+probe from inheriting the scheduled task's background priority under CPU load.
+`--core-only` deliberately excludes backup/blackbox/previous
 watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish
 successful activity persistence. The last watchdog outcome is separate evidence.
@@ -97,6 +100,14 @@ orderly shutdown saves unconfirmed samples as well. Up to four samples still
 waiting in memory can be lost if the process is forcibly stopped. A database
 step that hangs, including transaction cleanup, triggers a reconnect after 15
 seconds.
+
+The collector uses Normal Windows priority for scanning processes, writing
+the pending queue, and publishing to the database. Only the synchronous live
+sample and the sensor reader threads for PDH, LibreHardwareMonitor, and ping
+run one thread priority level higher. The LibreHardwareMonitor provider runs
+at Normal so it can answer its local HTTP requests under CPU load. Partition
+warmup still runs on schedule. Retention and summary work wait in the existing
+maintenance task while the latest CPU sample is at or above 95%.
 
 During a continuous outage the collector can save up to 4,800 records per hour
 at the normal cadence. Each activity record contains all rows from its snapshot,

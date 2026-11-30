@@ -23,6 +23,7 @@ from collections import defaultdict
 import psutil
 import pynvml
 import atexit
+from live_metrics import realtime_thread_priority
 
 NVML_PCIE_UTIL_TX_BYTES = 0
 NVML_PCIE_UTIL_RX_BYTES = 1
@@ -307,6 +308,7 @@ class HardwareTelemetryWorker:
             self.pdh_query = None
 
     def _start_native_socket_network_stream(self):
+        @realtime_thread_priority()
         def network_sensor_thread():
             target_hosts = ["114.114.114.114", "8.8.8.8", "1.1.1.1"]
             host_index = 0
@@ -1399,6 +1401,7 @@ class HardwareTelemetryWorker:
             source = "lhm"
         return source, result
 
+    @realtime_thread_priority()
     def _background_lhm_loop(self):
         """通过 LibreHardwareMonitor 内置 Web 服务(/data.json)采集 NVML/PDH 无法可靠提供的真实硬件量：
         CPU Vcore、CPU 封装温度(Tctl/Tdie)与功率，以及 NVIDIA GPU Core Load、温度、功耗、电压与热点。
@@ -1552,6 +1555,7 @@ class HardwareTelemetryWorker:
                 self.gpu_handle = None
         return res
 
+    @realtime_thread_priority()
     def _background_pdh_loop(self):
         pdh_fail_count = 0
         last_pdh_sample_at = None
