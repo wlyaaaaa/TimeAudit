@@ -36,6 +36,8 @@ The GUI status entry, AI health entry and watchdog acceptance use the same
 health provider. The watchdog launches its bounded health probe at Normal
 priority when the launcher is running at a lower priority. This keeps the
 probe from inheriting the scheduled task's background priority under CPU load.
+Full health runs the blackbox's coverage-only read in native Windows PowerShell
+to keep the six-second probe usable under CPU load.
 `--core-only` deliberately excludes backup/blackbox/previous
 watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish
