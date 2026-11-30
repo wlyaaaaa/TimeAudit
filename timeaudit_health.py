@@ -5,6 +5,7 @@ import concurrent.futures
 import datetime as dt
 import json
 import math
+import os
 import re
 import math
 import re
@@ -268,8 +269,9 @@ def _archive_backup_health(directory: Path) -> dict:
 
 def blackbox_health() -> dict:
     """Ask the owning reader for closed-log bounds, without sampling payloads."""
-    executable = shutil.which("pwsh.exe") or r"C:\Program Files\PowerShell\7\pwsh.exe"
-    value = _run([executable, "-NoProfile", "-NonInteractive", "-File", r"E:\PCConfig\tools\Get-MemoryFreezeEvidence.ps1", "-CoverageOnly", "-Json"], timeout=6)
+    # The same coverage read finished faster in Windows PowerShell under load.
+    executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    value = _run([str(executable), "-NoProfile", "-NonInteractive", "-File", r"E:\PCConfig\tools\Get-MemoryFreezeEvidence.ps1", "-CoverageOnly", "-Json"], timeout=6)
     try:
         if not isinstance(value, dict) or value.get("schema") != "pcconfig.memory-freeze-evidence.v1" or value.get("owner_ref") != "pcconfig:memory-freeze-diagnostics":
             raise ValueError()
