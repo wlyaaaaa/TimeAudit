@@ -1,12 +1,15 @@
-"""One Windows shared-memory snapshot for the TrafficMonitor plugin."""
+"""Publish one TimeAudit sample to Windows shared-memory consumers."""
 
 import ctypes
+import logging
 import mmap
 import struct
 
 
 MAPPING_NAME = r"Local\TimeAudit.LiveMetrics.v2"
+SERVICE_MAPPING_NAME = r"Global\TimeAudit.LiveMetrics.v1"
 PAYLOAD = struct.Struct("<Q12d")
+SAMPLE_TIME = struct.Struct("<d")  # Unix seconds, captured by the collector
 PAYLOAD_OFFSET = 8  # uint32 sequence, then four bytes of alignment padding
 HARDWARE_FIELDS = (
     "cpu_total_usage", "system_ram_usage_pct", "cpu_clock_mhz", "cpu_package_power",
@@ -21,22 +24,36 @@ class LiveMetrics:
         self._tick_count.argtypes = []
         self._tick_count.restype = ctypes.c_uint64
         self._view = mmap.mmap(-1, PAYLOAD_OFFSET + PAYLOAD.size, tagname=MAPPING_NAME)
+        try:
+            self._service_view = mmap.mmap(
+                -1, PAYLOAD_OFFSET + PAYLOAD.size + SAMPLE_TIME.size, tagname=SERVICE_MAPPING_NAME
+            )
+        except OSError as error:
+            self._service_view = None
+            logging.warning("TimeAudit service live metrics unavailable: %s", error)
 
-    def _commit(self, payload):
+    @staticmethod
+    def _commit(view, payload):
         # One writer (the collector singleton). On Windows x64 these aligned
         # uint32 stores are atomic and visible in order with the payload stores.
-        sequence = ctypes.c_uint32.from_buffer(self._view)
+        sequence = ctypes.c_uint32.from_buffer(view)
         writing = (sequence.value + 1) | 1
         sequence.value = writing
-        self._view[PAYLOAD_OFFSET:] = payload
+        view[PAYLOAD_OFFSET:] = payload
         sequence.value = writing + 1
 
-    def publish(self, network_rates, hardware):
+    def publish(self, network_rates, hardware, sampled_at):
         values = (*network_rates, *(hardware[key] for key in HARDWARE_FIELDS))
-        self._commit(PAYLOAD.pack(
+        payload = PAYLOAD.pack(
             self._tick_count(), *(float("nan") if value is None else value for value in values)
-        ))
+        )
+        self._commit(self._view, payload)
+        if self._service_view is not None:
+            self._commit(self._service_view, payload + SAMPLE_TIME.pack(sampled_at))
 
     def close(self):
-        self._commit(bytes(PAYLOAD.size))
+        self._commit(self._view, bytes(PAYLOAD.size))
         self._view.close()
+        if self._service_view is not None:
+            self._commit(self._service_view, bytes(PAYLOAD.size + SAMPLE_TIME.size))
+            self._service_view.close()

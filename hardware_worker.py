@@ -294,7 +294,7 @@ class HardwareTelemetryWorker:
                     "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer",
                     "\\PhysicalDisk(_Total)\\Avg. Disk sec/Transfer"
                 ])
-                self.h_cpu_usage = add_first_working_counter([r"\Processor Information(_Total)\% Processor Time"], english=True)
+                self.h_cpu_usage = add_first_working_counter([r"\Processor Information(_Total)\% Processor Utility"], english=True)
                 self.h_disk_idle = add_first_working_counter([r"\PhysicalDisk(*)\% Idle Time"], english=True)
                 self.h_pagefile = add_first_working_counter([r"\Paging File(_Total)\% Usage"], english=True)
                 
@@ -1582,13 +1582,13 @@ class HardwareTelemetryWorker:
                             res = ctypes.windll.pdh.PdhGetFormattedCounterValue(h, 0x00000200, ctypes.byref(type_val), ctypes.byref(v))
                             return v.value if res == 0 and v.status in (0, 1) and math.isfinite(v.value) else None
 
-                        # Current Windows Task Manager reports scheduler busy time.
+                        # Processor Utility already weights busy time by processor performance.
                         # Skip the short query warm-up and any discontinuous interval.
                         collected_at = time.monotonic()
                         if last_pdh_sample_at is not None and collected_at - last_pdh_sample_at <= 5.0:
                             usage = get_val(self.h_cpu_usage)
-                            if usage is not None and 0.0 <= usage <= 100.0:
-                                cpu_total = usage
+                            if usage is not None and usage >= 0.0:
+                                cpu_total = min(100.0, usage)
                         last_pdh_sample_at = collected_at
 
                         base_freq = get_val(self.h_base_freq)

@@ -12,6 +12,10 @@
 
 主采集器的硬件、帧率和前台心跳以 1 秒调度，全进程资源扫描以 3 秒调度且同时只运行一次；慢扫描未结束时跳过下一次慢扫描，不堵快通道。较慢传感器可能复用最近有效缓存。
 
+每轮的 CPU 总占用和公网收发速率随同硬件样本发布。CPU 总占用取 Windows `\Processor Information(_Total)\% Processor Utility`，由计数器按处理器频率折算，超过 100% 按 100% 显示。预热、采样中断和计数器不可用时留空。公网速率按物理网卡的公网 IP 流量计，排除本地流量及虚拟网卡重复计数，有线和 Wi-Fi 同时出网则合计。旧历史仍是采集当时的口径。
+
+同一轮读数写入 TrafficMonitor 的既有 `Local\TimeAudit.LiveMetrics.v2` 和供本机系统服务只读的 `Global\TimeAudit.LiveMetrics.v1`，由现有提权采集器每秒更新。后者为 120 字节小端结构 `<I4xQ13d`。顺序号为奇数表示正在写，读前读后必须是同一偶数。第二项是发布时的 Windows `GetTickCount64` 毫秒值，其后依次是公网发送/接收 B/s、CPU 占用 %、物理内存占用 %、CPU MHz/封装 W、GPU 核心 MHz/板卡 W/显存 MHz、CPU 封装 ℃、GPU 核心 ℃、探测 RTT ms、原样本的 Unix 秒。NaN 表示对应字段缺测。发布未完成、发布时钟无效或样本超过 3.5 秒时，消费者不认作当前值。
+
 - `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。
 - `activity_worker.py`：同一系统快照里的进程身份及 CPU、磁盘、I/O 等差分，写 `fact_process_activity` 和 `dim_process_registry`。进程网络流量按连接数占比近似分摊，不是精确流量计。
 - `hardware_worker.py`：整机硬件与帧率，写 `fact_system_hardware`。NVML 无效数据不截成正常值；使用有效 LHM 回退，否则存 NULL，历史异常保留。

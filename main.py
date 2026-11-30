@@ -877,7 +877,7 @@ async def _run_collector():
                     network_rates = ((None, None) if activity_resume_reset_pending
                                      else activity_worker.sample_public_network())
                     if live_metrics is not None:
-                        live_metrics.publish(network_rates, hw_data)
+                        live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp())
                     hardware_worker.stamp_sample(hw_data)
                     pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
