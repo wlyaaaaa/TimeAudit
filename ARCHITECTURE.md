@@ -2,6 +2,16 @@
 
 本页供维护代码、查询数据和恢复面板时查阅；机器的实际任务、路径、端口占用和运行状态以 PCConfig 与现场结果为准。
 
+## 与 PCConfig 的交界
+
+PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 Action 调用的采集和处理脚本由 TimeAudit 维护。面向实况的即时指标及其口径见下文，活动区间和用电结果由本仓的 `personal_activity_reader.py`、`log/power-today.json` 等出口提供。PCConfig 的当前消费入口见它的实况数据接口合同，缺源在 TimeAudit 补。
+
+迁移中的兼容计算和继续放在原处的采集组件仍由 TimeAudit 负责业务语义。对应位置如下：
+
+- `E:\PCConfig\tools\remote-computer-mcp` 的 `computer_panels_a.py`、`computer_panels_b.py`、`public_computer_panels.py` 自己查TimeAudit重算使用时间、应用、卡顿、用电，本仓出口上线后收回本仓，届时删掉后端里的重算
+- 卡顿留现场和内存黑匣子不搬：同目录 `freeze_capture.py`、`wait_chain.py`、`live_kernel_dump.py`（跑在实况后端服务里），`E:\PCConfig\tools` 的 `Get-MemoryFreezeEvidence.ps1`、`Invoke-MemoryFreezeDiagnostics.ps1`、`Get-DesktopFreezeSnapshot.ps1`、`Get-ComputerStutterDiagnostic.ps1` 和任务 `PCConfig Memory Diagnostics`
+- 剪贴板守护脚本 `E:\PCConfig\tools\Start-TimeAuditClipboardCollector.ps1`。
+
 ## 采集到展示
 
 | 路线 | 输入与写入 | 用途 |
