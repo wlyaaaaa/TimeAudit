@@ -670,9 +670,18 @@ function Confirm-WatchdogHealth {
     $start.UseShellExecute=$false;$start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
     $process=New-Object Diagnostics.Process;$process.StartInfo=$start
+    $launcher=[Diagnostics.Process]::GetCurrentProcess()
     $failureReason = 'health_start_failed'
     try {
-        if(-not $process.Start()){throw 'health_start_failed'}
+        $priority=$launcher.PriorityClass
+        $raisePriority=$priority -in @('Idle','BelowNormal')
+        # The scheduled task's low priority is inherited through the venv launcher.
+        try {
+            if($raisePriority){$launcher.PriorityClass='Normal'}
+            if(-not $process.Start()){throw 'health_start_failed'}
+        } finally {
+            if($raisePriority){$launcher.PriorityClass=$priority}
+        }
         $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
         # Include Windows Python startup in addition to the bounded component probes.
         $failureReason = 'health_timeout'
@@ -689,7 +698,7 @@ function Confirm-WatchdogHealth {
     }catch{
         Write-WatchdogOutcome 'unavailable' @() $failureReason
         return $false
-    }finally{$process.Dispose()}
+    }finally{$launcher.Dispose();$process.Dispose()}
 }
 
 # Public power summary for the PCConfig cockpit: same method as the Grafana panel

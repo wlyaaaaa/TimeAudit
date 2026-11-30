@@ -1,6 +1,7 @@
 """Publish one TimeAudit sample to Windows shared-memory consumers."""
 
 import ctypes
+from contextlib import contextmanager
 import logging
 import mmap
 import struct
@@ -16,6 +17,21 @@ HARDWARE_FIELDS = (
     "gpu_core_clock", "gpu_board_power", "gpu_mem_clock", "cpu_package_temp", "gpu_core_temp",
     "network_ping_ms",
 )
+
+
+@contextmanager
+def realtime_thread_priority():
+    """Give the current Windows thread one step for realtime sampling."""
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentThread.restype = ctypes.c_void_p
+    thread = ctypes.c_void_p(kernel.GetCurrentThread())
+    previous = kernel.GetThreadPriority(thread)
+    raised = previous < 1 and kernel.SetThreadPriority(thread, 1)
+    try:
+        yield
+    finally:
+        if raised:
+            kernel.SetThreadPriority(thread, previous)
 
 
 class LiveMetrics:

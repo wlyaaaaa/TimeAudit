@@ -121,7 +121,7 @@ from hardware_worker import HardwareTelemetryWorker
 from context_worker import WindowStateTracker
 from activity_worker import ProcessActivityWorker
 from lifecycle_worker import ProcessLifecycleWorker
-from live_metrics import LiveMetrics
+from live_metrics import LiveMetrics, realtime_thread_priority
 from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat, write_telemetry_result
 from process_activity_retention import maintain as maintain_activity_retention
 from telemetry_pending import PendingTelemetry
@@ -653,9 +653,9 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
 
 async def _run_collector():
     try:
-        psutil.Process().nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
+        psutil.Process().nice(psutil.NORMAL_PRIORITY_CLASS)
     except (psutil.Error, OSError) as exc:
-        print(f"[主控] AboveNormal 优先级设置失败: {exc!r}")
+        print(f"[主控] Normal 优先级设置失败: {exc!r}")
     # 写入自身真实 PID 到 time_audit.pid，供外部运维/状态检查脚本读取当前采集进程号(单例由内核互斥体
     # 保证唯一，此文件仅作信息记录)。此前该文件无人维护、内容长期是过期 PID；写失败不影响采集。
     try:
@@ -700,6 +700,12 @@ async def _run_collector():
     context_health_warning_active = False
     lifecycle_report_due_at = 0.0
     lifecycle_last_reported_issue = None
+    latest_cpu_usage = None
+
+    async def _retention_when_cpu_available(pool):
+        while latest_cpu_usage is not None and latest_cpu_usage >= 95:
+            await asyncio.sleep(30)
+        return await auto_retention_cleanup(pool)
 
     def _handle_sleep_resume(pre_sleep_wall, observed_wall):
         nonlocal activity_task
@@ -836,7 +842,7 @@ async def _run_collector():
                         _run_maintenance_cycle(
                             pool,
                             auto_warmup_partitions,
-                            auto_retention_cleanup,
+                            _retention_when_cpu_available,
                         )
                     ),
                 )
@@ -862,29 +868,26 @@ async def _run_collector():
                     activity_worker.reset_on_resume()
                     activity_resume_reset_pending = False
 
-                # FPS uses the foreground identity from this hardware slot.
-                hardware_pid, fg_app_name = _sample_current_foreground_identity(
-                    tracker,
-                    lambda pid: psutil.Process(pid).name(),
-                )
-                sample_timestamp = datetime.datetime.now(
-                    datetime.timezone.utc
-                )
-                hw_data = hardware_worker.collect_hardware_snapshot(
-                    fg_app_name,
-                    hardware_pid,
-                )
-
-                wall_anchor, detected_after_hardware = _observe_sleep_resume(
-                    wall_anchor,
-                    _handle_sleep_resume,
-                )
-                resume_detected_this_slot |= detected_after_hardware
+                # Raise only the synchronous live sample, never the database/queue writes.
+                with realtime_thread_priority():
+                    hardware_pid, fg_app_name = _sample_current_foreground_identity(
+                        tracker,
+                        lambda pid: psutil.Process(pid).name(),
+                    )
+                    sample_timestamp = datetime.datetime.now(datetime.timezone.utc)
+                    hw_data = hardware_worker.collect_hardware_snapshot(fg_app_name, hardware_pid)
+                    wall_anchor, detected_after_hardware = _observe_sleep_resume(
+                        wall_anchor,
+                        _handle_sleep_resume,
+                    )
+                    resume_detected_this_slot |= detected_after_hardware
+                    if not detected_after_hardware:
+                        network_rates = ((None, None) if activity_resume_reset_pending
+                                         else activity_worker.sample_public_network())
+                        if live_metrics is not None:
+                            live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp())
+                latest_cpu_usage = hw_data.get("cpu_total_usage")
                 if not detected_after_hardware:
-                    network_rates = ((None, None) if activity_resume_reset_pending
-                                     else activity_worker.sample_public_network())
-                    if live_metrics is not None:
-                        live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp())
                     hardware_worker.stamp_sample(hw_data)
                     pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
