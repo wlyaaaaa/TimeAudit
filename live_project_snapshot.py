@@ -9,8 +9,12 @@ import sys
 import time
 from urllib.parse import quote
 
-from automatic_results_lane3 import automatic_results
-from personal_activity_reader import parse_utc, seconds
+if __package__:
+    from .automatic_results_lane3 import automatic_results
+    from .personal_activity_reader import parse_utc, seconds
+else:
+    from automatic_results_lane3 import automatic_results
+    from personal_activity_reader import parse_utc, seconds
 
 ROOT = Path(__file__).resolve().parent
 ZONE = dt.timezone(dt.timedelta(hours=8))

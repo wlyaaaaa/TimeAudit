@@ -9,7 +9,10 @@ import uuid
 import functools
 import contextlib
 import os
-from timeaudit_backup import NAME, atomic_json, command, docker_path, image_for, verify
+if __package__:
+    from .timeaudit_backup import NAME, atomic_json, command, docker_path, image_for, verify
+else:
+    from timeaudit_backup import NAME, atomic_json, command, docker_path, image_for, verify
 
 STATE_PATH = Path(__file__).resolve().parent / "log" / "restore_check.json"
 

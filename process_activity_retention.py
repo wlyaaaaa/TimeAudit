@@ -482,7 +482,10 @@ async def maintain(conn, now=None):
 
 async def main_async(args):
     import asyncpg
-    from db_config import local_dsn
+    if __package__:
+        from .db_config import local_dsn
+    else:
+        from db_config import local_dsn
     conn = await asyncpg.connect(local_dsn(), server_settings={"timezone": "Asia/Shanghai"})
     status_sql = """SELECT enabled, raw_since::text AS raw_since, summaries_ready,
         summarized_until::text AS summarized_until, backfill_until::text AS backfill_until,
