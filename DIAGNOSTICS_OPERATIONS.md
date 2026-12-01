@@ -43,6 +43,12 @@ watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish
 successful activity persistence. The last watchdog outcome is separate evidence.
 
+The first process check after a `main.py` relaunch records a candidate PID or an
+unconfirmed launch. For a collector handoff, compare the `START` marker in
+`log/python_fatal.log` with the last and first committed hardware timestamps and
+their `collector_instance_id` in `fact_system_hardware`. Check AHK activity for
+the same interval independently.
+
 `process_lifecycle` checks the scanner thread, writer task, completed Windows
 process scans and the time spent trying to commit a pending START or EXIT. A
 quiet scan with no changes still makes progress. After 60 seconds without scan
@@ -123,13 +129,17 @@ Docker readiness uses `version --format {{.Server.Version}}`. `docker info`
 enumerates every CLI plugin even with a server-only format; slow plugin metadata
 must not be reported as a Docker API timeout or block dependency recovery.
 
-The activity reader reports a Docker subprocess that exceeds its 25-second
-budget as `docker_unavailable` and does not retry smaller time windows. Only a
-PostgreSQL statement timeout (`query_timeout`) or oversized query output can
-trigger window splitting. Check Docker API availability before attributing a
-timeout to SQL; a fresh AHK heartbeat can coexist with a stopped database and
-unconsumed activity segments. After engine recovery, verify database timestamps
-and the ingester backlog separately from collector heartbeats.
+The activity reader reports Docker launch errors and host-side deadline expiry
+as `docker_unavailable` at stage `docker_exec`. Its budget of up to 25 seconds
+covers starting the command and waiting for it to return. A PostgreSQL statement
+timeout reported by psql is `query_timeout` (SQLSTATE `57014`). The activity
+reader splits time windows only for statement timeout or oversized output.
+The legacy PCConfig stutter panel shares this transport and can publish its last
+successful result with the latest error on both `stutters` and `summary`.
+The native TimeAudit diagnostic
+summary makes its own read. A fresh AHK heartbeat can coexist with a stopped
+database and unconsumed activity segments. After engine recovery, verify
+database timestamps and the ingester backlog separately from collector heartbeats.
 
 Docker log directory metadata can lag behind file contents: a zero length or
 old modification time from `Get-ChildItem` does not prove logging stopped.
