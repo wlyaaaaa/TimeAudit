@@ -191,7 +191,8 @@ def read_archive_lows(history, lower, deadline):
     start, end = min(a for a, _ in windows), max(b for _, b in windows)
     try:
         evidence = read_game_evidence(start, end, windows=windows, timeout=deadline-time.monotonic())
-        sql = bind_games(GAME_HISTOGRAMS + "SELECT " + SESSION_VALUES + ";", game_spans(evidence), sessions)
+        sql = bind_games(GAME_HISTOGRAMS + "SELECT coalesce(" + SESSION_VALUES + ", '{}'::jsonb);",
+                         game_spans(evidence), sessions)
         values, = query(sql, start, end + dt.timedelta(seconds=GAME_EDGE_SECONDS), timeout=deadline-time.monotonic())
         apply_session_lows(history, values)
     except ActivityQueryError:

@@ -1,4 +1,4 @@
-"""Nonoverlapping foreground frame batches for the session FPS reader."""
+"""Nonoverlapping measured frame batches for FPS history."""
 from collections import Counter
 from datetime import timedelta
 import math
@@ -6,7 +6,8 @@ import math
 
 def histogram(start, end, source, bins):
     return {"start": start.isoformat(), "end": end.isoformat(), "source": source,
-            "bins": list(bins.items())}
+            "bins": list(bins.items()), "frame_count": sum(bins.values()),
+            "stutter_count": sum(count for us, count in bins.items() if us >= 50_000)}
 
 
 def bucket(us):
