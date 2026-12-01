@@ -259,6 +259,28 @@ class FpsCaptureContractTest(unittest.TestCase):
             )
         )
 
+    def test_rtss_session_uses_only_new_frames_and_detects_ring_overwrite(self):
+        worker = hardware_worker.HardwareTelemetryWorker.__new__(hardware_worker.HardwareTelemetryWorker)
+        worker.active_foreground_app = "Game.exe"
+        worker._rtss_frame_boundary = worker._presentmon_frames = None
+        worker.lock = threading.Lock()
+        entry = bytearray(5028)
+        struct.pack_into("<4I", entry, 268, 9000, 10000, 60, 10000)
+        struct.pack_into("<I", entry, 924 + 1023 * 4, 10000)
+        struct.pack_into("<I", entry, 924, 50000)
+        source = dict(pid=1234, exe="game.exe", foreground_match=True)
+        start = datetime.datetime(2026, 12, 1, tzinfo=datetime.timezone.utc)
+        with patch.object(hardware_worker.datetime, "datetime", wraps=datetime.datetime) as wall, \
+                patch.object(hardware_worker.time, "perf_counter", side_effect=[1, 2, 3, 4]):
+            wall.now.side_effect = [start + datetime.timedelta(seconds=i) for i in range(4)]
+            for count, position, expected in ((1023, 1023, None), (1025, 1, [(10000, 1), (50000, 1)]),
+                                              (1025, 1, []), (2050, 2, None)):
+                struct.pack_into("<I", entry, 920, count)
+                struct.pack_into("<I", entry, 5020, position)
+                snapshot = worker._parse_rtss_app_entry(entry, 10200)
+                batch = worker._game_frame_histogram(source, snapshot, False)
+                self.assertEqual(batch["bins"] if batch else None, expected)
+
     def test_recent_rtss_frame_suppresses_presentmon_only_temporarily(self):
         worker = hardware_worker.HardwareTelemetryWorker.__new__(
             hardware_worker.HardwareTelemetryWorker

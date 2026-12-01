@@ -4,27 +4,76 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from hashlib import blake2s
 import json
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
     from .game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from .personal_activity_reader import merge, query
+    from .personal_activity_reader import ActivityQueryError, merge, query
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from personal_activity_reader import merge, query
+    from personal_activity_reader import ActivityQueryError, merge, query
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.timedelta(days=1)
 HARDWARE_STEP, GAME_WINDOW, HANG_STEP, HANG_THRESHOLD = 1, 3, 3, 5
 MICRO, SEVERE = 50, 100
+GAME_EDGE_SECONDS = 2  # AHK confirms foreground every 2s, hardware samples every 1s.
+SESSION_KEYS = ("latest_session", "previous_session")
+LOW_FPS_DATES = Path(__file__).resolve().with_name("log") / "game-low-fps-since"
+GAME_FRAME_MATCH = """h.measurement_quality->'frame_source'->'pid'=to_jsonb(g.pid)
+      AND lower(h.measurement_quality->'frame_source'->>'exe')=g.exe
+      AND h.measurement_quality->'frame_source'->'foreground_match'='true'::jsonb"""
 
-SQL = """
+GAME_HISTOGRAMS = """
 WITH b AS NOT MATERIALIZED (
   SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e
-), frames AS MATERIALIZED (
+), game_slices AS (
+  SELECT * FROM jsonb_to_recordset('{games}'::jsonb) g(seq int,s timestamptz,e timestamptz,pid int,exe text,low_key text)
+  LIMIT {slice_count}
+), low_slices AS (
+  SELECT * FROM game_slices WHERE low_key IS NOT NULL LIMIT {low_slice_count}
+), histograms AS MATERIALIZED (
+  SELECT DISTINCT g.low_key,x.start AS s,x."end" AS e,x.source,x.bins,
+         (x.start>=g.s AND x."end"<=g.e) AS inside
+  FROM low_slices g CROSS JOIN b CROSS JOIN LATERAL (
+    SELECT h.measurement_quality->'game_frame_histogram' AS histogram FROM public.fact_system_hardware h
+    WHERE h.timestamp>=b.s AND h.timestamp<b.e AND ({game_frame_match})
+      AND h.timestamp>=g.s-interval '{edge} seconds' AND h.timestamp<=g.e+interval '{edge} seconds'
+      AND jsonb_typeof(h.measurement_quality->'game_frame_histogram')='object' OFFSET 0
+  ) carrier CROSS JOIN LATERAL jsonb_to_record(carrier.histogram)
+    AS x(start timestamptz,"end" timestamptz,source text,bins jsonb)
+  WHERE x.start<g.e AND x."end">g.s AND x.start<x."end" AND x.source IN ('rtss','presentmon')
+    AND jsonb_typeof(x.bins)='array'
+), low_windows AS (
+  SELECT low_key,min(s) AS s,max(e) AS e FROM low_slices GROUP BY 1
+), continuous AS (
+  SELECT h.low_key FROM (
+    SELECT low_key,s,e,bins,lag(e) OVER (PARTITION BY low_key ORDER BY s,e) AS previous_end
+    FROM histograms WHERE inside
+  ) h JOIN low_windows w USING(low_key) GROUP BY h.low_key,w.s,w.e
+  HAVING bool_and(previous_end IS NULL OR h.s=previous_end)
+    AND min(h.s)-w.s<=interval '{edge} seconds' AND w.e-max(h.e)<=interval '{edge} seconds'
+    AND ((min(h.s)=w.s AND max(h.e)=w.e) OR count(*) FILTER (WHERE bins<>'[]'::jsonb)>1)
+), frame_counts AS (
+  SELECT low_key,(bin->>0)::bigint AS us,sum((bin->>1)::bigint) AS n
+  FROM histograms JOIN continuous USING(low_key) CROSS JOIN LATERAL jsonb_array_elements(bins) AS f(bin)
+  WHERE inside GROUP BY 1,2
+), ranks AS (
+  SELECT low_key,us,sum(n) OVER (PARTITION BY low_key ORDER BY us) AS cumulative,
+         sum(n) OVER (PARTITION BY low_key) AS total FROM frame_counts
+), session_lows AS (
+  SELECT DISTINCT ON (low_key) low_key,1000000.0/us AS fps FROM ranks
+  WHERE cumulative>least(total-1,floor(total*99/100)) ORDER BY low_key,us
+)
+""".replace("{edge}", str(GAME_EDGE_SECONDS)).replace("{game_frame_match}", GAME_FRAME_MATCH)
+SESSION_VALUES = """(SELECT jsonb_object_agg(observed.low_key,session_lows.fps)
+    FROM (SELECT DISTINCT low_key FROM histograms) observed LEFT JOIN session_lows USING(low_key))"""
+
+SQL = GAME_HISTOGRAMS + """
+, frames AS MATERIALIZED (
   SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
          h.current_fps AS fps, CASE WHEN h.average_fps BETWEEN 0.5 AND 1000 THEN h.average_fps END AS average,
          (h.measurement_quality->'game_frame_histogram'->>'frame_count')::bigint AS frame_count,
@@ -59,14 +108,10 @@ WITH b AS NOT MATERIALIZED (
   SELECT g.seq,date_bin('{game_window} seconds',h.timestamp,'2000-01-01+00'::timestamptz) AS at,
          max(h.frametime_ms) AS ms,max(h.timestamp) AS observed_at,
          sum(h.current_fps::double precision) AS fps_sum,count(*) AS fps_samples
-  FROM jsonb_to_recordset('{games}'::jsonb) g(seq int,s timestamptz,e timestamptz,pid int,exe text)
-  CROSS JOIN b CROSS JOIN LATERAL (
+  FROM game_slices g CROSS JOIN b CROSS JOIN LATERAL (
     SELECT h.timestamp,h.frametime_ms,h.current_fps FROM public.fact_system_hardware h
     WHERE h.timestamp >= b.s AND h.timestamp < b.e AND h.timestamp >= g.s AND h.timestamp < g.e
-      AND h.measurement_quality->'frame_source'->'pid'=to_jsonb(g.pid)
-      AND lower(h.measurement_quality->'frame_source'->>'exe')=g.exe
-      AND h.measurement_quality->'frame_source'->'foreground_match'='true'::jsonb
-      AND ({valid}) OFFSET 0
+      AND ({game_frame_match}) AND ({valid}) OFFSET 0
   ) h GROUP BY 1,2
 ), hung AS (
   SELECT a.timestamp,a.process_key,a.os_pid,r.process_name FROM public.fact_process_activity a
@@ -87,12 +132,70 @@ SELECT jsonb_build_object(
   'bands',(SELECT json_agg(json_build_array(extract(epoch FROM s),extract(epoch FROM e),name,fps) ORDER BY s) FROM bands),
   'last_frame',(SELECT max(at) FROM frames),
   'apps',(SELECT json_agg(apps ORDER BY seconds DESC,process_name) FROM apps),
+  'session_lows',{session_values},
   'games',(SELECT json_agg(json_build_array(seq,extract(epoch FROM at),ms,observed_at,fps_sum,fps_samples)
                           ORDER BY seq,at) FROM game_frames),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
   'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at)) FROM sampled));
-""".replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace("{hardware_step}",str(HARDWARE_STEP))
+""".replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
+    "{hardware_step}",str(HARDWARE_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
+    "{session_values}", SESSION_VALUES)
+
+
+def game_spans(evidence):
+    return [(s, e, title, pid, PureWindowsPath(path).name.lower())
+            for s,e,pid,path,kind,title in evidence if kind == "game"]
+
+
+def session_sequences(session, games):
+    if not session or session["start"] is None:
+        return []
+    start, end = (parse_utc(session[key]) for key in ("start", "end"))
+    return [seq for seq, (a, b, title, _, _) in enumerate(games)
+            if title == session["game_name"] and start <= a < b <= end]
+
+
+def bind_games(sql, games, sessions):
+    low_keys = {seq: key for key, session in sessions.items() for seq in session_sequences(session, games)}
+    selected = [dict(seq=i,s=format_utc(s),e=format_utc(e),pid=pid,exe=exe,low_key=low_keys.get(i))
+                for i,(s,e,_,pid,exe) in enumerate(games)]
+    values = json.dumps(selected, ensure_ascii=False).replace("'", "''")
+    return sql.replace("{slice_count}", str(len(selected))).replace(
+        "{low_slice_count}", str(len(low_keys))).replace("{games}", values)
+
+
+def apply_session_lows(history, values):
+    for key, fps in (values or {}).items():
+        history[key].update(low_fps=fps, low_fps_reason=None if fps is not None else "frame_histogram_coverage_gap")
+
+
+def read_archive_lows(history, lower, deadline):
+    sessions = {key: history[key] for key in SESSION_KEYS if history[key] and history[key]["start"]
+                and parse_utc(history[key]["start"]) < parse_utc(history[key]["end"]) <= lower}
+    if not sessions:
+        return
+    windows = [(parse_utc(row["start"]), parse_utc(row["end"])) for row in sessions.values()]
+    start, end = min(a for a, _ in windows), max(b for _, b in windows)
+    try:
+        evidence = read_game_evidence(start, end, windows=windows, timeout=deadline-time.monotonic())
+        sql = bind_games(GAME_HISTOGRAMS + "SELECT " + SESSION_VALUES + ";", game_spans(evidence), sessions)
+        values, = query(sql, start, end + dt.timedelta(seconds=GAME_EDGE_SECONDS), timeout=deadline-time.monotonic())
+        apply_session_lows(history, values)
+    except ActivityQueryError:
+        pass  # Keep the existing archive lookup usable within the reader's total budget.
+
+
+def remember_low_fps_date(history):
+    known = min((path.name for path in LOW_FPS_DATES.glob("????-??-??")), default=None)
+    found = min((parse_utc(row["start"]).astimezone(CST).date().isoformat()
+                 for key in SESSION_KEYS if (row := history[key]) and row.get("low_fps") is not None), default=None)
+    if found and (known is None or found < known):
+        # The date is in the filename, so each proof is atomic even for concurrent readers.
+        LOW_FPS_DATES.mkdir(parents=True, exist_ok=True)
+        (LOW_FPS_DATES / found).touch(exist_ok=True)
+        return found
+    return known
 
 
 def session_performance(session, games, samples_by_seq, events_by_seq):
@@ -104,8 +207,7 @@ def session_performance(session, games, samples_by_seq, events_by_seq):
                     game_events_reason="session_start_unknown")
 
     start, end = (parse_utc(session[key]).timestamp() for key in ("start", "end"))
-    sequences = [seq for seq, (a, b, title, _, _) in enumerate(games)
-                 if title == session["game_name"] and start <= a.timestamp() < b.timestamp() <= end]
+    sequences = session_sequences(session, games)
     records = [sample for seq in sequences for sample in samples_by_seq.get(seq, ())]
     if not records:
         return dict(result, fps_reason="no_frame_samples", low_fps_reason="no_frame_samples",
@@ -132,12 +234,10 @@ def read_smooth_history(until=None, *, timeout=20):
     week = midnight - 6 * DAY
     lower = until - 7 * DAY
     evidence = read_game_evidence(lower, until, timeout=min(10, timeout))
-    games = [(s, e, title, pid, PureWindowsPath(path).name.lower())
-             for s,e,pid,path,kind,title in evidence if kind == "game"]
-    selected = [dict(seq=i,s=format_utc(s),e=format_utc(e),pid=pid,exe=exe)
-                for i,(s,e,_,pid,exe) in enumerate(games)]
-    values = json.dumps(selected, ensure_ascii=False).replace("'", "''")
-    data, = query(SQL.replace("{games}", values), lower, until, timeout=deadline-time.monotonic())
+    games = game_spans(evidence)
+    history = summarize_game_history(evidence, until, sessions_from=lower)
+    sql = bind_games(SQL, games, {key: history[key] for key in SESSION_KEYS})
+    data, = query(sql, lower, until, timeout=deadline-time.monotonic())
     away = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind == "away")
     starts = [s for s,_ in away]
     events, active, measured = [], {}, []
@@ -196,10 +296,12 @@ def read_smooth_history(until=None, *, timeout=20):
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
-    history = summarize_game_history(evidence, until, sessions_from=lower)
-    for key in ("latest_session", "previous_session"):
+    for key in SESSION_KEYS:
         history[key] = session_performance(history[key], games, samples_by_seq, events_by_seq)
+    apply_session_lows(history, data.get("session_lows"))
     fill_archive_game_sessions(history, lower, deadline)
+    read_archive_lows(history, lower, deadline)
+    history["low_fps_since"] = remember_low_fps_date(history)
     return dict(summary=counts(start,until),game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
                     **counts(week+i*DAY,min(week+(i+1)*DAY,until))) for i in range(7)],

@@ -23,6 +23,7 @@ from collections import defaultdict
 import psutil
 import pynvml
 import atexit
+from frame_histogram import PresentMonFrames, histogram, rtss_delta
 from live_metrics import realtime_thread_priority
 
 NVML_PCIE_UTIL_TX_BYTES = 0
@@ -172,6 +173,8 @@ class HardwareTelemetryWorker:
         self.app_windows = defaultdict(list)
         self.app_last_update = {}
         self.lock = threading.Lock()
+        self._rtss_frame_boundary = None
+        self._presentmon_frames = None
         
         self.wmi_lock = threading.Lock()
         self._lhm_sample_monotonic = None
@@ -571,9 +574,13 @@ class HardwareTelemetryWorker:
         current_fps = 1_000_000.0 / frame_time_us
         frame_times_us = []
         frame_time_jitter = 0.0
+        frame_ring = None
         if len(entry) >= 5028:
-            buffer_count = min(cls._rtss_u32(entry, 920), 1024)
+            count = cls._rtss_u32(entry, 920)
+            buffer_count = min(count, 1024)
             raw_buffer = struct.unpack_from("<1024I", entry, 924)
+            buffer_position = cls._rtss_u32(entry, 5020) & 1023
+            frame_ring = (count, buffer_position, raw_buffer)
             frame_times_us = [
                 value for value in raw_buffer
                 if 100 <= value <= 2_000_000
@@ -581,7 +588,6 @@ class HardwareTelemetryWorker:
             if buffer_count and len(frame_times_us) > buffer_count:
                 frame_times_us = frame_times_us[-buffer_count:]
             if buffer_count >= 2:
-                buffer_position = cls._rtss_u32(entry, 5020) & 1023
                 last_value = raw_buffer[(buffer_position - 1) & 1023]
                 previous_value = raw_buffer[(buffer_position - 2) & 1023]
                 if (
@@ -620,6 +626,7 @@ class HardwareTelemetryWorker:
             "one_percent_low_fps": one_percent_low_fps,
             "frametime_ms": frame_time_us / 1000.0,
             "frametime_jitter": frame_time_jitter,
+            "frame_ring": frame_ring,
         }
 
     @classmethod
@@ -753,6 +760,8 @@ class HardwareTelemetryWorker:
                     if sample:
                         sample['frame_source'] = dict(pid=candidate_pid, exe=self._rtss_entry_executable(second) or None,
                             foreground_match=candidate_pid == foreground_pid if foreground_pid else None)
+                        if first[920:5020] != second[920:5020]:
+                            sample['frame_ring'] = None
                     return sample, True
 
                 for candidate_pid in candidate_pids:
@@ -806,6 +815,7 @@ class HardwareTelemetryWorker:
             "--output_stdout",
             "--stop_existing_session",
             "--no_console_stats",
+            "--qpc_time",
         ]
 
     @staticmethod
@@ -882,9 +892,6 @@ class HardwareTelemetryWorker:
             if raw_frame_time.upper() == "NA":
                 return False
             frame_time = float(raw_frame_time)
-            if not self._valid_presentmon_frame_time(frame_time):
-                return False
-
             timestamp = (
                 time.monotonic()
                 if observed_monotonic is None
@@ -892,6 +899,14 @@ class HardwareTelemetryWorker:
             )
             key = (process_id, application)
             with self.lock:
+                frames = self._presentmon_frames
+                if frames and frames.key == key and ft_idx == header_map.get("msbetweenpresents"):
+                    qpc_idx = header_map.get("timeinqpc", header_map.get("qpctime", len(parts)))
+                    chain_idx = header_map.get("swapchainaddress", len(parts))
+                    if max(qpc_idx, chain_idx) < len(parts) and parts[qpc_idx].isdecimal():
+                        frames.add(parts[chain_idx], int(parts[qpc_idx]) / self._presentmon_qpc_frequency, frame_time)
+                if not self._valid_presentmon_frame_time(frame_time):
+                    return False
                 window = self.app_windows[key]
                 previous = self.app_last_update.get(key)
                 if (
@@ -1104,6 +1119,9 @@ class HardwareTelemetryWorker:
         import queue
         import logging
         from logging.handlers import RotatingFileHandler
+        frequency = ctypes.c_longlong()
+        ctypes.windll.kernel32.QueryPerformanceFrequency(ctypes.byref(frequency))
+        self._presentmon_qpc_frequency = frequency.value
         pm_logger = logging.getLogger("PresentMon_Debugger")
         pm_logger.setLevel(logging.DEBUG)
         if not pm_logger.handlers:
@@ -1171,6 +1189,8 @@ class HardwareTelemetryWorker:
                     ):
                         break
                     self._mark_presentmon_started()
+                    with self.lock:
+                        self._presentmon_frames = None
                 except Exception as e:
                     if not launch_handed_off:
                         self._finish_presentmon_claim()
@@ -1724,6 +1744,35 @@ class HardwareTelemetryWorker:
             pass
         return 0.0
 
+    def _game_frame_histogram(self, source, rtss_fps, is_presentmon):
+        wall, qpc = datetime.datetime.now(datetime.timezone.utc), time.perf_counter()
+        app = self._normalize_presentmon_application(self.active_foreground_app)
+        matched = (source and source['foreground_match'] and app
+                   and app == self._normalize_presentmon_application(source['exe']))
+        key = (source['pid'], app) if matched else None
+        ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
+        previous = self._rtss_frame_boundary
+        self._rtss_frame_boundary = (key, wall, qpc, ring[:2]) if ring else None
+
+        with self.lock:
+            frames = self._presentmon_frames
+            if not key or not is_presentmon or not self._presentmon_qpc_frequency:
+                self._presentmon_frames = None
+            elif (not frames or frames.key != key or not frames.valid
+                  or abs((wall - frames.wall).total_seconds() - (qpc - frames.qpc)) > 0.25):
+                self._presentmon_frames = PresentMonFrames(key, wall, qpc)
+            elif frames.last is not None and 0 <= qpc - frames.last <= 2:
+                return frames.drain()
+
+        if ring and previous and previous[0] == key:
+            _, start, previous_qpc, cursor = previous
+            elapsed = (wall - start).total_seconds()
+            if 0 < elapsed <= 2 and abs(elapsed - (qpc - previous_qpc)) <= 0.25:
+                bins = rtss_delta(cursor, ring)
+                if bins is not None:
+                    return histogram(start, wall, "rtss", bins)
+        return None
+
     def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):
         self.active_foreground_app = foreground_app_name if foreground_app_name else ""
         self.active_foreground_pid = (
@@ -1877,6 +1926,9 @@ class HardwareTelemetryWorker:
             frametime_ms = rtss_fps["frametime_ms"]
             frametime_jitter = rtss_fps["frametime_jitter"]
         measurement_quality['frame_source'] = frame_source
+        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, bool(frametimes))
+        if game_histogram is not None:
+            measurement_quality['game_frame_histogram'] = game_histogram
 
         with self._fps_state_lock:
             gate_started = self._render_gate_started_monotonic

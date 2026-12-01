@@ -79,6 +79,7 @@ class PresentMonOwnershipTest(unittest.TestCase):
                 "--output_stdout",
                 "--stop_existing_session",
                 "--no_console_stats",
+                "--qpc_time",
             ],
             command,
         )

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import ast
+import datetime as dt
 import threading
 import unittest
 from collections import defaultdict
@@ -19,7 +20,27 @@ class PresentMonFpsSelectionTest(unittest.TestCase):
         worker.lock = threading.Lock()
         worker.active_foreground_app = ""
         worker.active_foreground_pid = None
+        worker._rtss_frame_boundary = worker._presentmon_frames = None
         return worker
+
+    def test_qpc_rows_keep_frame_ownership_and_drain_once(self):
+        worker = self.make_worker()
+        worker.active_foreground_app = "game.exe"
+        worker._presentmon_qpc_frequency = 1000
+        source = dict(pid=42, exe="game.exe", foreground_match=True)
+        header = dict(application=0, processid=1, swapchainaddress=2, timeinqpc=3, msbetweenpresents=4)
+        with mock.patch.object(hardware_worker.time, "perf_counter", side_effect=[10, 10.2, 10.3, 10.4]), \
+                mock.patch.object(hardware_worker.datetime, "datetime", wraps=dt.datetime) as clock:
+            epoch = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+            clock.now.side_effect = [epoch + dt.timedelta(seconds=i) for i in (0, .2, .3, .4)]
+            self.assertIsNone(worker._game_frame_histogram(source, None, True))
+            for pid, chain, at, ms in ((42, "A", 10010, 10), (99, "A", 10030, 20), (42, "A", 10030, 20)):
+                worker._record_presentmon_sample(["game.exe", str(pid), chain, str(at), str(ms)], header, ft_idx=4)
+            batch = worker._game_frame_histogram(source, None, True)
+            self.assertEqual(batch["bins"], [(10000, 1), (20000, 1)])
+            self.assertIsNone(worker._game_frame_histogram(source, None, True))
+            worker._record_presentmon_sample(["game.exe", "42", "B", "10040", "10"], header, ft_idx=4)
+            self.assertIsNone(worker._game_frame_histogram(source, None, True))
 
     def test_samples_are_owned_by_exact_pid_and_application(self):
         worker = self.make_worker()

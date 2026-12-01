@@ -41,6 +41,11 @@ attachments. `log/restore_check.lock` is an OS-locked coordination file. Atomic
 `.tmp` file is not a committed event segment. Do not delete pending segments to
 make health look green.
 
+`log/game-low-fps-since/YYYY-MM-DD` records the Beijing start date of a game
+session with a successfully computed 1% low. `smooth_history_reader.py` keeps
+the earliest receipt across reads. Preserve this small directory when moving
+the runtime. PostgreSQL backups carry the frame distributions in hardware rows.
+
 Completed database archives use `.dump` and `.dump.json`; `.partial` is not a
 completed backup. Ordinary health reads metadata, while a restore drill uses a
 separately identified disposable database. See `DIAGNOSTICS_OPERATIONS.md`.

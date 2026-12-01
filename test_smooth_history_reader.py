@@ -1,4 +1,6 @@
 import datetime as dt
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -86,7 +88,7 @@ class SmoothHistoryTest(unittest.TestCase):
                          end=reader.format_utc(now-dt.timedelta(days=n))) for n in (1, 10, 12)]
         row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
         with (patch.object(reader,"read_game_evidence",return_value=recent),
-              patch.object(reader,"query",return_value=[row]),
+              patch.object(reader,"query",side_effect=([row], [None])),
               patch.object(games,"read_archive_game_sessions",return_value=archived)):
             result = reader.read_smooth_history(now)
         history = result["game_history"]
@@ -106,3 +108,26 @@ class SmoothHistoryTest(unittest.TestCase):
               patch.object(games, "query", side_effect=AssertionError("warm history must skip SQL"))):
             games.fill_archive_game_sessions(history, cutoff, deadline=0)
         self.assertEqual(history["latest_session"], previous)
+
+    def test_first_successful_histogram_keeps_its_beijing_date(self):
+        now = dt.datetime(2026, 12, 1, 18, tzinfo=dt.timezone.utc)
+        spans = [(now - dt.timedelta(days=i, minutes=2), pid) for i, pid in enumerate((8, 7))]
+        evidence = [(start, start + dt.timedelta(seconds=3), pid, r"C:\Games\Game.exe", "game", "Game")
+                    for start, pid in spans]
+        start = spans[0][0]
+        raw = dict(games=[[0, start.timestamp(), 10, start.isoformat(), 100, 1]],
+                   session_lows={"latest_session": None, "previous_session": None},
+                   hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        with (TemporaryDirectory(dir=Path.cwd()) as temp,
+              patch.object(reader, "LOW_FPS_DATES", Path(temp) / "dates"),
+              patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "query", return_value=[raw])):
+            self.assertIsNone(reader.read_smooth_history(now)["game_history"]["low_fps_since"])
+            raw["session_lows"]["latest_session"] = 75
+            result = reader.read_smooth_history(now)["game_history"]
+            self.assertEqual(result["low_fps_since"], "2026-12-02")
+            self.assertEqual(reader.remember_low_fps_date(dict.fromkeys(reader.SESSION_KEYS)), "2026-12-02")
+        latest, prior = (result[key] for key in reader.SESSION_KEYS)
+        self.assertEqual((latest["low_fps"], latest["low_fps_reason"]), (75, None))
+        self.assertEqual((prior["low_fps"], prior["low_fps_reason"], prior["fps_reason"]),
+                         (None, "frame_histogram_coverage_gap", "no_frame_samples"))
