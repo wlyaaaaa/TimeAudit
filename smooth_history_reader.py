@@ -121,12 +121,24 @@ SQL = GAME_HISTOGRAMS + """
   SELECT first+i*interval '24 hours' AS s,least(e,first+(i+1)*interval '24 hours') AS e
   FROM (SELECT date_trunc('day',s,'Asia/Shanghai') AS first,e FROM b) days,generate_series(1,7) i
   UNION SELECT e-interval '24 hours',e FROM b
+), away AS (
+  SELECT coalesce(range_agg(tstzrange(s,e)), '{}'::tstzmultirange) AS spans
+  FROM jsonb_to_recordset('{away}'::jsonb) AS a(s timestamptz,e timestamptz)
+), hang_windows AS (
+  SELECT w.s,w.e,b.s AS lower_bound,b.e AS upper_bound,
+         tstzmultirange(tstzrange(w.s,w.e)) - away.spans AS eligible
+  FROM windows w CROSS JOIN b CROSS JOIN away
 ), sampled AS (
-  SELECT w.s,hit.at FROM windows w CROSS JOIN b CROSS JOIN LATERAL (
-    SELECT a.timestamp AS at FROM public.fact_process_activity a
-    WHERE a.timestamp>=b.s AND a.timestamp<b.e AND a.timestamp>=w.s AND a.timestamp<w.e
-    ORDER BY a.timestamp DESC LIMIT 1
-  ) hit
+  -- Only an entirely excluded window is known complete. Activity rows carry no scan receipt.
+  SELECT w.s, w.s < w.e AND isempty(w.eligible) AS complete, (
+    SELECT max(hit.at) FROM unnest(w.eligible) AS span(r) CROSS JOIN LATERAL (
+      SELECT a.timestamp AS at,a.is_not_responding AS hang_flag FROM public.fact_process_activity a
+      WHERE a.timestamp >= w.lower_bound AND a.timestamp < w.upper_bound
+        AND a.timestamp >= lower(span.r) AND a.timestamp < upper(span.r)
+      ORDER BY a.timestamp DESC FETCH FIRST 1 ROW WITH TIES
+    ) hit WHERE hit.hang_flag IN (0,1)
+  ) AS at
+  FROM hang_windows w
 )
 SELECT jsonb_build_object(
   'bands',(SELECT json_agg(json_build_array(extract(epoch FROM s),extract(epoch FROM e),name,fps) ORDER BY s) FROM bands),
@@ -137,7 +149,7 @@ SELECT jsonb_build_object(
                           ORDER BY seq,at) FROM game_frames),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
-  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at)) FROM sampled));
+  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete)) FROM sampled));
 """.replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
     "{hardware_step}",str(HARDWARE_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
     "{session_values}", SESSION_VALUES)
@@ -236,9 +248,11 @@ def read_smooth_history(until=None, *, timeout=20):
     evidence = read_game_evidence(lower, until, timeout=min(10, timeout))
     games = game_spans(evidence)
     history = summarize_game_history(evidence, until, sessions_from=lower)
-    sql = bind_games(SQL, games, {key: history[key] for key in SESSION_KEYS})
+    excluded = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "away")
+    excluded_json = json.dumps([dict(s=format_utc(s),e=format_utc(e)) for s,e in excluded])
+    sql = bind_games(SQL.replace("{away}", excluded_json), games, {key: history[key] for key in SESSION_KEYS})
     data, = query(sql, lower, until, timeout=deadline-time.monotonic())
-    away = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind == "away")
+    away = [(s.timestamp(), e.timestamp()) for s,e in excluded]
     starts = [s for s,_ in away]
     events, active, measured = [], {}, []
     frame_rows = data["games"] or []
@@ -280,7 +294,7 @@ def read_smooth_history(until=None, *, timeout=20):
         active[key,pid] = prior
 
     known = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind in ("away","non_game"))
-    sampled = dict(data["sampled"] or [])
+    sampled = {a: (at, complete) for a, at, complete in data["sampled"] or []}
 
     def counts(start, end):
         a,b = start.timestamp(),end.timestamp()
@@ -289,10 +303,11 @@ def read_smooth_history(until=None, *, timeout=20):
         hangs = sum(event["kind"] == "hang" for event in seen)
         covered = merge((max(a,s),min(b,e)) for s,e in known+measured if a < e and b > s)
         game_complete = covered == [(a,b)]
+        program_at, hang_complete = sampled.get(a, (None, False))
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
                     game_uncovered_seconds=round(max(0,b-a-sum(e-s for s,e in covered)),3),
-                    program_hangs=hangs if hangs or a in sampled else None,hang_complete=False,
-                    program_sampled_at=sampled.get(a))
+                    program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
+                    hang_complete=hang_complete,program_sampled_at=program_at)
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
@@ -302,12 +317,13 @@ def read_smooth_history(until=None, *, timeout=20):
     fill_archive_game_sessions(history, lower, deadline)
     read_archive_lows(history, lower, deadline)
     history["low_fps_since"] = remember_low_fps_date(history)
-    return dict(summary=counts(start,until),game_history=history,
+    summary = counts(start,until)
+    return dict(summary=summary,game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
                     **counts(week+i*DAY,min(week+(i+1)*DAY,until))) for i in range(7)],
                 stutters=dict(window=window,events=sorted(
                     (event for event in events if event["start"]>=start.timestamp()),key=lambda event: event["start"]),
-                    observed_at=dict(hang=sampled.get(start.timestamp()),
+                    observed_at=dict(hang=summary["program_sampled_at"],
                         game=max((row[3] for row in frame_rows if parse_utc(row[3])>=start),default=None)),
                     method=dict(game_window_seconds=GAME_WINDOW,hang_sample_seconds=HANG_STEP,
                         hang_threshold_seconds=HANG_THRESHOLD,hardware_sample_seconds=HARDWARE_STEP,

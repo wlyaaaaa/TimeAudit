@@ -32,6 +32,7 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertEqual(first["last_observed"], t+3)
         self.assertNotEqual(first["id"],second["id"])
         self.assertEqual(result["summary"]["program_hangs"],2)
+        self.assertFalse(result["summary"]["hang_complete"])
         self.assertIsNone(result["fps"]["sources"][0]["process_name"])
         history = result["game_history"]
         self.assertEqual((history["game_name"],history["seconds"]), ("Game",6))
@@ -78,8 +79,31 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertIsNone(result["summary"]["game_events"])
         self.assertIsNone(result["summary"]["program_hangs"])
         self.assertFalse(result["summary"]["hang_complete"])
+        self.assertIsNone(result["summary"]["program_sampled_at"])
         self.assertIsNone(result["game_history"]["played"])
         self.assertEqual(result["summary"]["game_uncovered_seconds"],86400)
+
+    def test_hang_counts_distinguish_sampled_zero_excluded_day_and_empty_day(self):
+        now = dt.datetime(2026, 11, 28, 16, tzinfo=dt.timezone.utc)  # Beijing midnight
+        yesterday = now - reader.DAY
+        excluded = yesterday - reader.DAY
+        sample_at = reader.format_utc(now - dt.timedelta(seconds=3))
+        evidence = [(excluded, yesterday, None, "", "away", None)]
+        samples = [[yesterday.timestamp(), sample_at, False],
+                   [excluded.timestamp(), None, True], [now.timestamp(), None, False]]
+        row = dict(games=None, hung=None, sampled=samples, bands=None, apps=None, last_frame=None)
+        with (patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "query", return_value=[row]),
+              patch.object(games, "read_archive_game_sessions", return_value=[])):
+            result = reader.read_smooth_history(now)
+        summary = result["summary"]
+        self.assertEqual((summary["program_hangs"], summary["hang_complete"]), (0, False))
+        self.assertEqual(summary["program_sampled_at"], sample_at)
+        self.assertEqual(result["stutters"]["observed_at"]["hang"], sample_at)
+        self.assertEqual([(d["day"], d["program_hangs"], d["hang_complete"], d["program_sampled_at"])
+                          for d in result["daily_stutters"][-3:]],
+                         [("2026-11-27", 0, True, None), ("2026-11-28", 0, False, sample_at),
+                          ("2026-11-29", None, False, None)])
 
     def test_archive_populates_sessions_without_changing_recent_coverage(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
