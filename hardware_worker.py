@@ -1747,9 +1747,11 @@ class HardwareTelemetryWorker:
     def _game_frame_histogram(self, source, rtss_fps, is_presentmon):
         wall, qpc = datetime.datetime.now(datetime.timezone.utc), time.perf_counter()
         app = self._normalize_presentmon_application(self.active_foreground_app)
-        matched = (source and source['foreground_match'] and app
-                   and app == self._normalize_presentmon_application(source['exe']))
-        key = (source['pid'], app) if matched else None
+        source_app = self._normalize_presentmon_application(source['exe']) if source else ""
+        foreground_match = source and source['foreground_match'] and app and app == source_app
+        desktop_renderer = (source and not is_presentmon
+                            and source['exe'].casefold() in self.RTSS_DESKTOP_RENDERERS)
+        key = (source['pid'], source_app) if foreground_match or desktop_renderer else None
         ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
         previous = self._rtss_frame_boundary
         self._rtss_frame_boundary = (key, wall, qpc, ring[:2]) if ring else None
