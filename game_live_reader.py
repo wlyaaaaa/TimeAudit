@@ -6,9 +6,14 @@ import json
 from pathlib import Path, PureWindowsPath
 import time
 
-from game_catalog import catalogs, classify
-from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
-from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+if __package__:
+    from .game_catalog import catalogs, classify
+    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+else:
+    from game_catalog import catalogs, classify
+    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 ROOT = Path(__file__).resolve().parent
 FRESH = dt.timedelta(seconds=15)

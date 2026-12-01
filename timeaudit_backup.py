@@ -13,7 +13,10 @@ import stat
 import subprocess
 import time
 import uuid
-from backup_file_warnings import disk_space_warning, file_warning
+if __package__:
+    from .backup_file_warnings import disk_space_warning, file_warning
+else:
+    from backup_file_warnings import disk_space_warning, file_warning
 
 DEFAULT_BACKUP_DIR = Path(r"G:\80_Backup\TimeAudit\postgresql")
 PG_DUMP_BUDGET_SECONDS = 90 * 60
@@ -353,7 +356,10 @@ def _backup_locked(directory: Path, *, container, db_user, db_name, keep_archive
 
 
 def restore_check(path: Path, *, container="audit-postgres"):
-    from timeaudit_restore_check import start
+    if __package__:
+        from .timeaudit_restore_check import start
+    else:
+        from timeaudit_restore_check import start
     return start(path, container=container)
 
 
@@ -372,7 +378,10 @@ def main(argv=None):
         if args.mode == "backup":
             value = backup(args.backup_dir, container=args.container, db_user=args.db_user, db_name=args.db_name, keep_archives=args.keep_archives)
         elif args.mode in {"restore-status", "finish-restore"}:
-            from timeaudit_restore_check import status, finish
+            if __package__:
+                from .timeaudit_restore_check import status, finish
+            else:
+                from timeaudit_restore_check import status, finish
             value = status() if args.mode == "restore-status" else finish()
         else:
             path = args.archive

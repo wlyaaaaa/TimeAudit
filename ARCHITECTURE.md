@@ -4,6 +4,8 @@
 
 ## 与 PCConfig 的交界
 
+PCConfig 的实况服务把本仓读口加载在独立包内。供它读取的模块在包内相对导入同仓依赖，直接从本仓运行脚本沿用原入口。实况服务正常重载后使用读口的新版代码。
+
 PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 Action 调用的采集和处理脚本由 TimeAudit 维护。面向实况的即时指标及其口径见下文，活动区间和用电结果由本仓的 `personal_activity_reader.py`、`log/power-today.json` 等出口提供。PCConfig 的当前消费入口见它的实况数据接口合同，缺源在 TimeAudit 补。
 
 迁移中的兼容计算和继续放在原处的采集组件仍由 TimeAudit 负责业务语义。对应位置如下：

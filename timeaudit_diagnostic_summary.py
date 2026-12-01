@@ -17,7 +17,10 @@ import shutil
 import subprocess
 import sys
 from typing import Any
-from diagnostic_validation import validate_aggregate
+if __package__:
+    from .diagnostic_validation import validate_aggregate
+else:
+    from diagnostic_validation import validate_aggregate
 
 
 UTC = dt.timezone.utc
@@ -637,7 +640,10 @@ def main(argv: list[str] | None = None) -> int:
                     print(landing.blocked, file=sys.stderr)
                     return 0
         if args.live_static:
-            from live_project_snapshot import export_snapshot
+            if __package__:
+                from .live_project_snapshot import export_snapshot
+            else:
+                from live_project_snapshot import export_snapshot
             export_snapshot(None, None, None, args.live_output, static=True, config_path=args.live_config)
             if landing is not None:
                 print(landing.land(), file=sys.stderr)
@@ -665,7 +671,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.live_output and until_utc - after_utc != LIVE_WINDOW:
             raise RuntimeError("live_window_must_be_24_hours")
         if args.live_output:
-            from live_project_snapshot import export_snapshot
+            if __package__:
+                from .live_project_snapshot import export_snapshot
+            else:
+                from live_project_snapshot import export_snapshot
             def live_aggregate(timeout):
                 values = query_aggregate(after_utc, until_utc, timeout_seconds=timeout)
                 summary = build_summary(values, after_utc=after_utc, until_utc=until_utc, generated_at_utc=now)

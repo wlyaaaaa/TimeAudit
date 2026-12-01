@@ -7,9 +7,14 @@ import json
 from pathlib import PureWindowsPath
 import time
 
-from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-from personal_activity_reader import merge, query
-from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+if __package__:
+    from .game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
+    from .personal_activity_reader import merge, query
+    from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+else:
+    from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
+    from personal_activity_reader import merge, query
+    from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.timedelta(days=1)

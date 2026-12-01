@@ -22,8 +22,12 @@ from threading import Thread
 import time
 import uuid
 
-from timeaudit_diagnostic_summary import STATE_NAMES, parse_utc, format_utc
-from timeaudit_backup import error_summary
+if __package__:
+    from .timeaudit_diagnostic_summary import STATE_NAMES, parse_utc, format_utc
+    from .timeaudit_backup import error_summary
+else:
+    from timeaudit_diagnostic_summary import STATE_NAMES, parse_utc, format_utc
+    from timeaudit_backup import error_summary
 
 UTC = dt.timezone.utc
 SCHEMA = "timeaudit.personal-activity.v1"
@@ -214,7 +218,10 @@ def rank_history_sql(sql, *, disk=False, network=False):
     source = re.search(r"(?m)^FROM public\.activity_process_stats\([^\n]+\)$", sql)
     if not source:
         return sql
-    from process_activity_retention import DISK_ACTIVE, IDENTITY_SQL, NETWORK_ACTIVE
+    if __package__:
+        from .process_activity_retention import DISK_ACTIVE, IDENTITY_SQL, NETWORK_ACTIVE
+    else:
+        from process_activity_retention import DISK_ACTIVE, IDENTITY_SQL, NETWORK_ACTIVE
 
     columns = list(dict.fromkeys(re.findall(r"\b(?:sum|max)\((\w+)\)", sql)))
     aggregates = []
