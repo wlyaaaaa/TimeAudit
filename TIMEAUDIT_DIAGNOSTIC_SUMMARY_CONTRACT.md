@@ -94,4 +94,8 @@ The v1 envelope includes data_quality: distinct sampling seconds, rapid adjacent
 
 The collector adds measurement_quality, collector_instance_id and collector_sample_seq without rewriting old rows. Missing sensor readings remain null; a fresh LHM NVIDIA temperature list without a core Hot Spot sensor reports `gpu_hotspot_source=unsupported` rather than substituting Memory Junction. PostgreSQL is read-only with a 12-second statement timeout and 1-second lock timeout; the wrapper bounds the process to 14 seconds/output and rejects unexpected aggregate fields or numeric types. The single hardware aggregation reads exact samples for the requested window; `activity_system_hour` summarizes process activity, not these hardware and FPS fields.
 
+The diagnostic `one_percent_low_fps_average` averages the rolling readings in
+the hardware facts. Session `low_fps` and its first recorded date come from
+the [smoothness history reader's frame distributions](ARCHITECTURE.md#游戏局内最低-1-与帧耗时分布).
+
 PCConfig Get-ComputerStutterDiagnostic.ps1 combines history with native BLG, bounded Windows events and a short current snapshot only when appropriate. See DIAGNOSTICS_OPERATIONS.md for qualified interpreter paths, interpretation and backup verification levels.

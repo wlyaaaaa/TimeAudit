@@ -94,6 +94,7 @@ class ReliabilityTests(unittest.TestCase):
         obj.dpc_checker = types.SimpleNamespace(get_latency_us=lambda: 0)
         obj._read_rtss_fps_snapshot = lambda pid: None
         obj._select_presentmon_window = lambda *args: []
+        obj._game_frame_histogram = lambda *args: None
         obj._render_active = lambda: False
         obj._resolve_fps_capture_state = lambda **kwargs: ("source_unavailable", "gpu_source_unavailable")
         obj.network_metrics = {"ping_ms": None, "packet_loss": False, "jitter": 0}
