@@ -26,7 +26,9 @@ WITH b AS NOT MATERIALIZED (
   SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e
 ), frames AS MATERIALIZED (
   SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
-         h.current_fps AS fps, CASE WHEN h.average_fps BETWEEN 0.5 AND 1000 THEN h.average_fps END AS average
+         h.current_fps AS fps, CASE WHEN h.average_fps BETWEEN 0.5 AND 1000 THEN h.average_fps END AS average,
+         (h.measurement_quality->'game_frame_histogram'->>'frame_count')::bigint AS frame_count,
+         (h.measurement_quality->'game_frame_histogram'->>'stutter_count')::bigint AS stutter_count
   FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.e - interval '1 day'
     AND h.timestamp < b.e AND ({valid})
 ), edges AS (
@@ -44,10 +46,15 @@ WITH b AS NOT MATERIALIZED (
 ), app_samples AS (
   SELECT name,date_bin('30 seconds',at,'2000-01-01+00'::timestamptz) AS bin,sum(average) AS total,
          count(average) AS n,avg(average) AS fps FROM frames WHERE name IS NOT NULL GROUP BY name,bin
+), app_stutters AS (
+  SELECT name, CASE WHEN count(frame_count)=count(*) AND count(stutter_count)=count(*)
+                   THEN round(100.0*sum(stutter_count)/nullif(sum(frame_count),0),2) END AS stutter_pct
+  FROM frames WHERE name IS NOT NULL GROUP BY name
 ), apps AS (
   SELECT a.name AS process_name,round(d.seconds,1) AS seconds,sum(total)/nullif(sum(n),0) AS fps,
-         percentile_cont(0.1) WITHIN GROUP (ORDER BY fps) AS low
-  FROM app_samples a JOIN durations d USING(name) GROUP BY a.name,d.seconds
+         percentile_cont(0.1) WITHIN GROUP (ORDER BY fps) AS low, s.stutter_pct
+  FROM app_samples a JOIN durations d USING(name) JOIN app_stutters s USING(name)
+  GROUP BY a.name,d.seconds,s.stutter_pct
 ), game_frames AS (
   SELECT g.seq,date_bin('{game_window} seconds',h.timestamp,'2000-01-01+00'::timestamptz) AS at,
          max(h.frametime_ms) AS ms,max(h.timestamp) AS observed_at,
