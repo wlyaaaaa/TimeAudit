@@ -519,8 +519,8 @@ function Restart-Main($reason) {
         if (-not (Stop-MainForRestart $reason)) { return }
         Restart-ViaTask 'TimeAudit_WatchdogRestart_tmp' $py ('"{0}"' -f $script) 'E:\Projects\Tools\TimeAudit'
         $now = Find-MainProc
-        if ($now) { Log ("RESTART OK - main.py PID {0}" -f $now.ProcessId) }
-        else      { Log "RESTART FAILED - main.py still down" }
+        if ($now) { Log ("main.py launch observed, candidate PID {0}. Awaiting telemetry confirmation." -f $now.ProcessId) }
+        else      { Log "main.py launch unconfirmed at the first process check" }
     }
 }
 
