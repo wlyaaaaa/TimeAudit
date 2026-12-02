@@ -113,10 +113,15 @@ SQL = GAME_HISTOGRAMS + """
     WHERE h.timestamp >= b.s AND h.timestamp < b.e AND h.timestamp >= g.s AND h.timestamp < g.e
       AND ({game_frame_match}) AND ({valid}) OFFSET 0
   ) h GROUP BY 1,2
-), hung AS (
-  SELECT a.timestamp,a.process_key,a.os_pid,r.process_name FROM public.fact_process_activity a
-    LEFT JOIN public.dim_process_registry r USING(process_key), b
+), hung_hits AS MATERIALIZED (
+  SELECT a.timestamp,a.process_key,a.os_pid FROM public.fact_process_activity a,b
   WHERE a.timestamp >= b.s AND a.timestamp < b.e AND a.is_not_responding=1
+), hung_names AS MATERIALIZED (
+  SELECT k.process_key,r.process_name FROM (SELECT DISTINCT process_key FROM hung_hits) k
+  LEFT JOIN LATERAL (SELECT process_name FROM public.dim_process_registry
+                     WHERE process_key=k.process_key OFFSET 0) r ON true
+), hung AS (
+  SELECT h.*,r.process_name FROM hung_hits h LEFT JOIN hung_names r USING(process_key)
 ), windows AS (
   SELECT first+i*interval '24 hours' AS s,least(e,first+(i+1)*interval '24 hours') AS e
   FROM (SELECT date_trunc('day',s,'Asia/Shanghai') AS first,e FROM b) days,generate_series(1,7) i
@@ -131,12 +136,16 @@ SQL = GAME_HISTOGRAMS + """
 ), sampled AS (
   -- Only an entirely excluded window is known complete. Activity rows carry no scan receipt.
   SELECT w.s, w.s < w.e AND isempty(w.eligible) AS complete, (
-    SELECT max(hit.at) FROM unnest(w.eligible) AS span(r) CROSS JOIN LATERAL (
-      SELECT a.timestamp AS at,a.is_not_responding AS hang_flag FROM public.fact_process_activity a
-      WHERE a.timestamp >= w.lower_bound AND a.timestamp < w.upper_bound
-        AND a.timestamp >= lower(span.r) AND a.timestamp < upper(span.r)
-      ORDER BY a.timestamp DESC FETCH FIRST 1 ROW WITH TIES
-    ) hit WHERE hit.hang_flag IN (0,1)
+    SELECT hit.at
+    FROM (SELECT r, lower(r) AS lo FROM unnest(w.eligible) AS u(r) ORDER BY lo DESC OFFSET 0) span
+    CROSS JOIN LATERAL (
+      SELECT h.at FROM (
+        SELECT a.timestamp AS at,a.is_not_responding AS hang_flag FROM public.fact_process_activity a
+        WHERE a.timestamp >= w.lower_bound AND a.timestamp < w.upper_bound
+          AND a.timestamp >= span.lo AND a.timestamp < upper(span.r)
+        ORDER BY a.timestamp DESC FETCH FIRST 1 ROW WITH TIES
+      ) h WHERE h.hang_flag IN (0,1) LIMIT 1
+    ) hit ORDER BY span.lo DESC LIMIT 1
   ) AS at
   FROM hang_windows w
 )
