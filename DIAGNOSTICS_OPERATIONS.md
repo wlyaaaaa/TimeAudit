@@ -320,4 +320,11 @@ Tests: project pytest regressions; native `test_timeaudit_state.ahk`; PCConfig
 and leave production dependencies unchanged when installing test-only packages.
 ## 实况自动运行结果
 
+守护实际尝试导出网站快照后，在原 telemetry_watchdog.log 追加一行：
+live snapshot outcome: started=<守护本轮起时> ended=<导出结束时> status=<结果>。
+时间带时区；updated 表示导出退出 0 且本次确实写入快照，
+partial_timeout 表示超时前已写入本轮部分读数，timeout 表示超时且未写入，
+failed 表示报错或未确认写入。快照仍新、另一轮正在导出时照旧跳过；
+守护健康状态及计划任务退出码各自沿用原口径。
+
 现有项目快照各版的 `automatic_results` 输出 21–24：数据库提交、CSV 入库、Grafana 自检、待写样本补入。数据库发布流程另保留最近失败阶段和时刻（`log/*_failure_lane3.json`）；既有成功心跳仍用于判最近写成。CSV 复用原入库结果及待入份数，Grafana 复用守护 `watchdog_outcome.json` 的实际自检，其他自检中断时保留原 Grafana 结果时刻。Grafana 给服务结果，逐张看板没有出图回执。

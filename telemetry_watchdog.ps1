@@ -743,7 +743,7 @@ function Start-TimeAuditSnapshotProcess([string[]]$arguments) {
 
 function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveSnapshotMutex') {
     $liveOutput = Join-Path $PSScriptRoot 'log\live.snapshot.json'
-    if (Test-HeartbeatFresh $liveOutput 120) { return }
+    if (Test-HeartbeatFresh $liveOutput 120) { return 'current' }
     $mutex = $null
     $locked = $false
     $liveProcess = $null
@@ -751,20 +751,32 @@ function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveS
         $mutex = [System.Threading.Mutex]::new($false, $mutexName)
         try { $locked = $mutex.WaitOne(0) }
         catch [System.Threading.AbandonedMutexException] { $locked = $true }
-        if (-not $locked -or (Test-HeartbeatFresh $liveOutput 120)) { return }
+        if (-not $locked) { return 'in_progress' }
+        if (Test-HeartbeatFresh $liveOutput 120) { return 'current' }
+        $snapshotStarted = [datetime]::UtcNow
         Log 'live snapshot export started'
         $liveProcess = Start-TimeAuditSnapshotProcess @('-B', ('"'+(Join-Path $PSScriptRoot 'timeaudit_diagnostic_summary.py')+'"'), '--hours', '24', '--live-output', ('"'+$liveOutput+'"'))
-        if (-not $liveProcess.WaitForExit(35000)) {
+        $completed = $liveProcess.WaitForExit(35000)
+        if (-not $completed) {
             $liveProcess.Kill()
             $liveProcess.WaitForExit()
             Log 'live snapshot export timed out'
-        } elseif ($liveProcess.ExitCode -eq 0 -and (Test-HeartbeatFresh $liveOutput 120)) {
-            Log 'live snapshot file updated'
-        } else {
-            Log ('live snapshot file not updated; export exit={0}' -f $liveProcess.ExitCode)
         }
+        $written = Get-Item -LiteralPath $liveOutput -ErrorAction SilentlyContinue
+        $updated = $written -and $written.LastWriteTimeUtc -ge $snapshotStarted
+        if (-not $completed) {
+            if ($updated) { return 'partial_timeout' }
+            return 'timeout'
+        }
+        if ($liveProcess.ExitCode -eq 0 -and $updated) {
+            Log 'live snapshot file updated'
+            return 'updated'
+        }
+        Log ('live snapshot file not updated; export exit={0}' -f $liveProcess.ExitCode)
+        return 'failed'
     } catch {
-        Log ('live snapshot export failed: {0}' -f $_.Exception.GetType().Name)
+        Log ('live snapshot export failed: {0}' -f $_.Exception.GetBaseException().GetType().Name)
+        return 'failed'
     } finally {
         if ($liveProcess) { $liveProcess.Dispose() }
         if ($locked) { try { $mutex.ReleaseMutex() } catch { } }
@@ -797,7 +809,10 @@ function Invoke-TimeAuditWatchdogCycle([string]$watchdogMutexName) {
         if ($watchdogMutex) { $watchdogMutex.Dispose() }
     }
     # A skipped or failed recovery must not prevent this bounded display-only writer.
-    $null = Write-TimeAuditLiveSnapshot
+    $snapshot = Write-TimeAuditLiveSnapshot
+    if ($snapshot -notin @('current','in_progress')) {
+        Log ('live snapshot outcome: started={0:o} ended={1:o} status={2}' -f $watchdogStartedAt, [DateTimeOffset]::Now, $snapshot)
+    }
     return $watchdogExitCode
 }
 
