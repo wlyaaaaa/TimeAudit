@@ -33,6 +33,19 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 - `hardware_worker.py`：整机硬件与帧率，写 `fact_system_hardware`。NVML 无效数据不截成正常值；使用有效 LHM 回退，否则存 NULL，历史异常保留。
 - `lifecycle_worker.py`：进程 START/EXIT、退出码和存活时长；在进程存在时持有必要句柄，写 `fact_process_lifecycle_events`。
 
+### 实况读取和水位
+
+PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判旧；TimeAudit 管原采样、入库和聚合含义。重页外层轮询可比历史产出快，不会重新采样。排查时先区分原样本、聚合窗口结束和页面读回时间。
+
+| 实况读数 | TimeAudit 生产入口 | 最近一次成功看什么 |
+| --- | --- | --- |
+| 即时硬件、当前功耗与盘 I/O；历史图 | `hardware_worker.py` 的同轮共享内存和 `fact_system_hardware`。PCConfig 即时读口约五秒读回；24 小时曲线分钟级，七日和长期在后台分组取。 | 即时用共享内存原始样本时间；历史用该图对应表的最后有效样本与实际窗口。入库证据从 `timeaudit_health.py` 的 `database` 读，采集心跳不补历史缺口。盘容量、目录盘点和自动清理由 PCConfig 供数。 |
+| 卡顿、帧率、程序无响应 | `hardware_worker.py` 采 RTSS 或 PresentMon；`activity_worker.py` 写原进程无响应观测；`smooth_history_reader.py` 读取当天和七日证据；卡死留现场仍由前述兼容程序采集。历史面板半小时重算。 | 查 `fps.sources_at`、`stutters.observed_at.game/hang`、`program_sampled_at` 和窗口覆盖；现用帧源状态另从 `timeaudit_health.py` 的 `database.fps_state` 看。无需收帧的明确活动窗和应收未收分开。 |
+| 用电汇总和功率曲线 | `fact_system_hardware` 的功耗字段供历史及近况曲线；`telemetry_watchdog.ps1` 写 `log/power-today.json`。实况当天功率曲线有一分钟子档，区间统计沿半小时档。 | 查曲线的最后有效样本和覆盖；日用电另核原回执的 `written_at` 及日期。CPU/GPU 估算与整机传感读数范围不同。 |
+| 谁在占 | `activity_worker.py`、`context_worker.py` 产进程、资源和前台证据；PCConfig 的 `computer_panels_a.py` 取已完成查询。24 小时争抢一分钟重读，其它历史汇总和七日争抢半小时。 | 当前看本轮进程样本；历史看各面板的成功读数和窗尾。遇到面板查询失败，单看主采集器是否健康还不能定已修复。 |
+| 电脑和手机使用时间 | `TimeAudit.ahk` 记录、`ingest.py` 入库，`personal_activity_reader.py` 读用机区间；`live_usage.py` 用 Windows 电源事件补关机证据；PCConfig 半小时读历史，手机联显仍取原手机收取。 | 查 `log/ahk_health.json` 的 `committed_until_utc`、`log/ingester_heartbeat.json` 及 `app_usage_logs` 的实际入库覆盖；手机用自己的采集水位。主机心跳、采集待写和已入库三者不能互相代替。 |
+| 安全事件及数据库大小 | `lifecycle_worker.py` 和 `dim_process_registry` 提供进程起止、签名及提权；PCConfig 另读 Windows 防护/更新及原系统审计。数据库大小由 PCConfig 的存储读口每小时执行原 Grafana 查询。 | 生命周期看 `log/lifecycle_health.json` 及最近实际已入库批次，审计看分类本身的读数和事件时间。大小看存储页的 `database.at` 及该项读取结果；最近一次数据库写入时刻不是容量查询时刻。 |
+
 ## 表与关键含义
 
 完整字段、索引与扩展由 [schema.sql](schema.sql) 定义。
