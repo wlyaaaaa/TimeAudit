@@ -469,7 +469,27 @@ function Restart-Lhm($reason) {
 
     $task = Get-ScheduledTask -TaskName $lhmTaskName -ErrorAction SilentlyContinue
     if ($task) {
-        Start-ScheduledTask -TaskName $lhmTaskName
+        # Stopping the process and retiring its Windows task instance are asynchronous.
+        # A start requested while the old instance is still running is ignored.
+        $retireBy = (Get-Date).AddSeconds(30)
+        while ($task -and $task.State -in 'Running','Queued') {
+            if (Test-LhmEndpoint) {
+                Log "RECOVERY OK - LibreHardwareMonitor endpoint fresh without another start"
+                return
+            }
+            if ((Get-Date) -ge $retireBy) {
+                Log "RECOVERY FAILED - LibreHardwareMonitor previous task instance did not release"
+                return
+            }
+            Start-Sleep -Seconds 1
+            $task = Get-ScheduledTask -TaskName $lhmTaskName -ErrorAction SilentlyContinue
+        }
+        if (-not $task -or $task.State -ne 'Ready') {
+            Log "RECOVERY FAILED - LibreHardwareMonitor registered task is not ready"
+            return
+        }
+        try { Start-ScheduledTask -TaskName $lhmTaskName -ErrorAction Stop }
+        catch { Log "RECOVERY FAILED - LibreHardwareMonitor scheduler did not accept start"; return }
     } else {
         Restart-ViaTask 'TimeAudit_WatchdogLhmRestart_tmp' $lhmExe '' 'E:\Projects\Tools\TimeAudit'
     }
