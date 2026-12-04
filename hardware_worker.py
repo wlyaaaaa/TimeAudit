@@ -1512,10 +1512,7 @@ class HardwareTelemetryWorker:
             pass
 
     def _read_gpu_throttle_reasons(self):
-        """隔离的降频原因读取。GeForce 同样支持该接口(本机 NVIDIA 驱动实测返回 0x0，AI 所谓"仅
-        Tesla/Quadro 支持→GeForce 必崩"的结论被实机证伪)，但不同驱动/pynvml 版本里该函数已从
-        ...ThrottleReasons 改名为 ...EventReasons。任一失败都返回 0 且绝不上抛——防止单个非致命
-        调用拖垮整块 GPU 采集并触发 nvmlShutdown 级联重载，把温度/时钟/占用全部清零。"""
+        """读取驱动原因位；两种 NVML 接口均不可用时留空，保留同轮其他 GPU 读数。"""
         for fn_name in ("nvmlDeviceGetCurrentClocksEventReasons", "nvmlDeviceGetCurrentClocksThrottleReasons"):
             fn = getattr(pynvml, fn_name, None)
             if fn is None:
@@ -1524,7 +1521,7 @@ class HardwareTelemetryWorker:
                 return int(fn(self.gpu_handle)) & 0x7FFF
             except Exception:
                 continue
-        return 0
+        return None
 
     def _read_gpu_pcie_util(self):
         """隔离的 PCIe 吞吐利用率读取；任一失败返回 0，不连累其余 GPU 指标。"""
