@@ -3142,14 +3142,6 @@
                         "color": "purple",
                         "index": 5
                       },
-                      "板卡限制": {
-                        "color": "yellow",
-                        "index": 6
-                      },
-                      "显示时钟限制": {
-                        "color": "light-purple",
-                        "index": 7
-                      },
                       "同步加速限制": {
                         "color": "dark-purple",
                         "index": 8
@@ -3158,9 +3150,17 @@
                         "color": "light-blue",
                         "index": 9
                       },
+                      "显示时钟限制": {
+                        "color": "light-purple",
+                        "index": 7
+                      },
                       "未知限频原因": {
                         "color": "gray",
                         "index": 10
+                      },
+                      "板卡限制": {
+                        "color": "yellow",
+                        "index": 6
                       },
                       "没限频": {
                         "color": "green",
@@ -4009,5 +4009,5 @@
       }
     }
   ],
-  "version": 43
+  "version": 44
 }
