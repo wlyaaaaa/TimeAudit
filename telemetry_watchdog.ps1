@@ -175,7 +175,7 @@ function Get-DockerDesktopState {
     if ($status.Success -and -not $status.TimedOut) {
         try {
             $value = ($status.Output | ConvertFrom-Json -ErrorAction Stop).Status
-            if ($value -in @('stopped', 'running')) { return [string]$value }
+            if ($value -in @('stopped', 'running', 'starting', 'stopping', 'paused')) { return [string]$value }
         } catch { }
     }
     return 'unknown'
@@ -200,7 +200,9 @@ function Get-DockerLayerFault([long]$NowSeconds) {
 }
 
 function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) {
-    $unavailable = $Status -in @('stopped', 'running')
+    $engineDownStates = @('stopped', 'running', 'unknown')
+    $unavailable = $Status -in $engineDownStates  # The engine API has already failed, even if Desktop status could not be read.
+    $outageSeconds = 600
     $restartTimeout = 120
     $startupGrace = 180
     $state = @{ Version = 1; Since = 0L; Last = 0L; Attempted = $false; FallbackAfter = 0L; Incidents = @() }
@@ -239,16 +241,16 @@ function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTi
         $state.Attempted = $false; $state.FallbackAfter = 0L
     }
     if (-not $unavailable) {
-        # Starting, stopping and unreadable status break continuity.
+        # An observed transition or a healthy engine breaks the outage.
         $state.Since = 0L; $state.Last = 0L
     } else {
-        if ($state.Since -eq 0 -or $NowSeconds -lt $state.Last -or $NowSeconds - $state.Last -gt 180) { $state.Since = $NowSeconds }
+        if ($state.Since -eq 0 -or $NowSeconds -lt $state.Last -or $NowSeconds - $state.Last -ge $outageSeconds) { $state.Since = $NowSeconds }
         $state.Last = $NowSeconds
     }
     $unavailableFor = $NowSeconds - $state.Since
     $confirmedFault = $Status -eq 'stopped' -and $lastIncident.Reason -eq 'layer_not_mounted' -and
         -not $lastIncident.RecoveredAt -and $NowSeconds - $lastIncident.FailedAt -le 240
-    $restart = $unavailable -and -not $state.Attempted -and ($confirmedFault -or $unavailableFor -ge 600)
+    $restart = $unavailable -and -not $state.Attempted -and ($confirmedFault -or $unavailableFor -ge $outageSeconds)
     $fallback = $state.Attempted -and $state.FallbackAfter -gt 0 -and $NowSeconds -ge $state.FallbackAfter -and
         ($Status -eq 'absent' -or ($unavailable -and $unavailableFor -ge $startupGrace))
     if ($fallback) {
@@ -257,7 +259,7 @@ function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTi
             $null = Restore-UnavailableDocker 'healthy'
             return $true
         }
-        if ($Status -ne 'absent' -and (Get-DockerDesktopState) -notin @('running', 'stopped')) {
+        if ($Status -ne 'absent' -and (Get-DockerDesktopState) -notin $engineDownStates) {
             $fallback = $false
             $state.Since = 0L; $state.Last = 0L
         }
@@ -283,7 +285,7 @@ function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTi
         Remove-Item -LiteralPath $dockerRecoveryState -Force -ErrorAction SilentlyContinue
         return $false
     }
-    if ($Status -in @('unknown', 'absent') -and -not $state.Incidents -and -not $hasState) { return $false }
+    if (-not $unavailable -and -not $state.Incidents -and -not $hasState) { return $false }
     $temporary = $dockerRecoveryState + '.' + $PID + '.tmp'
     try {
         [IO.File]::WriteAllText($temporary, ($state | ConvertTo-Json -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))

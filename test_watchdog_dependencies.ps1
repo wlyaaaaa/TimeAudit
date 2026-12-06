@@ -148,10 +148,10 @@ Assert-Equal $saved.Incidents.Count 1 'vendor log re-read does not duplicate the
 Assert-Equal $saved.Incidents[0].RecoveredAt 1100040 'first successful API read closes the incident durably'
 
 foreach ($case in @(
-    @{Output='{"Status":"stopped"}'; Success=$false; Timeout=$false},
-    @{Output='{"Status":"stopped"}'; Success=$true; Timeout=$true},
-    @{Output='not json'; Success=$true; Timeout=$false},
-    @{Output='{"Status":"starting"}'; Success=$true; Timeout=$false})) {
+    @{Output='{"Status":"stopped"}'; Success=$false; Timeout=$false; Transition=$false},
+    @{Output='{"Status":"stopped"}'; Success=$true; Timeout=$true; Transition=$false},
+    @{Output='not json'; Success=$true; Timeout=$false; Transition=$false},
+    @{Output='{"Status":"starting"}'; Success=$true; Timeout=$false; Transition=$true})) {
     Reset-Scenario
     $script:engine=$false
     $now=[DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -159,20 +159,18 @@ foreach ($case in @(
     $script:desktopStatus=$case.Output; $script:statusSuccess=$case.Success; $script:statusTimeout=$case.Timeout
     $null=Restore-TimeAuditDependencies
     $saved=Get-Content -LiteralPath $dockerRecoveryState -Raw | ConvertFrom-Json
-    Assert-Equal $saved.Since 0 'unknown or starting Desktop breaks outage continuity'
-    Assert-Equal @($commands | Where-Object {$_ -match '^desktop restart'}) @() 'unknown status cannot restart Docker'
-    Assert-Equal $killed.Count 0 'unknown status cannot terminate processes'
+    Assert-Equal $saved.Since $(if ($case.Transition) {0} else {$now-660}) 'only a known transition clears the outage'
+    Assert-Equal @($commands | Where-Object {$_ -match '^desktop restart'}) $(if ($case.Transition) {@()} else {@('desktop restart --timeout 110')}) 'a sustained API outage recovers even with unreadable status'
+    Assert-Equal $killed.Count 0 'the first attempt never immediately stops processes'
 }
 
 Reset-Scenario
 $script:engine=$false
 0..9 | ForEach-Object { $null=Restore-UnavailableDocker 'stopped' (2000000 + $_ * 60) }
 $null=Restore-UnavailableDocker 'unknown' 2000550
+Assert-Equal $commands.Count 0 'the unknown observation does not act before ten minutes'
 $null=Restore-UnavailableDocker 'stopped' 2000600
-1..9 | ForEach-Object { $null=Restore-UnavailableDocker 'stopped' (2000600 + $_ * 60) }
-Assert-Equal $commands.Count 0 'unknown cannot contribute elapsed time'
-$null=Restore-UnavailableDocker 'stopped' 2001200
-Assert-Equal $commands.Count 1 'a fresh ten-minute interval can recover'
+Assert-Equal $commands.Count 1 'an unreadable Desktop observation preserves the same ten-minute interval'
 
 Reset-Scenario
 $script:engine=$false
@@ -227,16 +225,16 @@ Assert-Equal $startedTasks.Count 0 'real stop permission failure defers bootstra
 Assert-Equal ((Get-Content -LiteralPath $dockerRecoveryState -Raw | ConvertFrom-Json).Attempted) $true 'permission failure retains attempt latch'
 
 foreach ($case in @(
-    @{Output='{"Status":"starting"}'; Success=$true; Timeout=$false},
-    @{Output='{"Status":"stopped"}'; Success=$true; Timeout=$true},
-    @{Output='not json'; Success=$true; Timeout=$false})) {
+    @{Output='{"Status":"starting"}'; Success=$true; Timeout=$false; Transition=$true},
+    @{Output='{"Status":"stopped"}'; Success=$true; Timeout=$true; Transition=$false},
+    @{Output='not json'; Success=$true; Timeout=$false; Transition=$false})) {
     Reset-Scenario
     $script:candidates=$fallbackCandidates; $script:engine=$false; $script:restartOK=$false
     $script:desktopStatus=$case.Output; $script:statusSuccess=$case.Success; $script:statusTimeout=$case.Timeout
     0..15 | ForEach-Object { $null=Restore-UnavailableDocker 'stopped' (4300000 + $_ * 60) }
     $null=Restore-UnavailableDocker 'running' 4300960
-    Assert-Equal $killed.Count 0 'starting or unknown post-restart status prevents termination'
-    Assert-Equal $startedTasks.Count 0 'one later running observation cannot bypass startup grace'
+    Assert-Equal $killed.Count $(if ($case.Transition) {0} else {3}) 'only a known start prevents specific Desktop fallback'
+    Assert-Equal $startedTasks.Count $(if ($case.Transition) {0} else {1}) 'unreadable status with another failed API check uses the same bootstrap'
 }
 
 foreach ($status in 'stopped','running') {
