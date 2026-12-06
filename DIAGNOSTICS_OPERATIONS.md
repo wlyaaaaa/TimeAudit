@@ -62,11 +62,11 @@ The existing watchdog also restores the Docker dependencies before checking
 collectors. If Docker Desktop has exited, it invokes the existing registered
 `TimeAudit_AutoStart` task if it is enabled and idle, and checks
 readiness on the next minute's cycle. This preserves the registered interactive
-startup context instead of duplicating it in an ad hoc process. If Desktop is
-still present while the API is unavailable, successful JSON output from
-`docker desktop status --format json` with `Status=running` or `Status=stopped`
-counts toward a ten-minute outage. Starting, stopping and unknown status
-observations reset that window, as do observation gaps over three minutes.
+startup context instead of duplicating it in an ad hoc process. While Desktop
+is still present, consecutive failed engine API checks count toward a ten-minute
+outage even when `docker desktop status --format json` cannot be read. A known
+start, stop in progress, pause, healthy engine, or a gap of ten minutes without
+an observation clears that window.
 A stopped engine with the recent Docker Linux/WSL fatal `layer not mounted`
 event can use the same official `desktop restart --timeout 110` on its first
 confirmed stopped probe. The watchdog only reads the tail of Docker's current
@@ -74,9 +74,9 @@ and previous backend logs for this event. Ordinary container cleanup warnings
 during startup and unreadable Desktop status never qualify for a fast restart.
 Other outages need ten continuous minutes. Either restart is bounded to 120 seconds.
 The watchdog reserves those 120 seconds plus three minutes for startup before
-considering fallback. Before stopping any processes it rechecks the API and
-requires a fresh `running` or `stopped` status and three minutes of outage
-observations since the last transition or gap. The fallback stops only
+considering fallback. Before stopping any processes it rechecks the engine API;
+an unreadable Desktop status still counts if the API fails again. A known
+transition resets the outage window. The fallback stops only
 `Docker Desktop.exe`, `com.docker.backend.exe`, `com.docker.build.exe` and
 `docker-desktop.exe` whose executable paths are inside the Docker installation
 directory, then invokes the existing `TimeAudit_AutoStart` task. If Desktop
