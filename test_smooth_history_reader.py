@@ -82,6 +82,28 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertIsNone(result["summary"]["program_sampled_at"])
         self.assertIsNone(result["game_history"]["played"])
         self.assertEqual(result["summary"]["game_uncovered_seconds"],86400)
+        self.assertEqual(result["summary"]["game_uncovered_spans"],
+                         [((now-reader.DAY).timestamp(), now.timestamp())])
+
+    def test_game_coverage_separates_missing_identity_and_frames(self):
+        now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
+        start = now - reader.DAY
+        at = lambda seconds: start + dt.timedelta(seconds=seconds)
+        evidence = [
+            (start, at(10), 1, r"C:\Program Files\App.exe", "unknown", None),
+            (at(20), at(30), 2, r"C:\Games\Game.exe", "game", "Game"),
+            (at(30), now, 3, r"C:\Program Files\Editor.exe", "non_game", None),
+        ]
+        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        with (patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "query", return_value=[row]),
+              patch.object(games, "read_archive_game_sessions", return_value=[])):
+            result = reader.read_smooth_history(now)
+        summary = result["summary"]
+        self.assertEqual(summary["game_uncovered_spans"], [(at(10).timestamp(), at(20).timestamp())])
+        self.assertEqual((summary["game_uncovered_seconds"], summary["game_unrecognized_seconds"]), (10, 10))
+        self.assertFalse(summary["game_complete"])
+        self.assertIsNone(result["game_history"]["latest_session"]["game_events"])
 
     def test_hang_counts_distinguish_sampled_zero_excluded_day_and_empty_day(self):
         now = dt.datetime(2026, 11, 28, 16, tzinfo=dt.timezone.utc)  # Beijing midnight

@@ -178,13 +178,16 @@ def package_identity(path, _minute):
         family = f"{name}_{details[-1]}".casefold() if details else ""
         if family == "microsoft.gamingapp_8wekyb3d8bbwe":
             return NON_GAME
+        if not any(aumid.startswith(family + "!") for aumid in windows):
+            return NON_GAME
         manifest = load_catalog(ElementTree.parse, Path(parent) / "AppxManifest.xml")
         if manifest:
             for app in manifest.findall(".//{*}Application"):
                 aumid = family + "!" + app.get("Id", "").casefold()
                 if parent / app.get("Executable", "") == path and aumid in windows:
                     return "game", manifest.findtext("./{*}Properties/{*}DisplayName") or name
-    return UNKNOWN
+        return UNKNOWN
+    return NON_GAME
 
 
 @lru_cache(maxsize=2)
@@ -245,4 +248,5 @@ def classify(executable):
         if len(matched) == 1:
             name, creative = next(iter(matched))
             return NON_GAME if creative else ("game", name)
-    return UNKNOWN
+        return UNKNOWN
+    return NON_GAME

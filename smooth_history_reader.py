@@ -9,11 +9,11 @@ import time
 
 if __package__:
     from .game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from .personal_activity_reader import ActivityQueryError, merge, query
+    from .personal_activity_reader import ActivityQueryError, merge, missing, query
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from personal_activity_reader import ActivityQueryError, merge, query
+    from personal_activity_reader import ActivityQueryError, merge, missing, query
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -304,9 +304,11 @@ def read_smooth_history(until=None, *, timeout=20):
         active[key,pid] = prior
 
     known = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind in ("away","non_game"))
+    recorded = merge((s.timestamp(),e.timestamp()) for s,e,_,_,_,_ in evidence)
+    identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
     sampled = {a: (at, complete) for a, at, complete in data["sampled"] or []}
 
-    def counts(start, end):
+    def counts(start, end, *, include_gaps=False):
         a,b = start.timestamp(),end.timestamp()
         seen = [event for event in events if a <= event["start"] < b]
         observed = sum(event["kind"] == "game" for event in seen)
@@ -314,10 +316,16 @@ def read_smooth_history(until=None, *, timeout=20):
         covered = merge((max(a,s),min(b,e)) for s,e in known+measured if a < e and b > s)
         game_complete = covered == [(a,b)]
         program_at, hang_complete = sampled.get(a, (None, False))
+        clip = lambda spans: [(max(a,s), min(b,e)) for s,e in spans if a < e and b > s]
+        present = clip(recorded)
+        gaps = missing(present, a, b)
+        unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
-                    game_uncovered_seconds=round(max(0,b-a-sum(e-s for s,e in covered)),3),
+                    game_uncovered_seconds=round(sum(e-s for s,e in gaps),3),
+                    game_unrecognized_seconds=round(max(0,unrecognized),3),
                     program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
-                    hang_complete=hang_complete,program_sampled_at=program_at)
+                    hang_complete=hang_complete,program_sampled_at=program_at,
+                    **({"game_uncovered_spans": gaps} if include_gaps else {}))
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
@@ -327,7 +335,7 @@ def read_smooth_history(until=None, *, timeout=20):
     fill_archive_game_sessions(history, lower, deadline)
     read_archive_lows(history, lower, deadline)
     history["low_fps_since"] = remember_low_fps_date(history)
-    summary = counts(start,until)
+    summary = counts(start,until,include_gaps=True)
     return dict(summary=summary,game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
                     **counts(week+i*DAY,min(week+(i+1)*DAY,until))) for i in range(7)],
