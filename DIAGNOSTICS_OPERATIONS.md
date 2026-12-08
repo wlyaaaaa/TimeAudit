@@ -222,6 +222,16 @@ Historical observer metrics cover the main collector only. Their CPU unit is
 collector's children, but excludes standalone sensors, the Docker ingester and
 native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
+## 已知问题
+
+### 重启后硬件有读数，卡顿仍缺帧
+
+Windows 重启后，主采集器可能已经恢复入库，RTSS 共享内存却还没有动态壁纸或前台程序的有效帧。壁纸由高优先级服务先启动时，见过壁纸有持续 GPU 活动、但进程内没有 RTSS 挂钩的情况。排查时对照壁纸、RTSS 和 64 位挂钩加载器的启动顺序和 Windows 会话，再查壁纸的 RTSS 配置与实际加载模块。
+
+用 `timeaudit_health.py` 查 `components.database`，再用 `timeaudit_diagnostic_summary.py --after-utc … --until-utc …` 对比同一时段的活动秒数、硬件行数和有效帧数。长窗超时可按小时查。PresentMon 只在 GPU 渲染超过门槛或其后的短暂保活期内运行，且需收到实际前台进程的帧。`gated_idle` 只说明采集门控，`waiting_frames` 表示等不到前台帧。
+
+确认壁纸暂停且前台无画面更新的时段没有帧可测。发现壁纸仍有 GPU 活动而没有挂钩时，检查 RTSS 共享内存的壁纸条目，并将这段列为疑似漏采。无法确定有没有出帧的时段保留未知；重启主采集器不能补回已缺的帧。
+
 ## Time-state persistence
 
 Time-state intervals are UTC. An idle transition cannot rewind before an
