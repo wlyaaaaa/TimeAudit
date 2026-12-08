@@ -28,8 +28,14 @@ if not exist "%PYTHONW%" (
 )
 
 echo [*] 启动 Docker Desktop 并等待 Linux engine 就绪...
-if exist "%DOCKER_DESKTOP%" (
-    start "" "%DOCKER_DESKTOP%"
+:: Launching Docker Desktop.exe again while it runs brings its window to the
+:: front, so only start it when the engine is not up, via the CLI (no window).
+docker version --format "{{.Server.Version}}" >nul 2>nul
+if !errorlevel! equ 0 (
+    echo [+] Docker 已在运行。
+) else if exist "%DOCKER_DESKTOP%" (
+    docker desktop start --detach >nul 2>nul
+    if !errorlevel! neq 0 start "" "%DOCKER_DESKTOP%"
 ) else (
     echo [-] 未找到 Docker Desktop: "%DOCKER_DESKTOP%"
     exit /b 1
