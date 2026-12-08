@@ -53,7 +53,8 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 | 表 | 记录 | 分区 |
 | --- | --- | --- |
 | `dim_process_registry` | 稳定 process_key、路径、父进程、命令行、签名和提权状态 | 不分区 |
-| `fact_process_activity` | 进程资源采样 | 周 |
+| `fact_process_activity` | 进程资源采样（内存 `proc_ram_mb`、CPU、GPU、显存、磁盘、网络、线程），留 60 天 | 周 |
+| `activity_app_hour`、`activity_app_day` | 每个程序按小时、按天的汇总，长期留；查几天到几个月的占用先用它，写法见技能 `timeaudit-diagnostics` | 不分区 |
 | `fact_process_context` | 前台会话及 duration_ms | 周 |
 | `fact_system_hardware` | 整机硬件采样 | 月 |
 | `fact_process_lifecycle_events` | 进程生命周期事件 | 不分区 |

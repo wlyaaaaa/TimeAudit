@@ -11,6 +11,7 @@
 | 开始维护、查现行入口 | `README.md` |
 | 读系统或进程采集、数据库与下游出口 | `ARCHITECTURE.md` |
 | 按时间查本人活动 | `PERSONAL_ACTIVITY_READER.md` |
+| 查整机或某个程序过去占多少内存、CPU、硬盘、网络 | `E:/.agents/skills/timeaudit-diagnostics/SKILL.md` |
 | 查诊断查询接口和缺测定义 | `TIMEAUDIT_DIAGNOSTIC_SUMMARY_CONTRACT.md` |
 | 查卡顿、备份或值守诊断的操作 | `DIAGNOSTICS_OPERATIONS.md` |
 | 安装、换机或恢复面板 | `快速部署.md` |
