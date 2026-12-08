@@ -258,10 +258,26 @@ class Collector:
             self.store.close()
 
 
+def in_ai_child_session() -> bool:
+    """The logon task also fires for the computer MCP's AI background desktop, a
+    loopback RDP session (client name = this computer) logged off after use."""
+    session = ctypes.c_ulong()
+    if not ctypes.windll.kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(session)) or not session.value:
+        return False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf"Volatile Environment\{session.value}") as key:
+            client = winreg.QueryValueEx(key, "CLIENTNAME")[0]
+    except OSError:
+        return False
+    return bool(client) and client.casefold() == os.environ.get("COMPUTERNAME", "").casefold()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-root", type=Path)
     args = parser.parse_args()
+    if in_ai_child_session():
+        return 0
     collector = Collector(args.data_root)
     mutex_name = (
         "Local\\PersonalOSClipboardCollector_"
