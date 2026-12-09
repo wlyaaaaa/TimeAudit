@@ -138,8 +138,8 @@ class SmoothHistoryTest(unittest.TestCase):
               patch.object(games,"read_archive_game_sessions",return_value=archived)):
             result = reader.read_smooth_history(now)
         history = result["game_history"]
-        self.assertEqual(history["latest_session"],archived[1])
-        self.assertEqual(history["previous_session"],archived[2])
+        for key, expected in zip(("latest_session", "previous_session"), archived[1:]):
+            self.assertEqual(history[key], dict(expected, low_fps=None, low_fps_reason="raw_frame_times_unavailable"))
         self.assertTrue(history["complete"])
         self.assertFalse(history["played"])
         self.assertEqual(history["seconds"],0)
