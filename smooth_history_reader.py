@@ -246,6 +246,7 @@ def read_game_efficiency(after, until):
     games = game_spans(evidence)
     facts, = query(bind_games(EFFICIENCY_SQL, games, {}), after, until, timeout=20)
     facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
+    facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
     facts["game_uncovered_seconds"] = seconds(missing(
         [(s,e) for s,e,_,_,kind,_ in evidence if kind != "unknown"], after, until))
     facts["paired_seconds"] = facts["paired_seconds"] or 0
@@ -256,6 +257,8 @@ def read_game_efficiency(after, until):
         ("paired_samples", "no_paired_game_power"),
     )
     facts["reason"] = next((reason for field, reason in required if not facts[field]), None)
+    if facts["reason"] in {"no_same_sample_power", "no_paired_game_power"}:
+        facts["game_names"] = sorted({title for _,_,title,_,_ in games if title})
     return facts
 
 
