@@ -211,7 +211,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             return remaining
         def read_live(sql):
             return query(sql, budget(17, 6)-5)
-        window = f"{after.astimezone(ZONE).isoformat()} 至 {until.astimezone(ZONE).isoformat()}；采样空段可能含睡眠、关机或缺口"
+        window = f"{after.astimezone(ZONE).isoformat()} 至 {until.astimezone(ZONE).isoformat()}"
         def read_aggregate():
             values = aggregate(budget(14, 6))
             missed = values["collection_gap_seconds"]+values["uncovered_seconds"]
@@ -223,6 +223,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 memory=memory_mb, samples24=values["hardware_sample_count"],
                 covered24=values["distinct_sample_seconds"], empty24=values["requested_window_seconds"]-values["distinct_sample_seconds"],
                 max_gap=values.get("max_gap_seconds")), window, until.isoformat())
+            snapshot["scopes"]["missed"] = window + "；包含用机采集器标记的断段，以及库里没有用机记录的时段"
         def activity():
             row = read_live("SELECT json_build_array((SELECT count(*) FROM public.fact_process_context),(SELECT count(*) FROM public.app_usage_logs),(SELECT max(start_time) FROM public.app_usage_logs));")[0]
             put(dict(context=row[0], activity=row[1], latest=parse_utc(row[2]).astimezone(ZONE).isoformat() if row[2] else None))

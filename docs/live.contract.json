@@ -39,7 +39,7 @@
   "sections": [
     {"id": "retained","label": "攒了多少、能翻回多早","metrics": ["hardware","lifecycle","context","activity","earliest","raw_since"],"about": "攒了多少记录、能回看多早？","note": "各类记录分别统计"},
     {"id": "storage","label": "占多大地方","metrics": ["db_bytes","detail_bytes","summary_bytes"],"about": "记录占多少盘，大头在哪？","note": ""},
-    {"id": "quality","label": "记得全不全、自己吃多少","metrics": ["missed","latest","memory"],"about": "今天靠不靠得住、后台会不会拖累电脑？","note": "缺口与完全没记录分开；采样空段可能包含睡眠和关机。"},
+    {"id": "quality","label": "记得全不全、自己吃多少","metrics": ["missed","latest","memory"],"about": "今天靠不靠得住、后台会不会拖累电脑？","note": "分开计用机采集器标记的断段与库里没有用机记录的时间；关机和睡眠要看对应时段的电源证据。"},
     {"id": "results","label": "留下的成品","metrics": ["clipboard","dashboards","days","dashboard_open","viewer"],"about": "除了流水数据还留下什么可用成品？","note": "剪贴板只给数量和起始日，页面不出任何内容；看板定义不代替线上部署验收。 公开链接打开看板定义 JSON；本人本机看板入口另列。"},
     {"id": "more-data","label": "更多数据","metrics": ["registry","samples24","covered24","empty24","max_gap","clipboard_latest","clipboard_events","clipboard_bytes","clipboard_temporary","website_dashboards"],"about": "好奇：还有多少、留得怎样？","note": "这里的采样空段不是卡顿；内部事件不等于可回看正文。"}
   ],
