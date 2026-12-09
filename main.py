@@ -451,12 +451,15 @@ async def auto_warmup_partitions(pool, at=None, kind=None):
         for delta in deltas if kind != "hardware" else ():
             year, week, start, end = get_week_bounds(delta, at)
             suffix = f"y{year}w{week:02d}"
-            tables = ("fact_process_activity",) if kind else ("fact_process_context", "fact_process_activity")
+            tables = {
+                "activity": ("fact_process_activity",),
+                "context": ("fact_process_context",),
+            }.get(kind, ("fact_process_context", "fact_process_activity"))
             for parent_table in tables:
                 sub_table = f"{parent_table}_{suffix}"
                 await create_partition_if_missing(conn, parent_table, sub_table, start, end)
                 
-        for delta in deltas if kind != "activity" else ():
+        for delta in deltas if kind not in ("activity", "context") else ():
             year, month, start, end = get_month_bounds(delta, at)
             sub_table = f"fact_system_hardware_y{year}m{month:02d}"
             await create_partition_if_missing(conn, "fact_system_hardware", sub_table, start, end)
@@ -578,11 +581,30 @@ async def _await_database_step(pool, operation):
         raise
 
 
-async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifecycle, progress):
+async def _sample_pending_foreground(pending, tracker, progress):
+    """Capture native foreground changes independently of PostgreSQL."""
+    while True:
+        timestamp = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            await tracker.sample_foreground(timestamp)
+            tracker.stage_pending(pending, timestamp)
+            progress["context_sample"] = asyncio.get_running_loop().time()
+        except OSError as exc:
+            print(f"[本机采样] 保存待确认切窗失败 ({type(exc).__name__})。")
+        await asyncio.sleep(TELEMETRY_INTERVAL_SEC)
+
+
+async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifecycle, progress, started_at):
     """Reuse the database writers without making Windows sampling wait for them."""
     loop = asyncio.get_running_loop()
-    writers = {"hardware": hardware.write_to_db, "activity": activity.write_batch_to_db}
-    fresh_for = {"hardware": 15.0, "activity": ACTIVITY_HEALTH_MAX_AGE_SEC}
+    writers = {
+        "hardware": hardware.write_to_db,
+        "activity": activity.write_batch_to_db,
+        "context": lambda pool, rows, _sample_at: tracker.write_pending(
+            pool, rows, collector_started_at=started_at,
+        ),
+    }
+    fresh_for = {"hardware": 15.0, "activity": ACTIVITY_HEALTH_MAX_AGE_SEC, "context": CONTEXT_HEALTH_MAX_AGE_SEC}
     initial_registration = None
     last_connection_error = last_failure = None
     next_backfill_heartbeat = 0.0
@@ -602,21 +624,10 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                     initial_registration = asyncio.create_task(_register_initial_processes(lifecycle))
                 else:
                     lifecycle.update_pool(pool)
-                next_context = 0.0
                 while True:
-                    if loop.time() >= next_context:
-                        stage, backfill = "context", False
-                        next_context = loop.time() + TELEMETRY_INTERVAL_SEC
-                        try:
-                            if await _await_database_step(
-                                pool, tracker.poll_heartbeat(pool, datetime.datetime.now(datetime.timezone.utc))
-                            ):
-                                progress["context"] = loop.time()
-                        except asyncio.TimeoutError:
-                            raise
-                        except Exception:
-                            print("⚠️ 切窗监测工作异常；等待健康租约复核。")
                     if not pending.pending:
+                        if progress.get("context_sample", 0) > progress.get("context", 0):
+                            progress["context"] = progress["context_sample"]
                         pending.allow_direct()
                         await asyncio.sleep(0.25)
                         continue
@@ -654,7 +665,8 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                 except OSError as exc:
                     print(f"[本机采样] 保存待确认样本失败 ({type(exc).__name__})。")
                 lifecycle.update_pool(None)
-                progress.clear()
+                for kind in writers:
+                    progress.pop(kind, None)
                 await _close_database_pool(pool)
             await asyncio.sleep(DB_RETRY_INTERVAL_SEC)
     finally:
@@ -690,6 +702,7 @@ async def _run_collector():
     maintenance_resume_reset_pending = False
     global_pid_key_map = {}
     
+    started_at = datetime.datetime.now(datetime.timezone.utc)
     tracker = WindowStateTracker()
     hardware_worker = HardwareTelemetryWorker()
     activity_worker = ProcessActivityWorker()
@@ -765,8 +778,11 @@ async def _run_collector():
         warmup_retry_deadline_wall = 0.0
         warmup_retry_delay = WARMUP_RETRY_INITIAL_SEC
 
+    foreground = asyncio.create_task(_sample_pending_foreground(pending_telemetry, tracker, progress))
     publisher = asyncio.create_task(
-        _publish_pending_telemetry(pending_telemetry, tracker, hardware_worker, activity_worker, lifecycle_worker, progress)
+        _publish_pending_telemetry(
+            pending_telemetry, tracker, hardware_worker, activity_worker, lifecycle_worker, progress, started_at,
+        )
     )
     try:
         while True:
@@ -984,8 +1000,9 @@ async def _run_collector():
     finally:
         await _cancel_and_reap_activity_task(activity_task)
         await _cancel_and_reap_maintenance_task(maintenance_task)
+        foreground.cancel()
         publisher.cancel()
-        await asyncio.gather(publisher, return_exceptions=True)
+        await asyncio.gather(foreground, publisher, return_exceptions=True)
         if live_metrics is not None:
             live_metrics.close()
         activity_worker.terminate()

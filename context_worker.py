@@ -51,6 +51,7 @@ class WindowStateTracker:
         self.last_pid = None
         self.last_title = None
         self.last_hwnd = None
+        self.last_mode = None
         self.last_start_time = None
         self.active_slice = None
         self.pending_inserts = []
@@ -221,27 +222,26 @@ class WindowStateTracker:
         self.last_pid = None
         self.last_title = None
         self.last_hwnd = None
+        self.last_mode = None
         self.last_start_time = None
 
-    async def poll_heartbeat(self, pool, timestamp=None):
+    async def sample_foreground(self, timestamp):
         fast_info = self.check_foreground_window_fast()
         if not fast_info:
-            return not self.pending_inserts and not self.pending_updates
-
-        if (fast_info["os_pid"] == self.last_pid and
-            fast_info["window_title"] == self.last_title and
-            fast_info["hwnd"] == self.last_hwnd and
-            not self.pending_inserts and 
-            not self.pending_updates):
-            return True
+            return False
 
         if (
             fast_info["os_pid"] != self.last_pid
             or fast_info["window_title"] != self.last_title
             or fast_info["hwnd"] != self.last_hwnd
+            or fast_info["window_mode"] != self.last_mode
         ):
-            now = timestamp if timestamp is not None else datetime.datetime.now(datetime.timezone.utc)
-            
+            now = timestamp
+            last_start = self.last_start_time
+            metadata = await asyncio.to_thread(self.harvest_process_metadata, fast_info["os_pid"])
+            if self.last_start_time != last_start:
+                return False  # A concurrent resume reset this pre-sleep observation.
+
             if self.active_slice:
                 prev = self.active_slice
                 end_ts = now
@@ -256,7 +256,6 @@ class WindowStateTracker:
                 })
                 self.active_slice = None
 
-            metadata = await asyncio.to_thread(self.harvest_process_metadata, fast_info["os_pid"])
             process_identity = self._metadata_identity(metadata)
             process_key = None
             if (
@@ -280,9 +279,45 @@ class WindowStateTracker:
             self.last_pid = fast_info["os_pid"]
             self.last_title = fast_info["window_title"]
             self.last_hwnd = fast_info["hwnd"]
+            self.last_mode = fast_info["window_mode"]
             self.last_start_time = now
 
+        return True
+
+    def stage_pending(self, spool, timestamp):
         if self.pending_inserts or self.pending_updates:
+            def encode(item):
+                return {
+                    key: value.isoformat() if isinstance(value, datetime.datetime) else value
+                    for key, value in item.items() if key != "process_identity"
+                }
+
+            rows = [[encode(item) for item in batch] for batch in (self.pending_inserts, self.pending_updates)]
+            spool.record("context", timestamp, rows, durable=True)
+            self.pending_inserts.clear()
+            self.pending_updates.clear()
+
+    async def write_pending(self, pool, rows, *, collector_started_at):
+        def decode(item):
+            return {
+                key: datetime.datetime.fromisoformat(value) if key in ("timestamp", "end_timestamp") else value
+                for key, value in item.items()
+            }
+
+        inserts, updates = ([decode(item) for item in batch] for batch in rows)
+        acknowledged = await self._flush(
+            pool, inserts, updates, retry=True, collector_started_at=collector_started_at,
+        )
+        if not acknowledged:
+            raise RuntimeError("foreground sample still pending")
+
+    async def poll_heartbeat(self, pool, timestamp=None):
+        if not await self.sample_foreground(timestamp or datetime.datetime.now(datetime.timezone.utc)):
+            return not self.pending_inserts and not self.pending_updates
+        return await self._flush(pool, self.pending_inserts, self.pending_updates)
+
+    async def _flush(self, pool, inserts, updates, *, retry=False, collector_started_at=None):
+        if inserts or updates:
             staged_process_keys = []
             try:
                 successful_inserts = []
@@ -290,26 +325,30 @@ class WindowStateTracker:
                 
                 async with pool.acquire() as conn:
                     async with conn.transaction():
-                        for item in self.pending_inserts + self.pending_updates:
+                        for item in inserts + updates:
                             if item.get("process_key") is None and item.get("metadata"):
                                 p_key = await self.get_or_register_metadata_slow(conn, item["metadata"])
                                 if p_key:
                                     item["process_key"] = p_key
                                     staged_process_keys.append(item)
 
-                        for item in self.pending_inserts:
+                        for item in inserts:
                             if item.get("process_key"):
                                 # 【修复】：将 True 改回物理整型 1，解决 Smallint 字段类型不兼容引发的事务静默回滚
                                 query = """
                                     INSERT INTO public.fact_process_context 
-                                    ("timestamp", process_key, os_pid, is_foreground, window_title, window_mode)
-                                    VALUES ($1, $2, $3, 1, $4, $5)
+                                    ("timestamp", process_key, os_pid, is_foreground, window_title, window_mode, end_timestamp)
+                                    VALUES ($1, $2, $3, 1, $4, $5, $6)
                                     ON CONFLICT DO NOTHING;
                                 """
-                                await conn.execute(query, item["timestamp"], item["process_key"], item["os_pid"], item["window_title"], item["window_mode"])
+                                start = item["timestamp"]
+                                # Replay an old session as closed until its exact end is replayed.
+                                prior_run = start if collector_started_at and start < collector_started_at else None
+                                await conn.execute(query, start, item["process_key"], item["os_pid"],
+                                                   item["window_title"], item["window_mode"], prior_run)
                                 successful_inserts.append(item)
 
-                        for item in self.pending_updates:
+                        for item in updates:
                             if item.get("process_key"):
                                 # 【Bug6 修复】WHERE 必须带分区键 timestamp，命中主键 (timestamp, process_key, os_pid)
                                 # 实现 O(1) 单分区定位。旧版缺 timestamp 会触发跨所有周/月分区的顺序扫描，且在
@@ -318,7 +357,7 @@ class WindowStateTracker:
                                 query = """
                                     UPDATE public.fact_process_context
                                     SET end_timestamp = $1, duration_ms = $2
-                                    WHERE "timestamp" = $3 AND process_key = $4 AND os_pid = $5 AND end_timestamp IS NULL;
+                                    WHERE "timestamp" = $3 AND process_key = $4 AND os_pid = $5 AND (end_timestamp IS NULL OR end_timestamp = "timestamp");
                                 """
                                 await conn.execute(query, item["end_timestamp"], item["duration_ms"], item["timestamp"], item["process_key"], item["os_pid"])
                                 successful_updates.append(item)
@@ -337,18 +376,20 @@ class WindowStateTracker:
                         self.active_slice["process_key"] = p_key
 
                 for item in successful_inserts:
-                    if item in self.pending_inserts:
-                        self.pending_inserts.remove(item)
+                    if item in inserts:
+                        inserts.remove(item)
                 for item in successful_updates:
-                    if item in self.pending_updates:
-                        self.pending_updates.remove(item)
+                    if item in updates:
+                        updates.remove(item)
                         
-            except Exception:
+            except (Exception, asyncio.CancelledError) as exc:
                 for item in staged_process_keys:
                     item["process_key"] = None
+                if retry or isinstance(exc, asyncio.CancelledError):
+                    raise
                 # Keep the health signal payload-free: exception text from a DB
                 # adapter can contain query arguments, including window metadata.
                 print("⚠️ [🖥️ 状态机] 数仓写入挂起。")
                 return False
 
-        return not self.pending_inserts and not self.pending_updates
+        return not inserts and not updates

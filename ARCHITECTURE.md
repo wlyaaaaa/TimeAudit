@@ -28,7 +28,7 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 
 同一轮读数写入 TrafficMonitor 的既有 `Local\TimeAudit.LiveMetrics.v2` 和供本机系统服务只读的 `Global\TimeAudit.LiveMetrics.v1`，由现有提权采集器每秒更新。后者为 120 字节小端结构 `<I4xQ13d`。顺序号为奇数表示正在写，读前读后必须是同一偶数。第二项是发布时的 Windows `GetTickCount64` 毫秒值，其后依次是公网发送/接收 B/s、CPU 占用 %、物理内存占用 %、CPU MHz/封装 W、GPU 核心 MHz/板卡 W/显存 MHz、CPU 封装 ℃、GPU 核心 ℃、探测 RTT ms、原样本的 Unix 秒。NaN 表示对应字段缺测。发布未完成、发布时钟无效或样本超过 3.5 秒时，消费者不认作当前值。
 
-- `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。
+- `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。前台切换按原采样时刻先写现有 `PendingTelemetry`，数据库恢复后顺序补写，数据库提交成功才清除本机副本。
 - `activity_worker.py`：同一系统快照里的进程身份及 CPU、磁盘、I/O 等差分，写 `fact_process_activity` 和 `dim_process_registry`。进程网络流量按连接数占比近似分摊，不是精确流量计。
 - `hardware_worker.py`：整机硬件与帧率，写 `fact_system_hardware`。NVML 无效数据不截成正常值；使用有效 LHM 回退，否则存 NULL，历史异常保留。
 - `lifecycle_worker.py`：按 Windows 进程创建时刻记录 START，从同轮系统快照取父进程，在进程存在时保留绑定同一实例的句柄。原路径或签名取不到时保留未知，签名缓存随文件更换失效。EXIT 未从句柄读到退出码时写 NULL。结果写 `fact_process_lifecycle_events` 和 `dim_process_registry`。
