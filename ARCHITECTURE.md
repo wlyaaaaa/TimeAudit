@@ -31,7 +31,7 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 - `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。
 - `activity_worker.py`：同一系统快照里的进程身份及 CPU、磁盘、I/O 等差分，写 `fact_process_activity` 和 `dim_process_registry`。进程网络流量按连接数占比近似分摊，不是精确流量计。
 - `hardware_worker.py`：整机硬件与帧率，写 `fact_system_hardware`。NVML 无效数据不截成正常值；使用有效 LHM 回退，否则存 NULL，历史异常保留。
-- `lifecycle_worker.py`：进程 START/EXIT、退出码和存活时长；在进程存在时持有必要句柄，写 `fact_process_lifecycle_events`。
+- `lifecycle_worker.py`：按 Windows 进程创建时刻记录 START，从同轮系统快照取父进程，在进程存在时保留绑定同一实例的句柄。原路径或签名取不到时保留未知，签名缓存随文件更换失效。EXIT 未从句柄读到退出码时写 NULL。结果写 `fact_process_lifecycle_events` 和 `dim_process_registry`。
 
 ### 实况读取和水位
 
@@ -43,7 +43,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 | 卡顿、帧率、程序无响应 | `hardware_worker.py` 采 RTSS 或 PresentMon；`activity_worker.py` 写原进程无响应观测；`smooth_history_reader.py` 读取当天和七日证据；卡死留现场仍由前述兼容程序采集。历史面板半小时重算。 | 查 `fps.sources_at`、`stutters.observed_at.game/hang`、`program_sampled_at` 和窗口覆盖；现用帧源状态另从 `timeaudit_health.py` 的 `database.fps_state` 看。无需收帧的明确活动窗和应收未收分开。 |
 | 用电汇总和功率曲线 | `fact_system_hardware` 的功耗字段供历史及近况曲线；`telemetry_watchdog.ps1` 写 `log/power-today.json`。实况当天功率曲线有一分钟子档，区间统计沿半小时档。 | 查曲线的最后有效样本和覆盖；日用电另核原回执的 `written_at` 及日期。CPU/GPU 估算与整机传感读数范围不同。 |
 | 谁在占 | `activity_worker.py`、`context_worker.py` 产进程、资源和前台证据；PCConfig 的 `computer_panels_a.py` 取已完成查询。24 小时争抢一分钟重读，其它历史汇总和七日争抢半小时。 | 当前看本轮进程样本；历史看各面板的成功读数和窗尾。遇到面板查询失败，单看主采集器是否健康还不能定已修复。 |
-| 电脑和手机使用时间 | `TimeAudit.ahk` 记录、`ingest.py` 入库，`personal_activity_reader.py` 读用机区间；`live_usage.py` 用 Windows 电源事件补关机证据；PCConfig 半小时读历史，手机联显仍取原手机收取。 | 查 `log/ahk_health.json` 的 `committed_until_utc`、`log/ingester_heartbeat.json` 及 `app_usage_logs` 的实际入库覆盖；手机用自己的采集水位。主机心跳、采集待写和已入库三者不能互相代替。 |
+| 电脑和手机使用时间 | `TimeAudit.ahk` 记录、`ingest.py` 入库，`personal_activity_reader.py` 读用机区间。`live_usage.py` 读取 Windows 电源事件，取紧邻事件配对后把关机和睡眠段裁到查询窗，另给真实的重启时点和系统日志读到的窗口。PCConfig 半小时读历史，手机联显仍取原手机收取。 | 查 `log/ahk_health.json` 的 `committed_until_utc`、`log/ingester_heartbeat.json` 及 `app_usage_logs` 的实际入库覆盖。电脑电源窗口独立于用机活动水位，手机用自己的采集水位。 |
 | 安全事件及数据库大小 | `lifecycle_worker.py` 和 `dim_process_registry` 提供进程起止、签名及提权；PCConfig 另读 Windows 防护/更新及原系统审计。数据库大小由 PCConfig 的存储读口每小时执行原 Grafana 查询。 | 生命周期看 `log/lifecycle_health.json` 及最近实际已入库批次，审计看分类本身的读数和事件时间。大小看存储页的 `database.at` 及该项读取结果；最近一次数据库写入时刻不是容量查询时刻。 |
 
 游戏身份由现有启动器登记和 Windows 游戏名单核对，显卡驱动档案只作对应佐证。已观测到的普通可执行文件不在游戏来源里，按不是游戏算；确有游戏线索而身份仍对不上、已知模拟器或当时无法取到身份时保留未识别。滚动 24 小时的 `summary.game_uncovered_spans` 给前台与使用记录未能对齐的区间，各段为 Unix 秒起止对。`game_unrecognized_seconds` 另计已经观察但仍未识别的时长，`game_complete` 保留原来的合格游戏帧覆盖判断。

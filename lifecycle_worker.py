@@ -10,6 +10,7 @@ import time
 import psutil
 import re
 import os
+import stat
 import ctypes
 from ctypes import wintypes
 
@@ -32,6 +33,11 @@ kernel32.OpenProcess.restype = wintypes.HANDLE
 
 kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
 kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+kernel32.GetProcessTimes.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                              ctypes.POINTER(wintypes.DWORD)]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
 TOKEN_QUERY = 0x0008
 TokenElevation = 20
@@ -150,22 +156,22 @@ def check_catalog_signature(filepath):
     # 【修复】64 位 Python 下 CreateFileW 失败返回 INVALID_HANDLE_VALUE(-1)，经 c_void_p 还原为无符号
     # 0xFFFFFFFFFFFFFFFF；它既不等于 -1 也不等于 32 位的 0xFFFFFFFF。漏判会拿无效句柄继续调用并泄露。
     if not hFile or hFile in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
-        return 0
+        return -1
     
     ctx = wintypes.HANDLE()
     if not wintrust_dll.CryptCATAdminAcquireContext(ctypes.byref(ctx), None, 0):
         kernel32.CloseHandle(hFile)
-        return 0
+        return -1
     
     try:
         hash_size = wintypes.DWORD(0)
         wintrust_dll.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(hash_size), None, 0)
         if hash_size.value == 0:
-            return 0
+            return -1
         
         hash_buf = (ctypes.c_byte * hash_size.value)()
         if not wintrust_dll.CryptCATAdminCalcHashFromFileHandle(hFile, ctypes.byref(hash_size), hash_buf, 0):
-            return 0
+            return -1
         
         hCatInfo = wintrust_dll.CryptCATAdminEnumCatalogFromHash(ctx, hash_buf, hash_size.value, 0, None)
         if hCatInfo:
@@ -179,27 +185,27 @@ def check_catalog_signature(filepath):
         kernel32.CloseHandle(hFile)
 
 def check_file_signature(filepath):
-    if not filepath:
-        return 0
-        
+    try:
+        info = os.stat(filepath) if filepath else None
+    except OSError:
+        return -1
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return -1
+
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     with SIGNATURE_LOCK:
-        if filepath in SIGNATURE_CACHE:
-            return SIGNATURE_CACHE[filepath]
+        cached = SIGNATURE_CACHE.get(filepath)
+        if cached and cached[0] == identity:
+            return cached[1]
     
-    # 【修复】：即使目标文件物理路径不存在，也将其作为未签名(0)完整注册进本地缓存
-    # 这样可确保之后执行缓存超限防爆清理逻辑，防止因早期直接 return 导致 test_06 防爆重置判定被绕过
-    if not os.path.exists(filepath):
-        status = 0
-    else:
-        status = check_embedded_signature(filepath)
-        if status == 0:
-            if check_catalog_signature(filepath) == 1:
-                status = 1
+    status = check_embedded_signature(filepath)
+    if status == 0:
+        status = check_catalog_signature(filepath)
             
     with SIGNATURE_LOCK:
         if len(SIGNATURE_CACHE) >= MAX_SIGNATURE_CACHE_SIZE:
             SIGNATURE_CACHE.clear()
-        SIGNATURE_CACHE[filepath] = status
+        SIGNATURE_CACHE[filepath] = (identity, status)
     return status
 
 def unknown_executable_path(process_name):
@@ -320,24 +326,54 @@ class ProcessLifecycleWorker:
 
     def _track_pid_handle(self, instance_key):
         # Bootstrap and scanner can discover the same instance concurrently.
+        expected = instance_key[1]
+        if not expected:
+            return
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, instance_key[0])
         if handle:
+            times = (wintypes.FILETIME * 4)()
+            if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                kernel32.CloseHandle(handle)
+                return
+            created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            if abs((created - 116444736000000000) / 10_000_000 - expected) > 1e-6:
+                kernel32.CloseHandle(handle)
+                return
             retained = self.pid_handles.setdefault(instance_key, handle)
             if retained != handle:
                 kernel32.CloseHandle(handle)
 
-    def harvest_live_pid_metadata_sync(self, os_pid, name, exe):
+    def _tracked_executable(self, instance_key):
+        handle = self.pid_handles.get(instance_key)
+        if handle:
+            path = ctypes.create_unicode_buffer(32768)
+            length = wintypes.DWORD(len(path))
+            if kernel32.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(length)):
+                return path.value
+        return None
+
+    def harvest_live_pid_metadata_sync(self, os_pid, name, exe, *, create_time=None,
+                                       parent_name=None, from_snapshot=False):
+        is_elevated = -1
         try:
             cmdline = ""
-            parent_name = None
             service_name = None
             try:
                 proc = psutil.Process(os_pid)
-                cmdline = " ".join(proc.cmdline()) if proc.cmdline() else ""
-                cmdline = sanitize_command_line(name, cmdline)
-                parent_proc = proc.parent()
-                if parent_proc: 
-                    parent_name = parent_proc.name()
+                if create_time is not None and abs(proc.create_time() - create_time) > 1e-6:
+                    raise psutil.NoSuchProcess(os_pid)
+                if not exe:
+                    try:
+                        exe = proc.exe()
+                    except (psutil.Error, OSError):
+                        pass
+                is_elevated = check_process_elevation(os_pid)
+                cmd_parts = proc.cmdline()
+                cmdline = sanitize_command_line(name, " ".join(cmd_parts))
+                if not from_snapshot:
+                    parent_proc = proc.parent()
+                    if parent_proc:
+                        parent_name = parent_proc.name()
 
                 if name.lower() == 'svchost.exe':
                     try:
@@ -345,7 +381,6 @@ class ProcessLifecycleWorker:
                         if services: 
                             service_name = ",".join([s.name for s in services])[:100]
                     except Exception:
-                        cmd_parts = proc.cmdline()
                         if "-k" in cmd_parts:
                             idx = cmd_parts.index("-k")
                             if idx + 1 < len(cmd_parts): 
@@ -353,7 +388,7 @@ class ProcessLifecycleWorker:
             except Exception:
                 pass
             
-            is_elevated = check_process_elevation(os_pid)
+            exe = exe or unknown_executable_path(name)
             signature_status = check_file_signature(exe)
             
             return {
@@ -362,8 +397,8 @@ class ProcessLifecycleWorker:
             }
         except Exception: 
             return {
-                "name": name, "exe": exe, "parent_name": None, "cmdline": "",
-                "service_name": None, "is_elevated": -1, "signature_status": 0
+                "name": name, "exe": exe, "parent_name": parent_name, "cmdline": "",
+                "service_name": None, "is_elevated": -1, "signature_status": -1
             }
 
     def _read_live_pid_identity_sync(self, os_pid):
@@ -393,7 +428,8 @@ class ProcessLifecycleWorker:
         if create_time is None and os_pid in self.shared_pid_key_map:
             return self.shared_pid_key_map[os_pid]
 
-        metadata = await asyncio.to_thread(self.harvest_live_pid_metadata_sync, os_pid, name, exe)
+        metadata = await asyncio.to_thread(self.harvest_live_pid_metadata_sync, os_pid, name, exe,
+                                           create_time=create_time)
         if not metadata: return None
         
         self.pid_start_time[instance_key] = (
@@ -453,7 +489,7 @@ class ProcessLifecycleWorker:
                     if p['threads'] > 0 and p['create_time'] > 0
                 }
             snapshot = {}
-            for proc in psutil.process_iter(['pid', 'name', 'create_time', 'num_threads']):
+            for proc in psutil.process_iter(['pid', 'ppid', 'name', 'create_time', 'num_threads']):
                 try:
                     pinfo = proc.info
                     if pinfo.get('num_threads') == 0:
@@ -484,21 +520,22 @@ class ProcessLifecycleWorker:
                 # 的 Win32 查询)抛异常，也保证 last_snapshot 前进，避免下一拍基于旧快照重复差分、把
                 # 已投递过的 START/EXIT 二次投递(每次 now() 不同 → 主键不同 → 产生重复生命周期行)。
                 try:
+                    by_pid = {pid: (born, info) for (pid, born), info in current_snapshot.items()}
+                    for instance_key in started_keys:
+                        self._track_pid_handle(instance_key)
                     for pid, create_time in started_keys:
                         pinfo = current_snapshot[(pid, create_time)]
                         name = pinfo['name'] or "Unknown"
                         instance_key = self._instance_key(pid, create_time)
-                        try:
-                            proc_obj = psutil.Process(pid)
-                            exe = proc_obj.exe()
-                        except Exception:
-                            exe = unknown_executable_path(name)
+                        parent = by_pid.get(pinfo.get('ppid'))
+                        parent_name = parent[1].get('name') if parent and parent[0] <= create_time else None
 
                         self.pid_start_time[instance_key] = create_time
 
-                        self._track_pid_handle(instance_key)
-
-                        metadata = self.harvest_live_pid_metadata_sync(pid, name, exe)
+                        metadata = self.harvest_live_pid_metadata_sync(
+                            pid, name, self._tracked_executable(instance_key), create_time=create_time,
+                            parent_name=parent_name, from_snapshot=True,
+                        )
 
                         loop.call_soon_threadsafe(
                             self.event_queue.put_nowait,
@@ -508,9 +545,9 @@ class ProcessLifecycleWorker:
                                 "create_time": create_time,
                                 "instance_key": instance_key,
                                 "name": name,
-                                "exe": exe,
+                                "exe": metadata["exe"],
                                 "metadata": metadata,
-                                "timestamp": datetime.datetime.now(datetime.timezone.utc)
+                                "timestamp": datetime.datetime.fromtimestamp(create_time, datetime.timezone.utc)
                             }
                         )
 
@@ -521,7 +558,7 @@ class ProcessLifecycleWorker:
                             start_ts = create_time
                         lifetime_sec = int(time.time() - start_ts) if start_ts else None
 
-                        exit_code_str = "0x00000000"
+                        exit_code_str = None
                         h_proc = self.pid_handles.pop(instance_key, None)
                         if h_proc:
                             try:
@@ -585,7 +622,8 @@ class ProcessLifecycleWorker:
                 if not metadata:
                     name = event.get("name", "Unknown")
                     exe = event.get("exe") or unknown_executable_path(name)
-                    metadata = await asyncio.to_thread(self.harvest_live_pid_metadata_sync, os_pid, name, exe)
+                    metadata = await asyncio.to_thread(self.harvest_live_pid_metadata_sync, os_pid, name, exe,
+                                                       create_time=event.get("create_time"))
                     event["metadata"] = metadata
                 
                 if not metadata:
@@ -613,7 +651,7 @@ class ProcessLifecycleWorker:
                         "cmdline": "",
                         "service_name": None,
                         "is_elevated": -1,
-                        "signature_status": 0
+                        "signature_status": -1
                     }
                 
                 if not p_key:
