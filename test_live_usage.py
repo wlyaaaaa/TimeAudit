@@ -33,11 +33,24 @@ class LiveUsageTest(TestCase):
         self.assertEqual(clipped["restart_points"], [])
         usage = [dict(start=stamp(0), end=stamp(175), state=None),
                  dict(start=stamp(175), end=stamp(195), state='睡眠'),
-                 dict(start=stamp(195), end=stamp(600), state=None)]
+                 dict(start=stamp(195), end=stamp(600), state=None, unrecorded=True)]
         result = apply_power(usage, source)
         self.assertEqual([(r['start'], r['end'], r['state']) for r in result],
                          [(stamp(0), stamp(175), None), (stamp(175), stamp(195), '睡眠'),
                           (stamp(195), stamp(210), '关机离线'), (stamp(210), stamp(600), None)])
+
+    def test_bugcheck_needs_a_matching_crash_time_and_preserves_sleep(self):
+        start = datetime(2026, 11, 19, tzinfo=timezone.utc)
+        at = lambda n: start + timedelta(seconds=n)
+        event = lambda n, identity, **fields: dict(at=at(n).isoformat(), id=identity, **fields)
+        rows = [event(10, 12), event(40, 42), event(60, 107), event(300, 12), event(325, 41, bugcheck=78)]
+        power = read_power(start, at(600), lambda *_: dict(events=rows, retained_from=start.isoformat(),
+                           crashes=[dict(at=at(200).isoformat(), bugcheck=78), dict(at=at(250).isoformat(), bugcheck=79)]))
+        self.assertEqual(power['crash_spans'], [(at(200).timestamp(), at(300).timestamp())])
+        gap = dict(start=start.timestamp(), end=at(600).timestamp(), state=None, unrecorded=True)
+        states = [(r['state'], r.get('basis')) for r in apply_power([gap], power)]
+        self.assertEqual(states, [(None,None), ('睡眠','windows_power'), (None,None),
+                                  ('关机离线','windows_bugcheck'), (None,None)])
 
     def test_live_focus_uses_exact_grafana_contract_without_outputting_titles(self):
         path = next((Path(__file__).parent / 'grafana_dashboards').glob('adfkm96__*.json'))

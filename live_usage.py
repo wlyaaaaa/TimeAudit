@@ -54,6 +54,7 @@ $rows=@(foreach ($e in $events) {
   $name = switch ($e.Id) { 12 {'StartTime'} 13 {'StopTime'} }
   $at = ($data | Where-Object Name -eq $name).InnerText
   $row = @{id=$e.Id; at=($at ?? $e.TimeCreated.ToUniversalTime().ToString('o'))}
+  if ($e.Id -eq 41) { $row.bugcheck = [uint32](($data | Where-Object Name -eq 'BugcheckCode').InnerText) }
   if ($e.Id -eq 1) {
     $row.sleep_at = ($data | Where-Object Name -eq 'SleepTime').InnerText
     $row.wake_at = ($data | Where-Object Name -eq 'WakeTime').InnerText
@@ -61,7 +62,30 @@ $rows=@(foreach ($e in $events) {
   $row
 })
 $retained = if ($oldest) { $oldest.TimeCreated.ToUniversalTime().ToString('o') }
-ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained}
+$crashes = @(if (@($rows | Where-Object { $_.bugcheck -gt 0 }).Count) {
+  # DUMP_HEADER64: only the signature, stop code and system time leave this read.
+  $config = Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl' -ErrorAction SilentlyContinue
+  $dirs = @("$env:SystemRoot\Minidump", $config.MinidumpDir) | Where-Object { $_ } | Select-Object -Unique
+  $files = @(foreach ($dir in $dirs) {
+    Get-ChildItem -LiteralPath ([Environment]::ExpandEnvironmentVariables($dir)) -Filter '*.dmp' -File -ErrorAction SilentlyContinue
+  })
+  $full = $config.DumpFile ?? "$env:SystemRoot\MEMORY.DMP"
+  $files += @(Get-Item -LiteralPath ([Environment]::ExpandEnvironmentVariables($full)) -ErrorAction SilentlyContinue)
+  foreach ($file in $files) {
+    $stream = $null
+    try {
+      $stream = [IO.File]::OpenRead($file.FullName)
+      $header = [byte[]]::new(0xfb0)
+      $stream.ReadExactly($header)
+      if ([Text.Encoding]::ASCII.GetString($header, 0, 8) -eq 'PAGEDU64') {
+        @{at=[datetime]::FromFileTimeUtc([BitConverter]::ToInt64($header, 0xfa8)).ToString('o'); bugcheck=[BitConverter]::ToUInt32($header, 0x38)}
+      }
+    } catch [IO.IOException], [UnauthorizedAccessException], [ArgumentOutOfRangeException] {
+      continue
+    } finally { if ($stream) { $stream.Dispose() } }
+  }
+})
+ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained; crashes=$crashes}
 """.replace('START', utc(start)).replace('END', utc(end))
     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
                             check=True, capture_output=True, encoding="utf-8", timeout=15,
@@ -72,6 +96,7 @@ ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained}
 def _sleep_evidence(rows, events, start, end):
     exact, matched, pending, sleeps, wakes = [], [], {}, set(), set()
     left, right = start.timestamp(), end.timestamp()
+    boots = [at.timestamp() for at, identity in events if identity in (12, 13, 41)]
     for row in rows:
         if row["id"] == 1:
             try:
@@ -84,7 +109,7 @@ def _sleep_evidence(rows, events, start, end):
             except (KeyError, TypeError, ValueError):
                 wakes.add(datetime.fromisoformat(row["at"]).timestamp())
             else:
-                if left < b and a < right:
+                if left < b and a < right and not any(a < stamp < b for stamp in boots):
                     exact.append((a, b))
                     sleeps.add(a)
                     wakes.add(b)
@@ -119,18 +144,28 @@ def read_power(start, end, read=_windows_power_events):
         retained = datetime.fromisoformat(data["retained_from"]) if data["retained_from"] else None
         events = sorted({(datetime.fromisoformat(r["at"].replace("Z", "+00:00")), r["id"])
                          for r in rows})
-        if (retained is not None and retained.tzinfo is None) or any(at.tzinfo is None for at, _ in events):
+        bugchecks = {datetime.fromisoformat(r["at"].replace("Z", "+00:00")): r["bugcheck"] for r in rows if r.get("bugcheck")}
+        crashes = [(datetime.fromisoformat(r["at"].replace("Z", "+00:00")), r["bugcheck"]) for r in data.get("crashes", ())]
+        if (retained is not None and retained.tzinfo is None) or any(at.tzinfo is None for at, _ in events + crashes):
             return None
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         return None
-    spans, markers, stop, boot = [], [], None, None
+    spans, crash_spans, markers = [], [], []
+    stop = boot = previous_boot = None
     for at, identity in events:
         if identity == 13:
             stop = at
         elif identity == 41:
             # Kernel-Power reports a restart, usually just after its kernel start event.
+            restart = boot if boot is not None and (at - boot).total_seconds() <= 120 else at
+            prior = previous_boot if restart == boot else boot
+            if prior is not None and at in bugchecks:
+                failed_at = max((t for t, code in crashes if code == bugchecks[at] and prior <= t < restart), default=None)
+                if failed_at is not None:
+                    crash_spans.append((failed_at.timestamp(), restart.timestamp()))
             if boot is None or (at - boot).total_seconds() > 120:
                 markers.append(at.timestamp())
+                previous_boot = boot
                 stop, boot = None, at
             elif spans and spans[-1][1] == boot.timestamp():
                 # The last stop was logged, but the following boot refutes a clean shutdown.
@@ -141,32 +176,28 @@ def read_power(start, end, read=_windows_power_events):
                 spans.append((stop.timestamp(), at.timestamp()))
             else:
                 markers.append(at.timestamp())
-            stop, boot = None, at
+            previous_boot, stop, boot = boot, None, at
     coverage = dict(status="complete" if retained is not None and retained <= start else "retention_insufficient",
                     retained_from=retained.timestamp() if retained is not None else None,
                     window_from=start.timestamp(), window_to=end.timestamp())
     left, right = coverage["window_from"], coverage["window_to"]
     restarts = set(markers) | {b for _, b in spans}
     return dict(spans=[(max(a, left), min(b, right)) for a, b in spans if a < right and b > left],
+                crash_spans=[(max(a, left), min(b, right)) for a, b in crash_spans if a < right and b > left],
                 markers=[t for t in markers if left <= t <= right],
                 restart_points=sorted(t for t in restarts if left <= t <= right),
                 coverage=coverage, **_sleep_evidence(rows, events, start, end))
 
 
 def apply_power(segments, power):
-    """Use shutdowns and restart boundaries to label unsampled time."""
+    """Fill unknown time with paired Windows power evidence."""
     if not power:
         return segments
-    spans = list(power["spans"])
-    for previous, segment in zip(segments, segments[1:]):
-        if not segment.get("unrecorded") or previous.get("unrecorded") or previous["end"] != segment["start"]:
-            continue
-        restart = next((at for at in power["markers"] if segment["start"] < at <= segment["end"]), None)
-        if restart is not None:
-            spans.append((segment["start"], restart))
+    spans = sorted([(a, b, "关机离线", "windows_power") for a, b in power["spans"]]
+                   + [(a, b, "关机离线", "windows_bugcheck") for a, b in power.get("crash_spans", ())]
+                   + [(a, b, "睡眠", "windows_power") for a, b in power.get("sleep_spans", ())])
     if not spans:
         return segments
-    spans.sort()
     result, i = [], 0
     for segment in segments:
         start, end = segment["start"], segment["end"]
@@ -175,7 +206,7 @@ def apply_power(segments, power):
         if segment["state"] is not None:
             result.append(segment)
             continue
-        for left, right in spans[i:]:
+        for left, right, state, basis in spans[i:]:
             if left >= end:
                 break
             a, b = max(start, left), min(end, right)
@@ -183,7 +214,7 @@ def apply_power(segments, power):
                 continue
             if a > start:
                 result.append(dict(segment, start=start, end=a))
-            result.append(dict(start=a, end=b, state="关机离线"))
+            result.append(dict(start=a, end=b, state=state, basis=basis))
             start = b
         if start < end:
             result.append(dict(segment, start=start, end=end))
