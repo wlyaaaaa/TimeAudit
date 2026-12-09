@@ -145,9 +145,18 @@ def minute_schema_sql():
             value = f"round(({value})::numeric, {digits}) * {scale}"
         means.append(f"({value})::double precision AS {label}")
     final_columns = ", ".join(label + " double precision" for _, label, _, _ in MINUTE_SERIES)
-    return f"""ALTER TABLE public.activity_retention_state
-          ADD COLUMN IF NOT EXISTS minute_covered_from timestamptz,
-          ADD COLUMN IF NOT EXISTS minute_covered_until timestamptz;
+    return f"""DO $migration$
+      BEGIN
+          IF (SELECT count(*) FROM pg_attribute
+              WHERE attrelid = 'public.activity_retention_state'::regclass AND NOT attisdropped
+                AND attname IN ('minute_covered_from', 'minute_covered_until')) < 2 THEN
+              LOCK TABLE ONLY public.activity_retention_state IN ACCESS EXCLUSIVE MODE NOWAIT;
+              ALTER TABLE public.activity_retention_state
+                  ADD COLUMN IF NOT EXISTS minute_covered_from timestamptz,
+                  ADD COLUMN IF NOT EXISTS minute_covered_until timestamptz;
+          END IF;
+      END;
+      $migration$;
       CREATE TABLE IF NOT EXISTS public.activity_system_minute (
           bucket_start timestamptz PRIMARY KEY, {columns});
       CREATE OR REPLACE FUNCTION public.activity_system_minute_coverage()

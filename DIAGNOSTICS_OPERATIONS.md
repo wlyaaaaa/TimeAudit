@@ -117,6 +117,11 @@ at Normal so it can answer its local HTTP requests under CPU load. Partition
 warmup still runs on schedule. Retention and summary work wait in the existing
 maintenance task while the latest CPU sample is at or above 95%.
 
+Screen-time ingest, hardware schema initialization and retention check the
+catalog before altering existing tables. Already prepared partitions are reused.
+When a schema update, partition creation or retirement needs an exclusive lock,
+it retries through the existing path if a backup reader holds a conflicting lock.
+
 During a continuous outage the collector can save up to 4,800 records per hour
 at the normal cadence. Each activity record contains all rows from its snapshot,
 so storage use varies with running processes. The collector keeps the only
