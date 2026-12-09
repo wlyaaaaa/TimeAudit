@@ -57,6 +57,17 @@ def connect_db():
 def init_db() -> None:
     with connect_db() as conn:
         with conn.cursor() as cur:
+            cur.execute("""
+                SELECT count(*) = 2
+                    AND to_regclass('idx_logs_start_time') IS NOT NULL
+                    AND to_regclass('idx_logs_source_event_id') IS NOT NULL
+                FROM pg_attribute
+                WHERE attrelid = to_regclass('app_usage_logs') AND NOT attisdropped
+                  AND (attname = 'source_event_id'
+                       OR (attname = 'window_title' AND atttypid = 'text'::regtype))
+            """)
+            if cur.fetchone()[0]:
+                return
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS app_usage_logs (
@@ -67,6 +78,7 @@ def init_db() -> None:
                     window_title TEXT,
                     source_event_id CHAR(64)
                 );
+                LOCK TABLE ONLY app_usage_logs IN ACCESS EXCLUSIVE MODE NOWAIT;
                 ALTER TABLE app_usage_logs
                     ALTER COLUMN window_title TYPE TEXT;
                 ALTER TABLE app_usage_logs

@@ -407,23 +407,41 @@ def get_month_bounds(delta_months=0, at=None):
     return year, month, f"{start_date} 00:00:00+08", f"{end_date} 00:00:00+08"
 
 async def ensure_fps_capture_schema(pool):
-    """Add new hardware fact columns before a new writer can use them.
-
-    Existing TimeAudit databases predate these columns.  PostgreSQL propagates
-    a parent-table column addition to its partitions, so this single idempotent
-    migration covers both old and newly warmed hardware partitions.
-    """
+    """Migrate older hardware tables without locking an up-to-date table."""
+    columns = {
+        "fps_capture_status": "text",
+        "fps_capture_detail": "text",
+        "measurement_quality": "jsonb",
+        "collector_instance_id": "text",
+        "collector_sample_seq": "bigint",
+        "disk_busy_pct": "real",
+        "disk_temperature_c": "real",
+        "pagefile_usage_pct": "real",
+    }
     async with pool.acquire() as conn:
-        await conn.execute("""
-            ALTER TABLE IF EXISTS public.fact_system_hardware
-                ADD COLUMN IF NOT EXISTS fps_capture_status text,
-                ADD COLUMN IF NOT EXISTS fps_capture_detail text,
-                ADD COLUMN IF NOT EXISTS measurement_quality jsonb,
-                ADD COLUMN IF NOT EXISTS collector_instance_id text,
-                ADD COLUMN IF NOT EXISTS collector_sample_seq bigint,
-                ADD COLUMN IF NOT EXISTS disk_busy_pct real,
-                ADD COLUMN IF NOT EXISTS disk_temperature_c real,
-                ADD COLUMN IF NOT EXISTS pagefile_usage_pct real;
+        needs_migration = await conn.fetchval("""
+            SELECT EXISTS (
+                SELECT FROM pg_class c WHERE c.oid = to_regclass('public.fact_system_hardware')
+                  AND (SELECT count(*) FROM pg_attribute WHERE attrelid = c.oid
+                       AND NOT attisdropped AND attname::text = ANY($1::text[])) < $2
+            )
+        """, list(columns), len(columns))
+        if needs_migration:
+            additions = ", ".join(f"ADD COLUMN IF NOT EXISTS {name} {kind}" for name, kind in columns.items())
+            async with conn.transaction():
+                await conn.execute("LOCK TABLE public.fact_system_hardware IN ACCESS EXCLUSIVE MODE NOWAIT")
+                await conn.execute(f"ALTER TABLE public.fact_system_hardware {additions}")
+
+
+async def create_partition_if_missing(conn, parent_table, sub_table, start, end):
+    if await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", f"public.{sub_table}"):
+        return
+    async with conn.transaction():
+        await conn.execute(f"LOCK TABLE ONLY public.{parent_table} IN ACCESS EXCLUSIVE MODE NOWAIT")
+        await conn.execute(f"""
+            CREATE TABLE IF NOT EXISTS public.{sub_table}
+            PARTITION OF public.{parent_table}
+            FOR VALUES FROM ('{start}') TO ('{end}')
         """)
 
 async def auto_warmup_partitions(pool, at=None, kind=None):
@@ -436,22 +454,12 @@ async def auto_warmup_partitions(pool, at=None, kind=None):
             tables = ("fact_process_activity",) if kind else ("fact_process_context", "fact_process_activity")
             for parent_table in tables:
                 sub_table = f"{parent_table}_{suffix}"
-                query = f"""
-                    CREATE TABLE IF NOT EXISTS public.{sub_table} 
-                    PARTITION OF public.{parent_table} 
-                    FOR VALUES FROM ('{start}') TO ('{end}');
-                """
-                await conn.execute(query)
+                await create_partition_if_missing(conn, parent_table, sub_table, start, end)
                 
         for delta in deltas if kind != "activity" else ():
             year, month, start, end = get_month_bounds(delta, at)
             sub_table = f"fact_system_hardware_y{year}m{month:02d}"
-            query = f"""
-                CREATE TABLE IF NOT EXISTS public.{sub_table} 
-                PARTITION OF public.fact_system_hardware 
-                FOR VALUES FROM ('{start}') TO ('{end}');
-            """
-            await conn.execute(query)
+            await create_partition_if_missing(conn, "fact_system_hardware", sub_table, start, end)
         if at:
             print(f"[数据库] 已补建样本 {at.isoformat()} 所需的分区。")
         else:
@@ -471,7 +479,8 @@ async def auto_retention_cleanup(pool):
     try:
         async with pool.acquire() as conn:
             rows = await conn.fetch("""
-                SELECT child.relname AS name, pg_get_expr(child.relpartbound, child.oid) AS bound
+                SELECT child.relname AS name, parent.relname AS parent,
+                       pg_get_expr(child.relpartbound, child.oid) AS bound
                 FROM pg_inherits i
                 JOIN pg_class child ON child.oid = i.inhrelid
                 JOIN pg_class parent ON parent.oid = i.inhparent
@@ -487,7 +496,10 @@ async def auto_retention_cleanup(pool):
                 except ValueError:
                     continue
                 if upper <= cutoff:
-                    await conn.execute(f'DROP TABLE IF EXISTS public."{r["name"]}"')
+                    table = f'public."{r["name"]}"'
+                    async with conn.transaction():
+                        await conn.execute(f'LOCK TABLE ONLY public."{r["parent"]}", {table} IN ACCESS EXCLUSIVE MODE NOWAIT')
+                        await conn.execute(f"DROP TABLE IF EXISTS {table}")
                     dropped += 1
                     print(f"[{datetime.datetime.now().strftime('%X')} 🗑️ 保留策略] 已删除超 {RETENTION_DAYS} 天保留期的旧分区 {r['name']} (上界 {upper})")
             await conn.execute("DELETE FROM public.fact_process_lifecycle_events WHERE event_timestamp < $1", cutoff)
