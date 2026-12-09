@@ -29,8 +29,11 @@ class PendingTelemetry:
         self._direct = False
         self._buffered = 0
 
-    def record(self, kind, timestamp, rows):
+    def record(self, kind, timestamp, rows, *, durable=False):
         sample = (kind, timestamp, rows)
+        if durable:
+            self.pending.append(self._save(sample))
+            return
         if self._direct and self._buffered < self.MAX_DIRECT_PENDING:
             self.pending.append(sample)
             self._buffered += 1
