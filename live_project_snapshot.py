@@ -162,7 +162,7 @@ def source_size():
         code_lines=sum(len(p.read_text("utf-8-sig").splitlines()) for p in code))
 
 
-def export_snapshot(aggregate, after, until, output, *, static=False, config_path=None):
+def export_snapshot(aggregate, after, until, output, *, static=False, config_path=None, retained_only=False):
     config = read(config_path or ROOT/"live.local.json")
     now = lambda: dt.datetime.now(dt.timezone.utc).isoformat()
     snapshot = dict(v=1, at=now(), scope="现有留存记录；不同单位不能相加", metrics={}, times={}, scopes={}, artifacts=[])
@@ -194,6 +194,8 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("earliest", earliest)
         retain_failed(snapshot, config["retained_output"])
         write(config["retained_output"], snapshot)
+        if retained_only:
+            return
         snapshot.update(metrics={}, times={}, scopes={})
         snapshot["size"] = source_size()
         previous = read(output) if Path(output).exists() else {}

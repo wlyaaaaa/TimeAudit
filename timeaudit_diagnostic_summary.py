@@ -624,6 +624,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.live_static and not args.live_output:
             raise RuntimeError("argument_invalid")
         landing = None
+        retained_only = False
         if args.land_live_output:
             root = Path(__file__).resolve().parent
             name = "docs/live.snapshot.json"
@@ -634,17 +635,20 @@ def main(argv: list[str] | None = None) -> int:
                 from automation.stale_git import Generated
             except ImportError:
                 print("实况快照未自动提交：PCConfig 提交工具不可用", file=sys.stderr)
+                retained_only = True
             else:
                 landing = Generated(root, "wlyaaaaa/TimeAudit", "main", (name,))
                 if landing.blocked:
                     print(landing.blocked, file=sys.stderr)
-                    return 0
+                    retained_only = True
+                    landing = None
         if args.live_static:
             if __package__:
                 from .live_project_snapshot import export_snapshot
             else:
                 from live_project_snapshot import export_snapshot
-            export_snapshot(None, None, None, args.live_output, static=True, config_path=args.live_config)
+            export_snapshot(None, None, None, args.live_output, static=True,
+                            config_path=args.live_config, retained_only=retained_only)
             if landing is not None:
                 print(landing.land(), file=sys.stderr)
             return 0
