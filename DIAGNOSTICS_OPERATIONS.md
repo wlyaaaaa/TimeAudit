@@ -346,6 +346,8 @@ Tests: project pytest regressions; native `test_timeaudit_state.ahk`; PCConfig
 and leave production dependencies unchanged when installing test-only packages.
 ## 实况自动运行结果
 
+每日备份完成后，留存数量和最早日期写入实况的留存输出。静态快照有未提交改动或提交工具不可用时，仍更新运行时留存输出，保留原静态文件。
+
 守护实际尝试导出网站快照后，在原 telemetry_watchdog.log 追加一行：
 live snapshot outcome: started=<守护本轮起时> ended=<导出结束时> status=<结果>。
 时间带时区；updated 表示导出退出 0 且本次确实写入快照，
