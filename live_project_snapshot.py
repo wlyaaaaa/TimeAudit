@@ -124,9 +124,9 @@ def retain_failed(snapshot, path, *, previous=None):
 
 def format_headline(snapshot):
     if missed := snapshot["metrics"].get("missed"):
-        missed["short_text"] = f"{missed['seconds']/60:.1f} 分钟"
-        missed["explanation_text"] = (
-            f"明确缺口 {missed['collection_gap_seconds']} 秒＋完全没记录 {missed['uncovered_seconds']} 秒")
+        short = f"{missed['seconds']/60:.1f} 分钟"
+        explanation = f"采集中断 {missed['collection_gap_seconds']} 秒，另有 {missed['uncovered_seconds']} 秒完全没记录"
+        missed.update(short_text=short, explanation_text=explanation, text=f"{short}（{explanation}）")
 
 
 def publish_available_core(snapshot, config, output):
@@ -217,13 +217,12 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             missed = values["collection_gap_seconds"]+values["uncovered_seconds"]
             memory_mib = values.get("main_working_set_mib_max")
             memory_mb = memory_mib * 1_048_576 / 1_000_000 if memory_mib is not None else None
-            put(dict(missed=dict(text=f"{missed/60:.1f} 分钟（明确缺口 {values['collection_gap_seconds']} 秒＋完全没记录 {values['uncovered_seconds']} 秒）",
-                seconds=missed, collection_gap_seconds=values["collection_gap_seconds"],
+            put(dict(missed=dict(seconds=missed, collection_gap_seconds=values["collection_gap_seconds"],
                 uncovered_seconds=values["uncovered_seconds"]),
                 memory=memory_mb, samples24=values["hardware_sample_count"],
                 covered24=values["distinct_sample_seconds"], empty24=values["requested_window_seconds"]-values["distinct_sample_seconds"],
                 max_gap=values.get("max_gap_seconds")), window, until.isoformat())
-            snapshot["scopes"]["missed"] = window + "；包含用机采集器标记的断段，以及库里没有用机记录的时段"
+            snapshot["scopes"]["missed"] = window + "。中间没有测量记录的时段，可能是睡眠、关机，也可能是采集断了"
         def activity():
             row = read_live("SELECT json_build_array((SELECT count(*) FROM public.fact_process_context),(SELECT count(*) FROM public.app_usage_logs),(SELECT max(start_time) FROM public.app_usage_logs));")[0]
             put(dict(context=row[0], activity=row[1], latest=parse_utc(row[2]).astimezone(ZONE).isoformat() if row[2] else None))
