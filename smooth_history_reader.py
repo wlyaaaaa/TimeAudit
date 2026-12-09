@@ -9,11 +9,11 @@ import time
 
 if __package__:
     from .game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from .personal_activity_reader import ActivityQueryError, merge, missing, query
+    from .personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
-    from personal_activity_reader import ActivityQueryError, merge, missing, query
+    from personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -186,6 +186,79 @@ def bind_games(sql, games, sessions):
         "{low_slice_count}", str(len(low_keys))).replace("{games}", values)
 
 
+EFFICIENCY_SQL = r"""
+\set QUIET 1
+SET jit=off;
+WITH games AS (
+  SELECT * FROM jsonb_to_recordset('{games}'::jsonb) g(s timestamptz,e timestamptz,pid int,exe text)
+), hardware AS (
+  SELECT timestamp, cpu_package_power, gpu_board_power, measurement_quality, current_fps,
+         average_fps, fps_capture_detail, fps_capture_status, frametime_ms,
+         extract(epoch FROM timestamp-lag(timestamp) OVER (ORDER BY timestamp)) AS dt
+  FROM public.fact_system_hardware
+  WHERE timestamp >= :'after_utc'::timestamptz - interval '60 seconds'
+    AND timestamp <= :'until_utc'::timestamptz
+), samples AS (
+  SELECT h.*, ({valid}) AS frame,
+         CASE WHEN 0 < dt AND dt < 60 THEN (h.cpu_package_power+h.gpu_board_power) *
+           least(dt, extract(epoch FROM timestamp-:'after_utc'::timestamptz))/3600000.0 END AS energy_kwh
+  FROM hardware h WHERE h.timestamp >= :'after_utc'::timestamptz
+), game_samples AS (
+  SELECT DISTINCT ON (h.timestamp) h.timestamp, h.cpu_package_power+h.gpu_board_power AS watts, x.frame_count,
+         x.start, x."end", extract(epoch FROM x."end"-x.start) AS duration
+  FROM games g CROSS JOIN LATERAL (
+    SELECT h.timestamp, h.cpu_package_power, h.gpu_board_power, h.measurement_quality
+    FROM public.fact_system_hardware h
+    WHERE h.timestamp >= :'after_utc'::timestamptz AND h.timestamp <= :'until_utc'::timestamptz
+      AND h.timestamp>=g.s AND h.timestamp<g.e AND ({match}) AND ({valid}) OFFSET 0
+  ) h
+  LEFT JOIN LATERAL jsonb_to_record(
+      nullif(h.measurement_quality->'game_frame_histogram', 'null'::jsonb))
+    AS x(start timestamptz,"end" timestamptz,source text,frame_count bigint)
+    ON x.start>=g.s AND x."end"<=g.e AND x.source IN ('rtss','presentmon') AND x.frame_count>0
+    AND x."end"-x.start BETWEEN interval '1 microsecond' AND interval '2 seconds'
+  ORDER BY h.timestamp, x.frame_count NULLS LAST
+), pairs AS (
+  SELECT DISTINCT ON (start,"end") * FROM game_samples
+  WHERE frame_count>0 AND watts>0 ORDER BY start,"end",timestamp
+)
+SELECT jsonb_build_object(
+  'energy_kwh', sum(energy_kwh),
+  'hardware_samples', count(*), 'cpu_power_samples', count(cpu_package_power), 'gpu_power_samples', count(gpu_board_power),
+  'power_samples', count(*) FILTER (WHERE cpu_package_power+gpu_board_power>0),
+  'frame_samples', count(*) FILTER (WHERE frame),
+  'capture_idle_samples', count(*) FILTER (WHERE fps_capture_status='gated_idle'),
+  'frame_power_samples', count(*) FILTER (WHERE frame AND cpu_package_power+gpu_board_power>0),
+  'game_frame_samples', (SELECT count(*) FROM game_samples),
+  'game_frame_batches', (SELECT count(frame_count) FROM game_samples),
+  'paired_samples', (SELECT count(*) FROM pairs),
+  'paired_seconds', (SELECT sum(duration) FROM pairs),
+  'first_paired_at', (SELECT min(start) FROM pairs),
+  'last_paired_at', (SELECT max("end") FROM pairs),
+  'efficiency', (SELECT round(1000.0 * sum(frame_count) / nullif(sum(watts*duration),0)::numeric,2) FROM pairs))
+FROM samples;
+""".replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH)
+
+
+def read_game_efficiency(after, until):
+    """Calculate frames per measured joule from paired batches entirely inside a confirmed game."""
+    evidence = read_game_evidence(after, until, timeout=10)
+    games = game_spans(evidence)
+    facts, = query(bind_games(EFFICIENCY_SQL, games, {}), after, until, timeout=20)
+    facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
+    facts["game_uncovered_seconds"] = seconds(missing(
+        [(s,e) for s,e,_,_,kind,_ in evidence if kind != "unknown"], after, until))
+    facts["paired_seconds"] = facts["paired_seconds"] or 0
+    required = (
+        ("hardware_samples", "hardware_not_recorded"), ("frame_samples", "no_qualified_frames"),
+        ("frame_power_samples", "no_same_sample_power"), ("game_seconds", "no_confirmed_game"),
+        ("game_frame_samples", "no_attributed_game_frames"), ("game_frame_batches", "no_game_frame_counts"),
+        ("paired_samples", "no_paired_game_power"),
+    )
+    facts["reason"] = next((reason for field, reason in required if not facts[field]), None)
+    return facts
+
+
 def apply_session_lows(history, values):
     for key, fps in (values or {}).items():
         history[key].update(low_fps=fps, low_fps_reason=None if fps is not None else "frame_histogram_coverage_gap")
@@ -203,9 +276,12 @@ def read_archive_lows(history, lower, deadline):
         sql = bind_games(GAME_HISTOGRAMS + "SELECT coalesce(" + SESSION_VALUES + ", '{}'::jsonb);",
                          game_spans(evidence), sessions)
         values, = query(sql, start, end + dt.timedelta(seconds=GAME_EDGE_SECONDS), timeout=deadline-time.monotonic())
+        for key in sessions.keys() - (values or {}).keys():
+            history[key].update(low_fps=None, low_fps_reason="raw_frame_times_unavailable")
         apply_session_lows(history, values)
     except ActivityQueryError:
-        pass  # Keep the existing archive lookup usable within the reader's total budget.
+        for key in sessions:
+            history[key].update(low_fps=None, low_fps_reason="frame_history_read_failed")
 
 
 def remember_low_fps_date(history):
