@@ -76,10 +76,17 @@ class LifecyclePidReuseTest(unittest.IsolatedAsyncioTestCase):
                     code._obj.value = 7
                     return True
 
+                def process_times(_handle, born, *_):
+                    ticks = 116444737000000000
+                    born._obj.dwHighDateTime = ticks >> 32
+                    born._obj.dwLowDateTime = ticks & 0xFFFFFFFF
+                    return True
+
                 native = SimpleNamespace(
                     OpenProcess=Mock(side_effect=[retained, duplicate]),
                     CloseHandle=Mock(side_effect=closed.append),
                     GetExitCodeProcess=Mock(side_effect=exit_code),
+                    GetProcessTimes=Mock(side_effect=process_times),
                 )
                 snapshots = Mock(return_value=[dict(pid=4343, create_time=101.0, threads=1)])
                 loop = SimpleNamespace(call_soon_threadsafe=lambda callback, event: callback(event))

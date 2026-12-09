@@ -624,10 +624,7 @@ class ProcessActivityWorker:
                     is_elevated = 0
         self.path_elevation_cache.setdefault(exe_path, is_elevated)
 
-        from lifecycle_worker import SIGNATURE_CACHE, check_file_signature
-        signature_status = SIGNATURE_CACHE.get(exe_path)
-        if signature_status is None:
-            signature_status = await asyncio.to_thread(check_file_signature, exe_path)
+        signature_status = await asyncio.to_thread(check_file_signature, exe_path)
         
         cache_tuple = (
             proc_info["name"], 

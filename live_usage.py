@@ -37,9 +37,16 @@ def _windows_power_events(start, end):
     script = r"""
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 $ErrorActionPreference='Stop'
-$q="*[System[TimeCreated[@SystemTime >= 'START' and @SystemTime <= 'END'] and ((Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41 or EventID=42 or EventID=107 or EventID=506 or EventID=507)) or (Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1))]]"
-try { $events=@(Get-WinEvent -LogName System -FilterXPath $q) }
-catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $events=@() } else { throw } }
+$power="((Provider[@Name='Microsoft-Windows-Kernel-General'] and (EventID=12 or EventID=13)) or (Provider[@Name='Microsoft-Windows-Kernel-Power'] and (EventID=41 or EventID=42 or EventID=107 or EventID=506 or EventID=507)) or (Provider[@Name='Microsoft-Windows-Power-Troubleshooter'] and EventID=1))"
+function Read-PowerEvents($times, $options) {
+  try { Get-WinEvent -LogName System -FilterXPath "*[System[TimeCreated[$times] and $power]]" @options }
+  catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw } }
+}
+$events = @(Read-PowerEvents "@SystemTime >= 'START' and @SystemTime <= 'END'" @{})
+# An edge can fall between a sleep/shutdown and its resume/boot. Keep a
+# second neighbor for the unclean-boot or wake-time record accompanying it.
+$events += @(Read-PowerEvents "@SystemTime < 'START'" @{MaxEvents=2})
+$events += @(Read-PowerEvents "@SystemTime > 'END'" @{Oldest=$true;MaxEvents=2})
 try { $oldest=Get-WinEvent -LogName System -Oldest -MaxEvents 1 }
 catch { if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { $oldest=$null } else { throw } }
 $rows=@(foreach ($e in $events) {
@@ -105,7 +112,7 @@ def _sleep_evidence(rows, events, start, end):
 
 
 def read_power(start, end, read=_windows_power_events):
-    """Return shutdown and sleep evidence, or None when the System log cannot be read."""
+    """Return window-clipped power evidence, or None if the System log cannot be read."""
     try:
         data = read(start, end)
         rows = data["events"]
@@ -118,8 +125,6 @@ def read_power(start, end, read=_windows_power_events):
         return None
     spans, markers, stop, boot = [], [], None, None
     for at, identity in events:
-        if not start <= at <= end:
-            continue
         if identity == 13:
             stop = at
         elif identity == 41:
@@ -140,7 +145,12 @@ def read_power(start, end, read=_windows_power_events):
     coverage = dict(status="complete" if retained is not None and retained <= start else "retention_insufficient",
                     retained_from=retained.timestamp() if retained is not None else None,
                     window_from=start.timestamp(), window_to=end.timestamp())
-    return dict(spans=spans, markers=markers, coverage=coverage, **_sleep_evidence(rows, events, start, end))
+    left, right = coverage["window_from"], coverage["window_to"]
+    restarts = set(markers) | {b for _, b in spans}
+    return dict(spans=[(max(a, left), min(b, right)) for a, b in spans if a < right and b > left],
+                markers=[t for t in markers if left <= t <= right],
+                restart_points=sorted(t for t in restarts if left <= t <= right),
+                coverage=coverage, **_sleep_evidence(rows, events, start, end))
 
 
 def apply_power(segments, power):

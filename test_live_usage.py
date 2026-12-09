@@ -27,6 +27,10 @@ class LiveUsageTest(TestCase):
         source = read_power(start, end, lambda *_: dict(events=rows, retained_from=start.isoformat()))
         self.assertEqual(source["spans"], [(stamp(190), stamp(210))])
         self.assertEqual(source["markers"], [stamp(50), stamp(410)])
+        clipped = read_power(start + timedelta(seconds=195), start + timedelta(seconds=205),
+                             lambda *_: dict(events=rows, retained_from=start.isoformat()))
+        self.assertEqual(clipped["spans"], [(stamp(195), stamp(205))])
+        self.assertEqual(clipped["restart_points"], [])
         usage = [dict(start=stamp(0), end=stamp(175), state=None),
                  dict(start=stamp(175), end=stamp(195), state='睡眠'),
                  dict(start=stamp(195), end=stamp(600), state=None)]
