@@ -14,10 +14,10 @@ class SmoothHistoryTest(unittest.TestCase):
         game_path = r"C:\Games\Game.exe"
         start = now - dt.timedelta(minutes=1)
         old = now - dt.timedelta(days=2)
-        focus = [[s.isoformat(), (s+d).isoformat(), "game.exe", pid, game_path]
+        focus = [[s.isoformat(), (s+d).isoformat(), "game.exe", pid, game_path, None]
                  for s,d,pid in [(start,dt.timedelta(seconds=6),8),(old,dt.timedelta(minutes=1),7)]]
-        usage = [entry[:3]+[None,None] for entry in focus]
-        usage.append([start.isoformat(), (start+dt.timedelta(seconds=4)).isoformat(), "idle", None, None])
+        usage = [entry[:3]+[None,None,None] for entry in focus]
+        usage.append([start.isoformat(), (start+dt.timedelta(seconds=4)).isoformat(), "idle", None, None, None])
         t = start.timestamp()
         last_spike = start + dt.timedelta(seconds=4, milliseconds=300)
         row = dict(games=[[0,t,68,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],

@@ -31,7 +31,7 @@ WITH b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc':
     ORDER BY timestamp DESC LIMIT 1)
 SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
     SELECT c.timestamp AS at, c.end_timestamp AS stop, c.os_pid AS pid, r.process_name AS name,
-           r.executable_path AS path FROM c LEFT JOIN public.dim_process_registry r USING(process_key)) f),
+           r.executable_path AS path, r.parent_process FROM c LEFT JOIN public.dim_process_registry r USING(process_key)) f),
   'frame', (SELECT row_to_json(f) FROM (
     SELECT h.timestamp AS at, h.current_fps AS fps, h.measurement_quality->'frame_source' AS source
     FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.s AND h.timestamp <= b.e
@@ -50,12 +50,12 @@ usage AS (
 ),
 focus AS (
     SELECT greatest(c.timestamp,b.s) AS s, least(c.end_timestamp,b.e) AS e,
-           lower(r.process_name) AS name,c.os_pid,r.executable_path
+           lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
     FROM public.fact_process_context c JOIN public.dim_process_registry r USING(process_key), b
     WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1
 )
-SELECT json_build_array(s,e,name,NULL,NULL) FROM usage WHERE e>s
-UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path) FROM focus WHERE e>s;
+SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s
+UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
 """
 
 ARCHIVE_ANCHORS_SQL = """
@@ -108,16 +108,16 @@ def read_game_evidence(after, until, *, timeout, windows=()):
         sql = "\nUNION ALL\n".join(f"({part})" for part in reads) + ";"
     rows = query(sql, after, until, timeout=timeout)
     usage, focus = defaultdict(list), defaultdict(list)
-    for s,e,name,pid,path in rows:
-        spans = usage[name] if pid is None else focus[name,pid,path]
+    for s,e,name,pid,path,parent in rows:
+        spans = usage[name] if pid is None else focus[name,pid,path,parent]
         spans.append((parse_utc(s),parse_utc(e)))
     away = merge(span for name in AWAY for span in usage[name])
     evidence = [(s,e,None,"","away",None) for s,e in away]
-    verdicts = {path: classify(path) for path in {p for n,_,p in focus if n in usage and n not in AWAY}}
-    for (name,pid,path),spans in focus.items():
-        if name in AWAY or path not in verdicts:
+    verdicts = {(path,parent): classify(path,parent) for name,_,path,parent in focus if name in usage and name not in AWAY}
+    for (name,pid,path,parent),spans in focus.items():
+        if (path,parent) not in verdicts:
             continue
-        kind,title = verdicts[path]
+        kind,title = verdicts[path,parent]
         for s,e in intersect(usage[name],spans):
             active = missing(intersect(away, [(s,e)]),s,e) if kind == "game" else [(s,e)]
             evidence.extend((a,b,pid,path,kind,title) for a,b in active)
@@ -232,7 +232,8 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
         name = health.get("focus_process") or (focus.get("name") if matches else None)
         active = False if health.get("locked") or health.get("screen_off") else health.get("focus_active")
         same_name = name and name.casefold() == (focus.get("name") or "").casefold()
-        category, title = classify(focus.get("path") if matches and same_name else None)
+        category, title = (classify(focus.get("path"), focus.get("parent_process"))
+                           if matches and same_name else classify(None))
         if name or active is not None:
             foreground = dict(at=format_utc(sampled), process_name=PureWindowsPath(name).name if name else None,
                               classification=category, game_name=title, active=active)

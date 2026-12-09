@@ -209,7 +209,7 @@ def catalogs(_minute):
             load_catalog(nvidia_catalog, root / "NVIDIA Corporation/NVIDIA App/NvBackend/ApplicationOntology/data/fingerprint.db"))
 
 
-def classify(executable):
+def classify(executable, parent_process=None):
     path = PureWindowsPath(executable or "")
     if os.name != "nt" or not path.is_absolute() or path.suffix.casefold() != ".exe":
         return UNKNOWN
@@ -237,7 +237,10 @@ def classify(executable):
             return NON_GAME
         render = any(str(app) in ids and not creative and path.relative_to(parent) == exe
                      for exe, _, _, ids, creative in profiles)
-        if render or path in direct or (windows_match and normalized(title) == normalized(path.stem)):
+        launcher = PureWindowsPath(parent_process or "").name.casefold()
+        launched_by_game = bool(launcher and any(not side and entry.name.casefold() == launcher
+                                                 for entry, side in direct.items()))
+        if render or path in direct or launched_by_game or (windows_match and normalized(title) == normalized(path.stem)):
             return "game", title
         return UNKNOWN
     if windows_match and not SIDE_ROLE.search(path.name.casefold()):
