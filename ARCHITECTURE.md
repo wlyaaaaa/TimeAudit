@@ -82,7 +82,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要连续核对游戏前台身份与帧批次。新 PresentMon 批次用每帧的结束时刻定格。RTSS 和旧 PresentMon 批次没有逐帧绝对时刻，零长帧批次或完整落在同格内的正批次仍能提供覆盖证据。含长帧、触及或跨过下一格的旧批次，保留计数缺口。单次最近帧点仍可提供观察，其本身不证明连续覆盖。
 
-滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 表示当时的前台是否需要计游戏帧未确认，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
+滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 仅表示有前台身份记录且确实无法判断是否为游戏，`foreground_evidence_discontinuous` 表示前台来源未接成连续的游戏归属证据，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
 
 ### 卡顿历史里的程序无响应
 
