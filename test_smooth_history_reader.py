@@ -45,7 +45,8 @@ class SmoothHistoryTest(unittest.TestCase):
         usage.append([start.isoformat(), (start+dt.timedelta(seconds=4)).isoformat(), "idle", None, None, None])
         t = start.timestamp()
         last_spike = start + dt.timedelta(seconds=4, milliseconds=300)
-        row = dict(games=[[0,t,68,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],
+        row = dict(games=[[0,t,20,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],
+                   game_batches=[[0,t,t+3,68],[0,t+3,t+4,0],[0,t+4,t+6,125]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
                    sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
         with patch.object(games,"query",return_value=usage+focus), patch.object(games,"classify",return_value=("game","Game")), patch.object(reader,"query",return_value=[row]):
@@ -72,15 +73,16 @@ class SmoothHistoryTest(unittest.TestCase):
             self.assertEqual(previous[field], "no_frame_samples")
         self.assertFalse(history["complete"])
 
-    def test_session_zero_requires_a_sample_in_every_game_window(self):
+    def test_session_zero_requires_continuous_game_frame_receipts(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
         recent, earlier = (now - dt.timedelta(seconds=n) for n in (60, 120))
         evidence = [(s, s+dt.timedelta(seconds=6), pid, r"C:\Games\Game.exe", "game", "Game")
                     for s, pid in ((recent, 8), (earlier, 7))]
         t, e = recent.timestamp(), earlier.timestamp()
         samples = [[0,t,20,recent.isoformat(),50,1], [0,t+3,20,recent.isoformat(),50,1],
-                   [1,e,20,earlier.isoformat(),50,1]]
-        row = dict(games=samples, hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
+                   [1,e,20,earlier.isoformat(),50,1],[1,e+3,20,earlier.isoformat(),50,1]]
+        row = dict(games=samples, game_batches=[[0,t,t+6,0],[1,e+2,e+4,75]],
+                   hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row])):
             history = reader.read_smooth_history(now)["game_history"]
