@@ -278,20 +278,22 @@ FROM samples;
 """.replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH).replace("{recorded}", RECORDING)
 
 
-def recording_gaps(recorded, start, end, *, pending_at=None):
+def recording_gaps(recorded, start, end, *, pending=None):
     if start >= end:
         return []
     inside = [(max(a,start),min(b,end)) for a,b in recorded if a < end and b > start]
     return [(a,b) for a,b in missing(inside, start, end)
             if not (start < a and b < end and b-a <= GAME_EDGE_SECONDS)
-            and not (pending_at is not None and b == end and start < a <= pending_at
+            and not (pending is not None and start < a and b == end
+                     and pending[0] <= a < b <= pending[1]
                      and b-a <= RECORDING_TAIL_SECONDS)]
 
 
 def recording_tail(until):
-    health, sampled, _ = read_focus(until)
-    if sampled is not None and not any(health.get(key) for key in ("capture_failing", "locked", "screen_off")):
-        return sampled.timestamp()
+    health, sampled, since = read_focus(until, later=dt.timedelta(seconds=RECORDING_TAIL_SECONDS))
+    if sampled is not None and health.get("state") == "healthy" and not (health.get("locked") or health.get("screen_off")):
+        # AHK resets focus_since after interruptions; a fresh sample alone does not cover the whole tail.
+        return since.timestamp() - GAME_EDGE_SECONDS, sampled.timestamp() + GAME_EDGE_SECONDS
 
 
 def read_game_efficiency(after, until):
@@ -302,7 +304,7 @@ def read_game_efficiency(after, until):
     facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
     facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
     gaps = recording_gaps(facts.pop("recorded") or [], after.timestamp(), until.timestamp(),
-                          pending_at=recording_tail(until))
+                          pending=recording_tail(until))
     facts["game_uncovered_spans"] = gaps
     facts["game_uncovered_seconds"] = round(sum(b-a for a,b in gaps), 3)
     facts["game_recording_basis"] = RECORDING_BASIS
@@ -458,7 +460,7 @@ def read_smooth_history(until=None, *, timeout=20):
     recorded = merge((s.timestamp(),e.timestamp()) for s,e,_,_,_,_ in evidence)
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
     recording = data["recorded"] or []
-    pending_at = recording_tail(until)
+    pending = recording_tail(until)
     sampled = {a: (at, complete) for a, at, complete in data["sampled"] or []}
 
     def counts(start, end, *, include_gaps=False):
@@ -471,7 +473,7 @@ def read_smooth_history(until=None, *, timeout=20):
         program_at, hang_complete = sampled.get(a, (None, False))
         clip = lambda spans: [(max(a,s), min(b,e)) for s,e in spans if a < e and b > s]
         present = clip(recorded)
-        gaps = recording_gaps(recording, a, b, pending_at=pending_at if end == until else None)
+        gaps = recording_gaps(recording, a, b, pending=pending if end == until else None)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
                     game_uncovered_seconds=round(sum(e-s for s,e in gaps),3),

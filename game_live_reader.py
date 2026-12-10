@@ -87,12 +87,12 @@ SELECT json_build_array(a.s,matched.executable_path) FROM anchors a CROSS JOIN b
 """
 
 
-def read_focus(until):
+def read_focus(until, *, later=dt.timedelta()):
     try:
         health = json.loads((ROOT / "log/ahk_health.json").read_text(encoding="utf-8"))
         sampled, since = (dt.datetime.strptime(health[key], "%Y%m%d%H%M%S.%f").replace(tzinfo=dt.timezone.utc)
                           for key in ("focus_sample_utc", "focus_since_utc"))
-        if until - FRESH <= sampled <= until and since <= sampled:
+        if until - FRESH <= sampled <= until + later and since <= sampled:
             return health, sampled, since
     except (OSError, ValueError, KeyError, TypeError):
         pass
