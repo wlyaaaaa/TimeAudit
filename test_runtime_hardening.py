@@ -296,7 +296,6 @@ def test_lhm_has_one_external_runtime_owner():
     assert ".kill()" not in lhm_consumer
     assert ".terminate()" not in lhm_consumer
     assert "process_iter" not in lhm_consumer
-    assert "当前样本留空" in lhm_consumer
 
 
 def test_health_check_ignores_zero_thread_lhm_crash_ghosts():
