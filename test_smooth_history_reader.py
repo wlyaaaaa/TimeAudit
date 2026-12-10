@@ -9,6 +9,31 @@ import smooth_history_reader as reader
 
 
 class SmoothHistoryTest(unittest.TestCase):
+    def test_game_focus_survives_idle_but_not_lock_or_background(self):
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        at = [(now + dt.timedelta(seconds=i)).isoformat() for i in range(7)]
+        path = r"C:\Games\Game.exe"
+        rows = [[at[0], at[6], "system_idle", None, None, None],
+                [at[1], at[2], "system_lockscreen", None, None, None],
+                [at[0], at[4], "game.exe", 8, path, None]]
+        with (patch.object(games, "query", return_value=rows),
+              patch.object(games, "classify", return_value=("game", "Game"))):
+            evidence = games.read_game_evidence(now, now + dt.timedelta(seconds=6), timeout=1)
+        game_spans = [(s, e) for s, e, _, _, kind, _ in evidence if kind == "game"]
+        self.assertEqual(game_spans, [(games.parse_utc(at[s]), games.parse_utc(at[e]))
+                                      for s, e in ((0, 1), (2, 4))])
+
+    def test_live_game_focus_survives_input_idle_but_not_lock(self):
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        health = dict(focus_pid=8, focus_active=False)
+        focus = dict(pid=8, path=r"C:\Games\Game.exe", name="game.exe", at=now.isoformat())
+        with (patch.object(games, "read_focus", return_value=(health, now, now)),
+              patch.object(games, "query", return_value=[dict(focus=focus)]),
+              patch.object(games, "classify", return_value=("game", "Game"))):
+            self.assertTrue(games.read_live_game_status(now)["foreground"]["active"])
+            health["locked"] = True
+            self.assertFalse(games.read_live_game_status(now)["foreground"]["active"])
+
     def test_measured_spikes_and_simultaneous_program_hangs_keep_evidence(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
         game_path = r"C:\Games\Game.exe"

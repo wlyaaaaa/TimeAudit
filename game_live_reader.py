@@ -18,7 +18,8 @@ else:
 ROOT = Path(__file__).resolve().parent
 FRESH = dt.timedelta(seconds=15)
 DAY = dt.timedelta(days=1)
-AWAY = {"system_idle", "system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
+LOCKED_OR_OFF = {"system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
+AWAY = LOCKED_OR_OFF | {"system_idle"}
 ARCHIVE_BUDGET = 6
 ARCHIVE_BUCKET_SECONDS = 3600
 _archive_cache = (None, ())
@@ -111,17 +112,29 @@ def read_game_evidence(after, until, *, timeout, windows=()):
     for s,e,name,pid,path,parent in rows:
         spans = usage[name] if pid is None else focus[name,pid,path,parent]
         spans.append((parse_utc(s),parse_utc(e)))
-    away = merge(span for name in AWAY for span in usage[name])
-    evidence = [(s,e,None,"","away",None) for s,e in away]
-    verdicts = {(path,parent): classify(path,parent) for name,_,path,parent in focus if name in usage and name not in AWAY}
+    idle = usage["system_idle"]
+    locked_or_off = merge(span for name in LOCKED_OR_OFF for span in usage[name])
+    evidence, verdicts = [], {}
     for (name,pid,path,parent),spans in focus.items():
-        if (path,parent) not in verdicts:
+        if name in AWAY:
             continue
-        kind,title = verdicts[path,parent]
-        for s,e in intersect(usage[name],spans):
-            active = missing(intersect(away, [(s,e)]),s,e) if kind == "game" else [(s,e)]
-            evidence.extend((a,b,pid,path,kind,title) for a,b in active)
-    return evidence
+        joined = intersect(usage.get(name, ()), spans)
+        idle_focus = intersect(idle, spans)
+        if not joined and not idle_focus:
+            continue
+        identity = path,parent
+        if identity not in verdicts:
+            verdicts[identity] = classify(path,parent)
+        kind,title = verdicts[identity]
+        if kind == "game":
+            # Input idle can coexist with an observed game window. Lock and power states cannot.
+            joined = [(a,b) for s,e in merge(joined + idle_focus)
+                      for a,b in missing(intersect(locked_or_off, [(s,e)]),s,e)]
+        evidence.extend((s,e,pid,path,kind,title) for s,e in joined)
+    played = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "game")
+    idle_without_game = [part for s,e in idle for part in missing(intersect(played, [(s,e)]),s,e)]
+    away = merge(locked_or_off + idle_without_game)
+    return [(s,e,None,"","away",None) for s,e in away] + evidence
 
 
 def summarize_game_history(evidence, until, *, sessions_from=None):
@@ -230,10 +243,13 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
         pid = health.get("focus_pid")
         matches = bool(pid and pid == focus.get("pid") and not focus.get("stop"))
         name = health.get("focus_process") or (focus.get("name") if matches else None)
-        active = False if health.get("locked") or health.get("screen_off") else health.get("focus_active")
+        locked_or_off = health.get("locked") or health.get("screen_off")
+        active = False if locked_or_off else health.get("focus_active")
         same_name = name and name.casefold() == (focus.get("name") or "").casefold()
         category, title = (classify(focus.get("path"), focus.get("parent_process"))
                            if matches and same_name else classify(None))
+        if not locked_or_off and active is False and category == "game":
+            active = True
         if name or active is not None:
             foreground = dict(at=format_utc(sampled), process_name=PureWindowsPath(name).name if name else None,
                               classification=category, game_name=title, active=active)
