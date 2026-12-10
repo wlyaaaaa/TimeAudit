@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -209,6 +210,19 @@ class SmoothHistoryTest(unittest.TestCase):
 
     def test_recording_gaps_exclude_normal_cadence_and_a_confirmed_tail(self):
         observed = [(0,12), (14,22), (29,40), (70,80)]
-        self.assertEqual(reader.recording_gaps(observed, 10, 60, pending_at=55), [(22,29)])
+        self.assertEqual(reader.recording_gaps(observed, 10, 60, pending=(40,61)), [(22,29)])
         self.assertEqual(reader.recording_gaps(observed, 10, 60), [(22,29), (40,60)])
-        self.assertEqual(reader.recording_gaps(observed, 41, 45, pending_at=44), [(41,45)])
+        self.assertEqual(reader.recording_gaps(observed, 41, 45, pending=(40,45)), [(41,45)])
+        cutoff = dt.datetime.fromisoformat("2026-12-10T10:20:00.061272+08:00")
+        end = cutoff.timestamp()
+        gap_start = (cutoff.replace(microsecond=0) - dt.timedelta(seconds=20)).timestamp()
+        with TemporaryDirectory() as temp, patch.object(games, "ROOT", Path(temp)):
+            path = Path(temp) / "log/ahk_health.json"
+            path.parent.mkdir()
+            health = dict(state="healthy", focus_sample_utc="20261210022001.100", focus_since_utc="20261210021939.000")
+            for extra in ({}, {"focus_since_utc": "20261210021949.000"}, {"state": "degraded"},
+                          {"focus_sample_utc": "20261210022050.000"}):
+                path.write_text(json.dumps(dict(health, **extra)), encoding="utf-8")
+                self.assertIsNone(games.read_focus(cutoff)[1])
+                self.assertEqual(reader.recording_gaps([(end-60,gap_start)], end-60, end,
+                                                       pending=reader.recording_tail(cutoff)), [(gap_start,end)] if extra else [])
