@@ -8,6 +8,7 @@ import asyncio
 import sys
 import ctypes
 from ctypes import wintypes
+from math import isfinite
 import psutil
 import pynvml
 import re
@@ -335,7 +336,7 @@ class ProcessActivityWorker:
                         name = items[i].szName
                         status = items[i].FmtValue.CStatus
                         val = items[i].FmtValue.doubleValue
-                        if name and status in (0, 1) and val > 0:
+                        if name and status in (0, 1) and val >= 0 and isfinite(val):
                             results.append((name, val))
         except Exception:
             pass
@@ -550,8 +551,7 @@ class ProcessActivityWorker:
                                 pid = int(match.group(1))
                                 # 任务管理器同口径：取该进程在独显上所有引擎中最繁忙引擎的利用率
                                 util = min(float(val), 100.0)
-                                if util > temp_pdh_gpu_util.get(pid, 0.0):
-                                    temp_pdh_gpu_util[pid] = util
+                                temp_pdh_gpu_util[pid] = max(temp_pdh_gpu_util.get(pid, util), util)
                 except Exception:
                     pass
 
@@ -564,7 +564,7 @@ class ProcessActivityWorker:
                 with NVML_LOCK:
                     try:
                         for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
-                            if nv_proc.usedGpuMemory:
+                            if nv_proc.usedGpuMemory is not None:
                                 temp_vram_map[nv_proc.pid] = nv_proc.usedGpuMemory / (1024 ** 3)
                     except Exception:
                         pass
@@ -572,7 +572,7 @@ class ProcessActivityWorker:
                         util_samples = pynvml.nvmlDeviceGetProcessUtilization(self.gpu_handle, 0)
                         for sample in util_samples:
                             util = getattr(sample, 'gpuUtil', None)
-                            if util is not None:
+                            if util is not None and 0 <= util <= 100:
                                 temp_gpu_util_map[sample.pid] = float(util)
                     except Exception:
                         pass
@@ -685,16 +685,18 @@ class ProcessActivityWorker:
             with NVML_LOCK:
                 try:
                     for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
-                        if nv_proc.usedGpuMemory:
+                        if nv_proc.usedGpuMemory is not None:
                             local_vram_map[nv_proc.pid] = nv_proc.usedGpuMemory / (1024 ** 3)
                 except Exception:
                     pass
                 try:
                     util_samples = pynvml.nvmlDeviceGetProcessUtilization(self.gpu_handle, 0)
+                    fallback_gpu_util = {}
                     for sample in util_samples:
                         util = getattr(sample, 'gpuUtil', None)
-                        if util is not None:
-                            local_gpu_util_map[sample.pid] = float(util)
+                        if util is not None and 0 <= util <= 100:
+                            fallback_gpu_util[sample.pid] = float(util)
+                    local_gpu_util_map = {**fallback_gpu_util, **local_gpu_util_map}
                 except Exception:
                     pass
 
@@ -848,9 +850,10 @@ class ProcessActivityWorker:
                     affinity_mask = -2 
                 self.affinity_cache[cache_key] = affinity_mask
 
-            p_vram = float(local_vram_map.get(pid, 0.0))
-            p_gpu_util = float(local_gpu_util_map.get(pid, 0.0))
-            shared_vram_mb = int(local_vram_cache.get(pid, 0))
+            # 未看到对应 PID 的有效样本就留空，计数器确实读出的 0 照常入库。
+            p_vram = local_vram_map.get(pid)
+            p_gpu_util = local_gpu_util_map.get(pid)
+            shared_vram_mb = local_vram_cache.get(pid)
 
             # 【无响应检测修复】改用与任务管理器同源的 IsHungAppWindow：后台线程每拍枚举可见顶层窗口、
             # 标记消息泵卡死(>5s)的属主 PID，此处仅 O(1) 集合查表。旧的 psutil.STATUS_STOPPED 是 Unix 概念，
