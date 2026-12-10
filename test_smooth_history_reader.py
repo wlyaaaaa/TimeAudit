@@ -47,7 +47,7 @@ class SmoothHistoryTest(unittest.TestCase):
         t = start.timestamp()
         last_spike = start + dt.timedelta(seconds=4, milliseconds=300)
         row = dict(games=[[0,t,20,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],
-                   game_batches=[[0,t,t+2.5,0,"presentmon",[]],
+                   game_batches=[[0,t,t+1,70,"rtss",None],[0,t+1,t+2.5,0,"rtss",None],
                                  [0,t+2.5,t+6,125,"presentmon",[[t+2.9,68000],[last_spike.timestamp(),125000]]]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
                    sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
@@ -84,7 +84,7 @@ class SmoothHistoryTest(unittest.TestCase):
         t, e = recent.timestamp(), earlier.timestamp()
         samples = [[0,t,20,recent.isoformat(),50,1], [0,t+3,20,recent.isoformat(),50,1],
                    [1,e,20,earlier.isoformat(),50,1],[1,e+3,20,earlier.isoformat(),50,1]]
-        row = dict(games=samples, game_batches=[[0,t,t+6,0,"presentmon",[]],
+        row = dict(games=samples, game_batches=[[0,t,t+6,0,"rtss",None],
                                                 [1,e,e+6,75,"rtss",None]],
                    hung=None, sampled=None, bands=None, apps=None, last_frame=None,
                    recorded=[(e,e+6),(t,t+6)])

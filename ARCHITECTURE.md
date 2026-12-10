@@ -80,9 +80,9 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 消费同一批数据时，`fps.apps[].stutter_pct` 口径为 `100 × (耗时至少 50000 微秒的帧数) ÷ 总帧数`，保留两位小数。相应时段的帧分布覆盖不全或总帧数为零时给 null。RTSS 已识别的桌面壁纸渲染进程可以独立记录帧分布。游戏局内的统计仍要求前台身份吻合。已知游戏保持前台时，单纯键鼠和手柄输入空闲仍算游戏前台；锁屏、熄屏、睡眠继续排除。 Steam 已登记游戏的启动器拉起同安装目录下的渲染程序时，实时和当日历史用原进程记录中的启动器名称和游戏目录确认归属，原帧源 PID／程序名核对照常。
 
-游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要能连续核对游戏前台身份和新 PresentMon 批次的实际起止。使用每帧的结束时刻定格。RTSS、旧 PresentMon 批次和最近帧点仍供观察计数，单格内的批次峰值可以补报漏掉的观测。这些读数缺少证明跨格归属及连续时段所需的原始时间。
+游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要连续核对游戏前台身份与帧批次。新 PresentMon 批次用每帧的结束时刻定格。RTSS 和旧 PresentMon 批次没有逐帧绝对时刻，零长帧批次或完整落在同格内的正批次仍能提供覆盖证据。含长帧、触及或跨过下一格的旧批次，保留计数缺口。单次最近帧点仍可提供观察，其本身不证明连续覆盖。
 
-滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 表示当时的前台是否需要计游戏帧未确认，`rtss_frame_timing_unavailable` 表示 RTSS 有帧批次且缺逐帧时刻，`legacy_frame_timing_unavailable` 表示旧 PresentMon 批次缺时刻，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
+滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 表示当时的前台是否需要计游戏帧未确认，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
 
 ### 卡顿历史里的程序无响应
 

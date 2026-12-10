@@ -433,7 +433,7 @@ def frame_covered(spans, start, end):
 
 
 def game_frame_evidence(game_windows, batches, frame_rows):
-    timed_peaks, observed_peaks = {}, {}
+    batch_peaks, observed_peaks = {}, {}
     samples, receipts, untimed = defaultdict(list), defaultdict(list), defaultdict(list)
 
     def add_peak(peaks, seq, at, ms, last):
@@ -446,13 +446,16 @@ def game_frame_evidence(game_windows, batches, frame_rows):
             receipts[seq].append((max(s,start), min(e,end)))
             for at, us in long_frames:
                 if s <= at < e:
-                    add_peak(timed_peaks, seq, at // GAME_WINDOW * GAME_WINDOW, us / 1000, at)
+                    add_peak(batch_peaks, seq, at // GAME_WINDOW * GAME_WINDOW, us / 1000, at)
             continue
-        reason = "rtss_frame_timing_unavailable" if source == "rtss" else "legacy_frame_timing_unavailable"
-        untimed[reason].append((start,end))
         cell = start // GAME_WINDOW * GAME_WINDOW
-        if ms >= MICRO and end <= cell + GAME_WINDOW:
-            add_peak(observed_peaks, seq, cell, ms, end)
+        if ms >= MICRO and end >= cell + GAME_WINDOW:
+            reason = "rtss_frame_timing_unavailable" if source == "rtss" else "legacy_frame_timing_unavailable"
+            untimed[reason].append((start,end))
+            continue
+        receipts[seq].append((start,end))
+        if ms >= MICRO:
+            add_peak(batch_peaks, seq, cell, ms, end)
 
     for seq, at, ms, observed_at, fps_sum, n in frame_rows:
         s,e = game_windows[seq]
@@ -462,12 +465,12 @@ def game_frame_evidence(game_windows, batches, frame_rows):
             add_peak(observed_peaks, seq, at, ms, parse_utc(observed_at).timestamp())
 
     coverage = {seq: merge(spans) for seq, spans in receipts.items()}
-    peaks = timed_peaks.copy()
+    peaks = batch_peaks.copy()
     for (seq, at), (ms, last) in observed_peaks.items():
         s,e = game_windows[seq]
         if not frame_covered(coverage.get(seq, ()), max(s,at), min(e,at+GAME_WINDOW)):
             add_peak(peaks, seq, at, ms, last)
-    return samples, coverage, peaks, timed_peaks, untimed
+    return samples, coverage, peaks, batch_peaks, untimed
 
 
 def explain_game_gaps(uncovered, reasons, start, end):
@@ -509,7 +512,7 @@ def read_smooth_history(until=None, *, timeout=20):
     events, active = [], {}
     frame_rows = data["games"] or []
     game_windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
-    samples_by_seq, coverage_by_seq, peaks, timed_peaks, untimed = game_frame_evidence(
+    samples_by_seq, coverage_by_seq, peaks, batch_peaks, untimed = game_frame_evidence(
         game_windows, data.get("game_batches") or (), frame_rows)
     events_by_seq = Counter()
     measured = [span for spans in coverage_by_seq.values() for span in spans]
@@ -563,7 +566,7 @@ def read_smooth_history(until=None, *, timeout=20):
         cell = ceil(a / GAME_WINDOW) * GAME_WINDOW
         # The first counted cell may continue an event that began before the window.
         boundary = [(cell, min(e,b,cell+GAME_WINDOW)) for seq,(s,e) in enumerate(game_windows)
-                    if s < a and cell < min(b,e) and (seq,cell) in timed_peaks
+                    if s < a and cell < min(b,e) and (seq,cell) in batch_peaks
                     and not frame_covered(coverage_by_seq.get(seq, ()), max(s,cell-GAME_WINDOW), cell)]
         uncovered = merge(missing(clip(known+measured), a, b) + clip(unmeasured_games) + boundary)
         game_complete = a < b and not uncovered
