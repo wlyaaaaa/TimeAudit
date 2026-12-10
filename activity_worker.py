@@ -229,7 +229,7 @@ class ProcessActivityWorker:
         self.collection_state_lock = threading.Lock()
         self.net_conn_cache = {}
         self.shared_vram_cache = {}
-        self.hung_pids_cache = set()   # 后台线程每拍刷新的“无响应/卡死”进程 PID 集合(IsHungAppWindow 同源)
+        self.hung_pids_cache = (0, None)
         self.stop_event = threading.Event()
         self.net_connection_sampler = IsolatedConnectionSampler()
         
@@ -258,13 +258,14 @@ class ProcessActivityWorker:
         self.bg_thread.start()
 
     def reset_on_resume(self):
-        """唤醒后丢弃睡眠前的 CPU、I/O 和公网速率基线。"""
+        """唤醒后丢弃睡眠前的进程采样基线和无响应读数。"""
         with self.collection_state_lock:
             self.cpu_time_cache.clear()
             self.io_delta_cache.clear()
             self.public_network.reset()
             with self.cache_lock:
                 self.system_net_rates_kib = (None, None)
+                self.hung_pids_cache = (0, None)
 
     def sample_public_network(self):
         """Sample (upload, download) in bytes/s and update the legacy DB inputs."""
@@ -398,9 +399,7 @@ class ProcessActivityWorker:
 
     @staticmethod
     def _scan_hung_pids():
-        """枚举所有可见顶层窗口，用 IsHungAppWindow(任务管理器“未响应”判定同源 API：窗口消息泵 >5 秒
-        无回应即视为卡死)标记其属主进程。返回卡死进程的 PID 集合；无窗口的服务/后台进程自然不在其中(=正常)。
-        旧实现用 psutil.STATUS_STOPPED(Unix 概念，Windows 上几乎永不为真)，致 is_not_responding 形同虚设。"""
+        """读取可见顶层窗口的无响应 PID，枚举失败时返回 None。"""
         hung = set()
         try:
             user32 = ctypes.windll.user32
@@ -411,27 +410,30 @@ class ProcessActivityWorker:
             user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
             user32.GetWindowThreadProcessId.restype = wintypes.DWORD
             WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.EnumWindows.restype = wintypes.BOOL
 
             def _cb(hwnd, _lparam):
                 try:
                     if user32.IsWindowVisible(hwnd) and user32.IsHungAppWindow(hwnd):
                         pid = wintypes.DWORD(0)
-                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                        if pid.value:
-                            hung.add(pid.value)
+                        if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+                            return False
+                        hung.add(pid.value)
                 except Exception:
-                    pass
+                    return False
                 return True
 
-            user32.EnumWindows(WNDENUMPROC(_cb), 0)
+            return hung if user32.EnumWindows(WNDENUMPROC(_cb), 0) else None
         except Exception:
-            pass
-        return hung
+            return None
 
     def _run_background_telemetry(self):
         try:
             self._background_telemetry_loop()
         finally:
+            with self.cache_lock:
+                self.hung_pids_cache = (0, None)
             self.public_network.close()
 
     def _background_telemetry_loop(self):
@@ -583,6 +585,7 @@ class ProcessActivityWorker:
             temp_vram_map.update(temp_pdh_dedicated_gb)
             temp_gpu_util_map.update(temp_pdh_gpu_util)
 
+            hang_scan_at = time.time()
             temp_hung_pids = self._scan_hung_pids()
 
             with self.cache_lock:
@@ -590,7 +593,7 @@ class ProcessActivityWorker:
                 self.shared_vram_cache = temp_shared_vram
                 self.vram_map_cache = temp_vram_map
                 self.gpu_util_map_cache = temp_gpu_util_map
-                self.hung_pids_cache = temp_hung_pids
+                self.hung_pids_cache = (hang_scan_at, temp_hung_pids)
 
             self.stop_event.wait(2.0)
 
@@ -678,7 +681,7 @@ class ProcessActivityWorker:
             local_vram_cache = dict(self.shared_vram_cache)
             local_vram_map = dict(self.vram_map_cache)
             local_gpu_util_map = dict(self.gpu_util_map_cache)
-            local_hung_pids = set(self.hung_pids_cache)
+            hang_scan_at, local_hung_pids = self.hung_pids_cache
             system_send_rate, system_recv_rate = self.system_net_rates_kib
 
         if not local_vram_map and self.nvml_initialized:
@@ -784,7 +787,9 @@ class ProcessActivityWorker:
             else:
                 self.cpu_time_cache[cache_key] = (cpu_time, now_ts)
 
-            if cpu_raw <= 0.1 and r_rate_mb <= 0.01 and w_rate_mb <= 0.01 and other_rate_kb <= 0.5:
+            # A PID created after the window scan has yet to be observed in this process instance.
+            is_dead = pid in local_hung_pids if local_hung_pids is not None and create_time <= hang_scan_at else None
+            if not is_dead and cpu_raw <= 0.1 and r_rate_mb <= 0.01 and w_rate_mb <= 0.01 and other_rate_kb <= 0.5:
                 continue
 
             p_key = self.pid_key_cache.get(cache_key)
@@ -855,11 +860,6 @@ class ProcessActivityWorker:
             p_gpu_util = local_gpu_util_map.get(pid)
             shared_vram_mb = local_vram_cache.get(pid)
 
-            # 【无响应检测修复】改用与任务管理器同源的 IsHungAppWindow：后台线程每拍枚举可见顶层窗口、
-            # 标记消息泵卡死(>5s)的属主 PID，此处仅 O(1) 集合查表。旧的 psutil.STATUS_STOPPED 是 Unix 概念，
-            # Windows 上几乎永不为真，导致该字段与 addrd7x「卡死进程时间线」面板形同虚设。
-            is_dead = pid in local_hung_pids
-
             net_conn_count, net_remote = local_net_cache.get(pid, (0, None))
             conn_ratio = net_conn_count / total_active_connections if total_active_connections else 0.0
             proc_net_send_kb = system_send_rate * conn_ratio if system_send_rate is not None else None
@@ -924,13 +924,13 @@ class ProcessActivityWorker:
                     if not p_key: 
                         continue
                     
-                    # 【修复】：将 boolean 类型写回兼容性最强的物理 smallint 整型 1 或 0
+                    unresponsive = proc["is_not_responding"]
                     batch_args.append((
                         now, p_key, proc["os_pid"], proc["cpu"], proc["gpu"], proc["ram_mb"],
                         proc["vram_gb"], proc["vram_shared_mb"], proc["r_rate"], proc["w_rate"], proc["iops"],
                         proc["net_send_kb"], proc["net_recv_kb"],
                         proc["net_conn_count"], proc["net_remote"], proc["affinity"], proc["threads"], 
-                        1 if proc["is_not_responding"] else 0
+                        int(unresponsive) if unresponsive is not None else None
                     ))
                 if batch_args: 
                     await conn.executemany(query, batch_args)
