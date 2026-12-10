@@ -119,7 +119,7 @@ safe_logger = SafeStdoutWrapper(LOG_FILE)
 
 from hardware_worker import HardwareTelemetryWorker
 from context_worker import WindowStateTracker
-from activity_worker import ProcessActivityWorker
+from activity_worker import ProcessActivityWorker, ensure_window_hang_probe_schema
 from lifecycle_worker import ProcessLifecycleWorker
 from live_metrics import LiveMetrics, realtime_thread_priority
 from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat, write_telemetry_result
@@ -167,6 +167,11 @@ def _advance_periodic_deadline(previous_deadline, interval, now):
         return previous_deadline
     elapsed_slots = int((now - previous_deadline) // interval) + 1
     return previous_deadline + elapsed_slots * interval
+
+
+def _next_activity_slot(monotonic_at, wall_at):
+    # A short offset keeps ordinary clock slew away from the UTC slot boundary.
+    return monotonic_at + ACTIVITY_INTERVAL_SEC - wall_at % ACTIVITY_INTERVAL_SEC + 0.35
 
 
 def _warmup_due(last_success_wall, retry_deadline_wall, now_wall, interval):
@@ -305,12 +310,13 @@ async def _collect_and_write_activity_snapshot(
     pending_telemetry,
     sample_timestamp,
     *,
+    hang_slot=None,
     wall_clock=time.time,
     sleep_threshold=SLEEP_RESUME_THRESHOLD_SEC,
 ):
     """Run one expensive process snapshot in the non-overlapping slow lane."""
     collection_started_wall = wall_clock()
-    active_procs = await asyncio.to_thread(activity_worker.collect_active_processes)
+    active_procs = await asyncio.to_thread(activity_worker.collect_active_processes, hang_slot)
     if wall_clock() - collection_started_wall > sleep_threshold:
         # The native scan crossed a suspend/resume boundary (or became so stale
         # that its delta baselines are no longer meaningful). Never persist that
@@ -473,6 +479,7 @@ async def auto_retention_cleanup(pool):
     try:
         async with pool.acquire() as conn:
             await maintain_activity_retention(conn)
+            await conn.execute("DELETE FROM public.fact_window_hang_probe WHERE slot_at < now() - interval '14 days'")
     except Exception as exc:
         print(f"[进程汇总/保留策略] 本轮未完成，稍后重试: {exc}")
         return False
@@ -619,6 +626,7 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                 )
                 if initial_registration is None:
                     await _await_database_step(pool, ensure_fps_capture_schema(pool))
+                    await _await_database_step(pool, ensure_window_hang_probe_schema(pool))
                     await _await_database_step(pool, cleanup_orphan_context_sessions(pool))
                     lifecycle.start_kernel_listener(pool)
                     initial_registration = asyncio.create_task(_register_initial_processes(lifecycle))
@@ -716,7 +724,9 @@ async def _run_collector():
     wall_anchor = time.time()   # 最近一次墙钟观测；每个潜在长等待后复核，避免漏掉本轮内睡眠
     loop = asyncio.get_running_loop()
     next_telemetry_deadline = loop.time()
-    next_activity_deadline = next_telemetry_deadline
+    activity_wall_offset = wall_anchor - next_telemetry_deadline
+    # Use the same 3-second slots across restarts so a late probe never fills a skipped slot.
+    next_activity_deadline = _next_activity_slot(next_telemetry_deadline, wall_anchor)
     activity_task = None
     activity_resume_reset_pending = False
     health_started_at = loop.time()
@@ -734,6 +744,7 @@ async def _run_collector():
 
     def _handle_sleep_resume(pre_sleep_wall, observed_wall):
         nonlocal activity_task
+        nonlocal activity_wall_offset, next_activity_deadline
         nonlocal activity_resume_reset_pending
         nonlocal health_started_at
         nonlocal warmup_last_success_wall
@@ -742,6 +753,9 @@ async def _run_collector():
         nonlocal maintenance_task
         nonlocal maintenance_resume_reset_pending
 
+        resumed_at = loop.time()
+        activity_wall_offset = observed_wall - resumed_at
+        next_activity_deadline = _next_activity_slot(resumed_at, observed_wall)
         gap = observed_wall - pre_sleep_wall
         pre_sleep_dt = datetime.datetime.fromtimestamp(
             pre_sleep_wall,
@@ -797,13 +811,16 @@ async def _run_collector():
                 continue
 
             slot_started = loop.time()
-            activity_due = slot_started >= next_activity_deadline
             resume_detected_this_slot = False
             wall_anchor, detected_at_slot_start = _observe_sleep_resume(
                 wall_anchor,
                 _handle_sleep_resume,
             )
             resume_detected_this_slot |= detected_at_slot_start
+            if not detected_at_slot_start and abs(wall_anchor - slot_started - activity_wall_offset) > 0.25:
+                activity_wall_offset = wall_anchor - slot_started
+                next_activity_deadline = _next_activity_slot(slot_started, wall_anchor)
+            activity_due = slot_started >= next_activity_deadline
             now_wall = wall_anchor
             if publisher.done():
                 publisher.result()
@@ -919,12 +936,17 @@ async def _run_collector():
                     hardware_worker.stamp_sample(hw_data)
                     pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
+                        scheduled_wall = activity_wall_offset + next_activity_deadline
+                        hang_slot = round(scheduled_wall / ACTIVITY_INTERVAL_SEC) * ACTIVITY_INTERVAL_SEC
                         activity_task = _start_activity_task_if_due(
                             activity_task,
                             activity_due,
                             activity_worker.is_collection_state_idle(),
                             lambda: asyncio.create_task(
-                                _collect_and_write_activity_snapshot(activity_worker, pending_telemetry, sample_timestamp)
+                                _collect_and_write_activity_snapshot(
+                                    activity_worker, pending_telemetry, sample_timestamp,
+                                    hang_slot=hang_slot,
+                                )
                             ),
                         )
 

@@ -167,8 +167,9 @@ class SmoothHistoryTest(unittest.TestCase):
         excluded = yesterday - reader.DAY
         sample_at = reader.format_utc(now - dt.timedelta(seconds=3))
         evidence = [(excluded, yesterday, None, "", "away", None)]
-        samples = [[yesterday.timestamp(), sample_at, False],
-                   [excluded.timestamp(), None, True], [now.timestamp(), None, False]]
+        gap = dict(start=yesterday.timestamp(), end=now.timestamp(), reason="window_scan_failed")
+        samples = [[yesterday.timestamp(), sample_at, False, [gap]],
+                   [excluded.timestamp(), None, True, []], [now.timestamp(), None, False, []]]
         row = dict(games=None, hung=None, sampled=samples, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row]),
@@ -177,6 +178,7 @@ class SmoothHistoryTest(unittest.TestCase):
         summary = result["summary"]
         self.assertEqual((summary["program_hangs"], summary["hang_complete"]), (0, False))
         self.assertEqual(summary["program_sampled_at"], sample_at)
+        self.assertEqual(summary["hang_event_gaps"], [gap])
         self.assertEqual(result["stutters"]["observed_at"]["hang"], sample_at)
         self.assertEqual([(d["day"], d["program_hangs"], d["hang_complete"], d["program_sampled_at"])
                           for d in result["daily_stutters"][-3:]],

@@ -479,7 +479,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.write_calls = 0
 
-            def collect_active_processes(self):
+            def collect_active_processes(self, hang_slot):
                 collection_started.set()
                 try:
                     if not release_collection.wait(timeout=2.0):
@@ -532,7 +532,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.write_calls = 0
 
-            def collect_active_processes(self):
+            def collect_active_processes(self, hang_slot):
                 return ["cross-sleep-snapshot"]
 
             def record(self, kind, timestamp, rows):
@@ -561,7 +561,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.written_timestamp = None
 
-            def collect_active_processes(self):
+            def collect_active_processes(self, hang_slot):
                 return ["snapshot"]
 
             def record(self, kind, timestamp, rows):
@@ -587,7 +587,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
                 self.collect_calls = 0
                 self.write_calls = 0
 
-            def collect_active_processes(self):
+            def collect_active_processes(self, hang_slot):
                 self.collect_calls += 1
                 collection_started.set()
                 if not release_collection.wait(timeout=2.0):

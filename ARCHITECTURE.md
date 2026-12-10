@@ -86,9 +86,13 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 ### 卡顿历史里的程序无响应
 
-PCConfig 通过 `smooth_history_reader.read_smooth_history()` 一次读取滚动 24 小时和最近七个北京时间自然日。程序卡住按事件起点计数，读取进程活动表里 `is_not_responding=1` 的记录。已记录的暂离、锁屏、熄屏、睡眠按原口径排除。`program_sampled_at` 是适用时段最新找到的有效进程批次时间。查询每个连续适用时段只查时间索引上的最后一批，当批有 `0` 或 `1` 才认作观察证据。
+PCConfig 通过 `smooth_history_reader.read_smooth_history()` 一次读取滚动 24 小时和最近七个北京时间自然日。程序无响应按原事件起点计数，读取 `fact_process_activity.is_not_responding=1`，沿用相邻同进程合并及暂离、锁屏、熄屏、睡眠的排除口径。
 
-`program_hangs` 有记录时给次数，有适用进程样本但未记录事件时给 `0`，缺少两者时留空。只在非空时间窗全段都有明确排除记录时给完整的 `0`（`hang_complete=true`）。成功探测到无响应的进程即使无 CPU 或 I/O 活动也保存；窗口探测失败时，进程样本的无响应标记留空。进程表没有逐轮完整扫描凭据，分钟汇总只保存批次数。含适用时段的结果仍是已观察的下限。硬件和主采集器心跳不提供程序无响应观测。
+交互会话的原活动慢通道每三秒查一次可见顶层窗口。在本次 UTC 时段内查遍、确认所有无响应窗口所属进程后，才将该次成功回执与无响应进程同事务写入 `fact_window_hang_probe` 和活动表。没有 CPU 或 I/O 活动的无响应进程也写入。成功查遍且没有无响应时，只有回执也能证明这次没有事件。完成时间、样本时间和缺测原因随原 `PendingTelemetry` 写入或补写。旧队列仍可读。现有活动维护清理 14 天前的回执，保留期覆盖滚动 24 小时和七日统计。
+
+`hang_complete` 只在非空窗口的每一段适用时段都有已经入库、且在查询截止前完成的有效探测时为真。采样之间短到没被 Windows 探测观察到的异常不在此统计口径内。旧活动行保留已观察次数和最后一批有效样本，新回执可提供更近的 `program_sampled_at`。采集心跳、旧活动行和本机待写队列不补覆盖。旧库启动新版采集器时自动建回执表，读口也兼容表不存在与回执读取失败。
+
+`summary.hang_event_gaps` 给适用时段中缺证据的 `{start,end,reason}` 列表，时间为 Unix 秒。`probe_not_committed` 表示该段缺已完成并入库的适用回执，含旧窗、漏轮和尚未写入。`window_scan_failed` 是 Win32 枚举或窗口属主读取失败。`probe_expired` 是探测跨出应采时段。`process_identity_unconfirmed` 是已查到的窗口无法对应到同一进程实例并写入。`probe_read_failed` 是回执读失败、旧观察仍可读。遇到缺段按 UTC 的 `slot_at` 查回执，结合原活动通道、待写队列和入库日志核原因。
 
 ## 运行依赖与恢复
 
