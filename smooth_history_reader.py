@@ -8,11 +8,11 @@ from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
-    from .game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
+    from .game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
     from .personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
-    from game_live_reader import fill_archive_game_sessions, read_game_evidence, summarize_game_history
+    from game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
     from personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
@@ -21,6 +21,8 @@ DAY = dt.timedelta(days=1)
 HARDWARE_STEP, GAME_WINDOW, HANG_STEP, HANG_THRESHOLD = 1, 3, 3, 5
 MICRO, SEVERE = 50, 100
 GAME_EDGE_SECONDS = 2  # AHK confirms foreground every 2s, hardware samples every 1s.
+RECORDING_TAIL_SECONDS = 42  # AHK seals at 30s, checks every 2s, and the ingester polls every 10s.
+RECORDING_BASIS = "foreground_or_usage"
 SESSION_KEYS = ("latest_session", "previous_session")
 LOW_FPS_DATES = Path(__file__).resolve().with_name("log") / "game-low-fps-since"
 GAME_FRAME_MATCH = """h.measurement_quality->'frame_source'->'pid'=to_jsonb(g.pid)
@@ -71,6 +73,24 @@ WITH b AS NOT MATERIALIZED (
 """.replace("{edge}", str(GAME_EDGE_SECONDS)).replace("{game_frame_match}", GAME_FRAME_MATCH)
 SESSION_VALUES = """(SELECT jsonb_object_agg(observed.low_key,session_lows.fps)
     FROM (SELECT DISTINCT low_key FROM histograms) observed LEFT JOIN session_lows USING(low_key))"""
+
+# Either producer supplies recording evidence. Identity confirmation still uses their intersection.
+RECORDING = """
+(WITH bounds AS (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
+segments AS (
+  SELECT tstzrange(greatest(c.timestamp,b.s),least(c.end_timestamp,b.e)) AS span
+  FROM public.fact_process_context c,bounds b
+  WHERE c.timestamp>=b.s-interval '1 day' AND c.timestamp<b.e
+    AND c.end_timestamp>greatest(c.timestamp,b.s) AND c.is_foreground=1
+  UNION ALL
+  SELECT tstzrange(greatest(a.start_time,b.s),least(a.start_time+a.duration_seconds*interval '1 second',b.e))
+  FROM public.app_usage_logs a,bounds b
+  WHERE a.start_time>=b.s-interval '1 day' AND a.start_time<b.e AND a.duration_seconds>0
+    AND a.start_time+a.duration_seconds*interval '1 second'>b.s AND lower(a.process_name)<>'system_collectiongap'
+)
+SELECT json_agg(json_build_array(extract(epoch FROM lower(span)),extract(epoch FROM upper(span))) ORDER BY span)
+FROM unnest((SELECT range_agg(span) FROM segments)) AS joined(span))
+"""
 
 SQL = GAME_HISTOGRAMS + """
 , frames AS MATERIALIZED (
@@ -158,10 +178,11 @@ SELECT jsonb_build_object(
                           ORDER BY seq,at) FROM game_frames),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
-  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete)) FROM sampled));
+  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete)) FROM sampled),
+  'recorded',{recorded});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
     "{hardware_step}",str(HARDWARE_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
-    "{session_values}", SESSION_VALUES)
+    "{session_values}", SESSION_VALUES).replace("{recorded}", RECORDING)
 
 
 def game_spans(evidence):
@@ -235,9 +256,26 @@ SELECT jsonb_build_object(
   'paired_seconds', (SELECT sum(duration) FROM pairs),
   'first_paired_at', (SELECT min(start) FROM pairs),
   'last_paired_at', (SELECT max("end") FROM pairs),
-  'efficiency', (SELECT round(1000.0 * sum(frame_count) / nullif(sum(watts*duration),0)::numeric,2) FROM pairs))
+  'efficiency', (SELECT round(1000.0 * sum(frame_count) / nullif(sum(watts*duration),0)::numeric,2) FROM pairs),
+  'recorded',{recorded})
 FROM samples;
-""".replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH)
+""".replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH).replace("{recorded}", RECORDING)
+
+
+def recording_gaps(recorded, start, end, *, pending_at=None):
+    if start >= end:
+        return []
+    inside = [(max(a,start),min(b,end)) for a,b in recorded if a < end and b > start]
+    return [(a,b) for a,b in missing(inside, start, end)
+            if not (start < a and b < end and b-a <= GAME_EDGE_SECONDS)
+            and not (pending_at is not None and b == end and start < a <= pending_at
+                     and b-a <= RECORDING_TAIL_SECONDS)]
+
+
+def recording_tail(until):
+    health, sampled, _ = read_focus(until)
+    if sampled is not None and not any(health.get(key) for key in ("capture_failing", "locked", "screen_off")):
+        return sampled.timestamp()
 
 
 def read_game_efficiency(after, until):
@@ -247,8 +285,11 @@ def read_game_efficiency(after, until):
     facts, = query(bind_games(EFFICIENCY_SQL, games, {}), after, until, timeout=20)
     facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
     facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
-    facts["game_uncovered_seconds"] = seconds(missing(
-        [(s,e) for s,e,_,_,kind,_ in evidence if kind != "unknown"], after, until))
+    gaps = recording_gaps(facts.pop("recorded") or [], after.timestamp(), until.timestamp(),
+                          pending_at=recording_tail(until))
+    facts["game_uncovered_spans"] = gaps
+    facts["game_uncovered_seconds"] = round(sum(b-a for a,b in gaps), 3)
+    facts["game_recording_basis"] = RECORDING_BASIS
     facts["paired_seconds"] = facts["paired_seconds"] or 0
     required = (
         ("hardware_samples", "hardware_not_recorded"), ("frame_samples", "no_qualified_frames"),
@@ -385,6 +426,8 @@ def read_smooth_history(until=None, *, timeout=20):
     known = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind in ("away","non_game"))
     recorded = merge((s.timestamp(),e.timestamp()) for s,e,_,_,_,_ in evidence)
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
+    recording = data["recorded"] or []
+    pending_at = recording_tail(until)
     sampled = {a: (at, complete) for a, at, complete in data["sampled"] or []}
 
     def counts(start, end, *, include_gaps=False):
@@ -397,14 +440,14 @@ def read_smooth_history(until=None, *, timeout=20):
         program_at, hang_complete = sampled.get(a, (None, False))
         clip = lambda spans: [(max(a,s), min(b,e)) for s,e in spans if a < e and b > s]
         present = clip(recorded)
-        gaps = missing(present, a, b)
+        gaps = recording_gaps(recording, a, b, pending_at=pending_at if end == until else None)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
                     game_uncovered_seconds=round(sum(e-s for s,e in gaps),3),
                     game_unrecognized_seconds=round(max(0,unrecognized),3),
                     program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
                     hang_complete=hang_complete,program_sampled_at=program_at,
-                    **({"game_uncovered_spans": gaps} if include_gaps else {}))
+                    **({"game_uncovered_spans": gaps, "game_recording_basis": RECORDING_BASIS} if include_gaps else {}))
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}

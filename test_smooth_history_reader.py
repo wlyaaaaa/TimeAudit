@@ -47,7 +47,7 @@ class SmoothHistoryTest(unittest.TestCase):
         last_spike = start + dt.timedelta(seconds=4, milliseconds=300)
         row = dict(games=[[0,t,68,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
-                   sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat())
+                   sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
         with patch.object(games,"query",return_value=usage+focus), patch.object(games,"classify",return_value=("game","Game")), patch.object(reader,"query",return_value=[row]):
             result = reader.read_smooth_history(now)
         game, first, second = result["stutters"]["events"]
@@ -80,7 +80,7 @@ class SmoothHistoryTest(unittest.TestCase):
         t, e = recent.timestamp(), earlier.timestamp()
         samples = [[0,t,20,recent.isoformat(),50,1], [0,t+3,20,recent.isoformat(),50,1],
                    [1,e,20,earlier.isoformat(),50,1]]
-        row = dict(games=samples, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        row = dict(games=samples, hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row])):
             history = reader.read_smooth_history(now)["game_history"]
@@ -96,7 +96,7 @@ class SmoothHistoryTest(unittest.TestCase):
 
     def test_unobserved_ranges_remain_unknown(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
-        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader,"read_game_evidence",return_value=[]),
               patch.object(reader,"query",return_value=[row]),
               patch.object(games,"read_archive_game_sessions",return_value=[])):
@@ -119,14 +119,16 @@ class SmoothHistoryTest(unittest.TestCase):
             (at(20), at(30), 2, r"C:\Games\Game.exe", "game", "Game"),
             (at(30), now, 3, r"C:\Program Files\Editor.exe", "non_game", None),
         ]
-        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None,
+                   recorded=[(start.timestamp(), at(17).timestamp()), (at(20).timestamp(), now.timestamp())])
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row]),
               patch.object(games, "read_archive_game_sessions", return_value=[])):
             result = reader.read_smooth_history(now)
         summary = result["summary"]
-        self.assertEqual(summary["game_uncovered_spans"], [(at(10).timestamp(), at(20).timestamp())])
-        self.assertEqual((summary["game_uncovered_seconds"], summary["game_unrecognized_seconds"]), (10, 10))
+        self.assertEqual(summary["game_uncovered_spans"], [(at(17).timestamp(), at(20).timestamp())])
+        self.assertEqual((summary["game_uncovered_seconds"], summary["game_unrecognized_seconds"]), (3, 10))
+        self.assertEqual(summary["game_recording_basis"], "foreground_or_usage")
         self.assertFalse(summary["game_complete"])
         self.assertIsNone(result["game_history"]["latest_session"]["game_events"])
 
@@ -138,7 +140,7 @@ class SmoothHistoryTest(unittest.TestCase):
         evidence = [(excluded, yesterday, None, "", "away", None)]
         samples = [[yesterday.timestamp(), sample_at, False],
                    [excluded.timestamp(), None, True], [now.timestamp(), None, False]]
-        row = dict(games=None, hung=None, sampled=samples, bands=None, apps=None, last_frame=None)
+        row = dict(games=None, hung=None, sampled=samples, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row]),
               patch.object(games, "read_archive_game_sessions", return_value=[])):
@@ -157,7 +159,7 @@ class SmoothHistoryTest(unittest.TestCase):
         recent = [(now-dt.timedelta(days=1), now, None, "", "away", None)]
         archived = [dict(game_name="Archived game", start=reader.format_utc(now-dt.timedelta(days=n,hours=1)),
                          end=reader.format_utc(now-dt.timedelta(days=n))) for n in (1, 10, 12)]
-        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+        row = dict(games=None, hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
         with (patch.object(reader,"read_game_evidence",return_value=recent),
               patch.object(reader,"query",side_effect=([row], [None])),
               patch.object(games,"read_archive_game_sessions",return_value=archived)):
@@ -188,7 +190,7 @@ class SmoothHistoryTest(unittest.TestCase):
         start = spans[0][0]
         raw = dict(games=[[0, start.timestamp(), 10, start.isoformat(), 100, 1]],
                    session_lows={"latest_session": None, "previous_session": None},
-                   hung=None, sampled=None, bands=None, apps=None, last_frame=None)
+                   hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
         with (TemporaryDirectory(dir=Path.cwd()) as temp,
               patch.object(reader, "LOW_FPS_DATES", Path(temp) / "dates"),
               patch.object(reader, "read_game_evidence", return_value=evidence),
@@ -202,3 +204,9 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertEqual((latest["low_fps"], latest["low_fps_reason"]), (75, None))
         self.assertEqual((prior["low_fps"], prior["low_fps_reason"], prior["fps_reason"]),
                          (None, "frame_histogram_coverage_gap", "no_frame_samples"))
+
+    def test_recording_gaps_exclude_normal_cadence_and_a_confirmed_tail(self):
+        observed = [(0,12), (14,22), (29,40), (70,80)]
+        self.assertEqual(reader.recording_gaps(observed, 10, 60, pending_at=55), [(22,29)])
+        self.assertEqual(reader.recording_gaps(observed, 10, 60), [(22,29), (40,60)])
+        self.assertEqual(reader.recording_gaps(observed, 41, 45, pending_at=44), [(41,45)])
