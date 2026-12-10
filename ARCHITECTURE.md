@@ -48,7 +48,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 游戏身份由现有启动器登记和 Windows 游戏名单核对，显卡驱动档案只作对应佐证。已观测到的普通可执行文件不在游戏来源里，按不是游戏算；确有游戏线索而身份仍对不上、已知模拟器或当时无法取到身份时保留未识别。`game_unrecognized_seconds` 计已经观察但仍未识别的时长，`game_complete` 保留原来的合格游戏帧覆盖判断。
 
-流畅与游戏能效共用 `game_recording_basis=foreground_or_usage`。主前台表或 AHK 用机表任一路已记到，就有录制证据；身份与帧数继续用原来的同名交集和原实测。只把两路都没记录的区间给 `game_uncovered_spans`（Unix 秒起止对），已确证的关机和睡眠由 PCConfig 按电源时段扣除。相邻已记录区间之间至多 2 秒属原采样间隔。窗尾至多 42 秒，且健康 AHK 的连续前台观测覆盖整个窗尾，才按仍在写处理。查询期间晚于截止的新一拍可以证明横跨截止的同一连续段；后来才恢复的一拍不能覆盖前面的停采。功耗保留原 `game_unjoined_seconds` 作诊断。2026-12-10 08:35 实际整日窗两源合起来没有漏录，原来总数来自两路不同步及晚闭合；单路异常照原健康诊断查。
+流畅与游戏能效共用 `game_recording_basis=foreground_or_usage`。主前台表或 AHK 用机表任一路已记到，就有录制证据；身份与帧数继续用原来的同名交集和原实测。只把两路都没记录的区间给 `game_uncovered_spans`（Unix 秒起止对），已确证的关机和睡眠由 PCConfig 按电源时段扣除。相邻已记录区间之间至多 2 秒属原采样间隔。窗尾至多 42 秒，且健康 AHK 的连续前台观测覆盖整个窗尾，才按仍在写处理。查询期间晚于截止的新一拍可以证明横跨截止的同一连续段；后来才恢复的一拍不能覆盖前面的停采。最新原生前台行仍未封闭、采集心跳新鲜且 AHK 健康前台 PID 一致时，只把它同 AHK 连续观测重叠的缺段列为 `game_recording_pending_spans`（Unix 秒起止对）。等待封段期间，游戏身份和计数完整性仍只看原证据。功耗保留原 `game_unjoined_seconds` 作诊断。2026-12-10 08:35 实际整日窗两源合起来没有漏录，原来总数来自两路不同步及晚闭合；单路异常照原健康诊断查。
 
 ## 表与关键含义
 
@@ -82,7 +82,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要连续核对游戏前台身份与帧批次。新 PresentMon 批次用每帧的结束时刻定格。RTSS 和旧 PresentMon 批次没有逐帧绝对时刻，零长帧批次或完整落在同格内的正批次仍能提供覆盖证据。含长帧、触及或跨过下一格的旧批次，保留计数缺口。单次最近帧点仍可提供观察，其本身不证明连续覆盖。
 
-滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 仅表示有前台身份记录且确实无法判断是否为游戏，`foreground_evidence_discontinuous` 表示前台来源未接成连续的游戏归属证据，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
+滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 仅表示有前台身份记录且确实无法判断是否为游戏，`foreground_recording_pending` 表示实时前台证据已确认仍等封段，`foreground_evidence_discontinuous` 表示前台来源未接成连续的游戏归属证据，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
 
 ### 卡顿历史里的程序无响应
 
