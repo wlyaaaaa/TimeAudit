@@ -34,12 +34,13 @@ class PresentMonFpsSelectionTest(unittest.TestCase):
             epoch = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
             clock.now.side_effect = [epoch + dt.timedelta(seconds=i) for i in (0, .2, .3, .4)]
             self.assertIsNone(worker._game_frame_histogram(source, None, True))
-            for pid, chain, at, ms in ((42, "A", 10010, 10), (99, "A", 10030, 20), (42, "A", 10030, 20)):
+            for pid, chain, at, ms in ((42, "A", 10010, 10), (99, "A", 10080, 70), (42, "A", 10080, 70)):
                 worker._record_presentmon_sample(["game.exe", str(pid), chain, str(at), str(ms)], header, ft_idx=4)
             batch = worker._game_frame_histogram(source, None, True)
-            self.assertEqual(batch["bins"], [(10000, 1), (20000, 1)])
+            self.assertEqual(batch["bins"], [(10000, 1), (70000, 1)])
+            self.assertEqual(batch["long_frames"], [(epoch.timestamp()+0.08, 70000)])
             self.assertIsNone(worker._game_frame_histogram(source, None, True))
-            worker._record_presentmon_sample(["game.exe", "42", "B", "10040", "10"], header, ft_idx=4)
+            worker._record_presentmon_sample(["game.exe", "42", "B", "10090", "10"], header, ft_idx=4)
             self.assertIsNone(worker._game_frame_histogram(source, None, True))
 
     def test_samples_are_owned_by_exact_pid_and_application(self):

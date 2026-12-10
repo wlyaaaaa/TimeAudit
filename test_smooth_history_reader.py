@@ -47,13 +47,15 @@ class SmoothHistoryTest(unittest.TestCase):
         t = start.timestamp()
         last_spike = start + dt.timedelta(seconds=4, milliseconds=300)
         row = dict(games=[[0,t,20,start.isoformat(),26,2],[0,t+3,125,last_spike.isoformat(),8,1]],
-                   game_batches=[[0,t,t+3,68],[0,t+3,t+4,0],[0,t+4,t+6,125]],
+                   game_batches=[[0,t,t+2.5,0,"presentmon",[]],
+                                 [0,t+2.5,t+6,125,"presentmon",[[t+2.9,68000],[last_spike.timestamp(),125000]]]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
                    sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
         with patch.object(games,"query",return_value=usage+focus), patch.object(games,"classify",return_value=("game","Game")), patch.object(reader,"query",return_value=[row]):
             result = reader.read_smooth_history(now)
         game, first, second = result["stutters"]["events"]
-        self.assertEqual((game["kind"], game["max_frame_ms"], game["end"]), ("game",125,t+6))
+        self.assertEqual((game["kind"], game["max_frame_ms"], game["start"], game["end"]),
+                         ("game",125,t,t+6))
         self.assertEqual(game["last_observed"], last_spike.timestamp())
         self.assertEqual((first["samples"],second["samples"]), (2,1))
         self.assertEqual(first["last_observed"], t+3)
@@ -82,11 +84,17 @@ class SmoothHistoryTest(unittest.TestCase):
         t, e = recent.timestamp(), earlier.timestamp()
         samples = [[0,t,20,recent.isoformat(),50,1], [0,t+3,20,recent.isoformat(),50,1],
                    [1,e,20,earlier.isoformat(),50,1],[1,e+3,20,earlier.isoformat(),50,1]]
-        row = dict(games=samples, game_batches=[[0,t,t+6,0],[1,e+2,e+4,75]],
-                   hung=None, sampled=None, bands=None, apps=None, last_frame=None, recorded=None)
+        row = dict(games=samples, game_batches=[[0,t,t+6,0,"presentmon",[]],
+                                                [1,e,e+6,75,"rtss",None]],
+                   hung=None, sampled=None, bands=None, apps=None, last_frame=None,
+                   recorded=[(e,e+6),(t,t+6)])
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "query", return_value=[row])):
-            history = reader.read_smooth_history(now)["game_history"]
+            result = reader.read_smooth_history(now)
+        self.assertIn(dict(start=e,end=e+6,reason="rtss_frame_timing_unavailable"),
+                      result["summary"]["game_event_gaps"])
+        self.assertFalse(result["summary"]["game_complete"])
+        history = result["game_history"]
         latest, previous = history["latest_session"], history["previous_session"]
         self.assertEqual(latest["game_events"], 0)
         self.assertEqual(previous["avg_fps"], 50)
@@ -96,6 +104,24 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertIsNone(unknown["avg_fps"])
         self.assertIsNone(unknown["game_events"])
         self.assertEqual(unknown["fps_reason"], "session_start_unknown")
+
+    def test_window_start_may_continue_a_game_event_from_an_unmeasured_cell(self):
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        a = now - reader.DAY
+        game_start, game_end = a - dt.timedelta(seconds=3), a + dt.timedelta(seconds=6)
+        evidence = [(game_start, game_end, 8, "game.exe", "game", "Game"),
+                    (game_end, now, None, "", "away", None)]
+        t = a.timestamp()
+        row = dict(games=None, game_batches=[[0,t,t+6,80,"presentmon",[[t+0.1,80000]]]],
+                   hung=None, sampled=None, bands=None, apps=None, last_frame=None,
+                   recorded=[(t-3,now.timestamp())])
+        with (patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "fill_archive_game_sessions"),
+              patch.object(reader, "query", return_value=[row])):
+            summary = reader.read_smooth_history(now)["summary"]
+        self.assertFalse(summary["game_complete"])
+        self.assertEqual(summary["game_event_gaps"],
+                         [dict(start=t,end=t+3,reason="game_count_boundary_unconfirmed")])
 
     def test_unobserved_ranges_remain_unknown(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)

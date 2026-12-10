@@ -4,16 +4,17 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from hashlib import blake2s
 import json
+from math import ceil
 from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
     from .game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
-    from .personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
+    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
-    from personal_activity_reader import ActivityQueryError, merge, missing, query, seconds
+    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -130,22 +131,27 @@ SQL = GAME_HISTOGRAMS + """
     SELECT h.timestamp,h.frametime_ms,h.current_fps,({valid}) AS valid_point,
            h.measurement_quality->'game_frame_histogram' AS histogram
     FROM public.fact_system_hardware h
-    WHERE h.timestamp >= b.s AND h.timestamp < b.e AND h.timestamp >= g.s
+    WHERE h.timestamp >= b.s AND h.timestamp < b.e+interval '{edge} seconds'
+      AND h.timestamp >= g.s-interval '{edge} seconds'
       AND h.timestamp < g.e+interval '{edge} seconds' AND ({game_frame_match}) OFFSET 0
   ) h
 ), game_frames AS (
   SELECT seq,date_bin('{game_window} seconds',timestamp,'2000-01-01+00'::timestamptz) AS at,
          max(frametime_ms) AS ms,max(timestamp) AS observed_at,
          sum(current_fps::double precision) AS fps_sum,count(*) AS fps_samples
-  FROM game_frame_records WHERE timestamp<e AND valid_point GROUP BY 1,2
+  FROM game_frame_records WHERE timestamp>=s AND timestamp<e AND valid_point GROUP BY 1,2
 ), game_batches AS (
-  SELECT g.seq,x.start,x."end",CASE WHEN x.stutter_count=0 THEN 0 ELSE (
+  SELECT g.seq,x.start,x."end",x.source,
+         CASE WHEN jsonb_typeof(x.long_frames)='array' THEN x.long_frames END AS long_frames,
+         CASE WHEN x.stutter_count=0 THEN 0 ELSE (
       SELECT max((bin->>0)::bigint)/1000.0 FROM jsonb_array_elements(x.bins) AS f(bin)
     ) END AS peak_ms
   FROM game_frame_records g CROSS JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
-    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb)
-  WHERE x.start>=g.s AND x.start<x."end" AND x."end"<=g.e
+    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb,long_frames jsonb)
+  WHERE x.start<x."end" AND x.start<g.e AND x."end">g.s
     AND x.source IN ('rtss','presentmon') AND x.stutter_count>=0 AND jsonb_typeof(x.bins)='array'
+    AND ((x.source='presentmon' AND jsonb_typeof(x.long_frames)='array')
+         OR (x.start>=g.s AND x."end"<=g.e))
 ), hung_hits AS MATERIALIZED (
   SELECT a.timestamp,a.process_key,a.os_pid FROM public.fact_process_activity a,b
   WHERE a.timestamp >= b.s AND a.timestamp < b.e AND a.is_not_responding=1
@@ -189,7 +195,7 @@ SELECT jsonb_build_object(
   'session_lows',{session_values},
   'games',(SELECT json_agg(json_build_array(seq,extract(epoch FROM at),ms,observed_at,fps_sum,fps_samples)
                           ORDER BY seq,at) FROM game_frames),
-  'game_batches',(SELECT json_agg(json_build_array(seq,extract(epoch FROM start),extract(epoch FROM "end"),peak_ms)
+  'game_batches',(SELECT json_agg(json_build_array(seq,extract(epoch FROM start),extract(epoch FROM "end"),peak_ms,source,long_frames)
                                  ORDER BY seq,start) FROM game_batches WHERE peak_ms IS NOT NULL),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
@@ -385,6 +391,58 @@ def session_performance(session, games, samples_by_seq, events_by_seq, coverage_
     return result
 
 
+def frame_covered(spans, start, end):
+    i = bisect_right(spans, (start, float("inf"))) - 1
+    return i >= 0 and end <= spans[i][1]
+
+
+def game_frame_evidence(game_windows, batches, frame_rows):
+    timed_peaks, observed_peaks = {}, {}
+    samples, receipts, untimed = defaultdict(list), defaultdict(list), defaultdict(list)
+
+    def add_peak(peaks, seq, at, ms, last):
+        peak, previous = peaks.get((seq, at), (0, last))
+        peaks[seq, at] = (max(ms, peak), max(last, previous))
+
+    for seq, start, end, ms, source, long_frames in batches:
+        s,e = game_windows[seq]
+        if source == "presentmon" and long_frames is not None:
+            receipts[seq].append((max(s,start), min(e,end)))
+            for at, us in long_frames:
+                if s <= at < e:
+                    add_peak(timed_peaks, seq, at // GAME_WINDOW * GAME_WINDOW, us / 1000, at)
+            continue
+        reason = "rtss_frame_timing_unavailable" if source == "rtss" else "legacy_frame_timing_unavailable"
+        untimed[reason].append((start,end))
+        cell = start // GAME_WINDOW * GAME_WINDOW
+        if ms >= MICRO and end <= cell + GAME_WINDOW:
+            add_peak(observed_peaks, seq, cell, ms, end)
+
+    for seq, at, ms, observed_at, fps_sum, n in frame_rows:
+        s,e = game_windows[seq]
+        start,end = max(s,at),min(e,at+GAME_WINDOW)
+        samples[seq].append((start,end,fps_sum,n))
+        if ms >= MICRO:
+            add_peak(observed_peaks, seq, at, ms, parse_utc(observed_at).timestamp())
+
+    coverage = {seq: merge(spans) for seq, spans in receipts.items()}
+    peaks = timed_peaks.copy()
+    for (seq, at), (ms, last) in observed_peaks.items():
+        s,e = game_windows[seq]
+        if not frame_covered(coverage.get(seq, ()), max(s,at), min(e,at+GAME_WINDOW)):
+            add_peak(peaks, seq, at, ms, last)
+    return samples, coverage, peaks, timed_peaks, untimed
+
+
+def explain_game_gaps(uncovered, reasons, start, end):
+    gaps = []
+    for reason, spans in reasons:
+        matched = intersect(uncovered, spans)
+        gaps.extend(dict(start=start,end=end,reason=reason) for start,end in matched)
+        uncovered = intersect(uncovered, missing(matched, start, end))
+    return sorted(gaps, key=lambda gap: gap["start"])
+
+
 def read_smooth_history(until=None, *, timeout=20):
     """Read observed events and their coverage for 24 hours and seven Beijing calendar days."""
     until = until or dt.datetime.now(dt.timezone.utc)
@@ -406,31 +464,20 @@ def read_smooth_history(until=None, *, timeout=20):
     starts = [s for s,_ in away]
     events, active = [], {}
     frame_rows = data["games"] or []
-    samples_by_seq, coverage_by_seq, events_by_seq = defaultdict(list), defaultdict(list), Counter()
-    peaks = {}
-    for seq, at, ms, observed_at, fps_sum, n in frame_rows:
-        s,e,*_ = games[seq]
-        start,end = max(s.timestamp(),at),min(e.timestamp(),at+GAME_WINDOW)
-        samples_by_seq[seq].append((start, end, fps_sum, n))
-        if ms >= MICRO:
-            peaks[seq, at] = (ms, parse_utc(observed_at).timestamp())
-    point_times = {key: value[1] for key, value in peaks.items()}
-    for seq, start, end, ms in data.get("game_batches") or ():
-        at = start // GAME_WINDOW * GAME_WINDOW
-        # A positive batch crossing a counting boundary doesn't locate the long frame.
-        if ms >= MICRO and end > at + GAME_WINDOW:
-            continue
-        coverage_by_seq[seq].append((start, end))
-        if ms >= MICRO:
-            peak, last = peaks.get((seq, at), (0, start))
-            peaks[seq, at] = (max(ms, peak), point_times.get((seq, at), max(end, last)))
+    game_windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
+    samples_by_seq, coverage_by_seq, peaks, timed_peaks, untimed = game_frame_evidence(
+        game_windows, data.get("game_batches") or (), frame_rows)
+    events_by_seq = Counter()
     measured = [span for spans in coverage_by_seq.values() for span in spans]
+    unmeasured_games = merge(span for seq, (s,e) in enumerate(game_windows)
+                             for span in missing(coverage_by_seq.get(seq, ()), s, e))
     for (seq, at), (ms, last_observed) in sorted(peaks.items()):
         s,e,title,_,exe = games[seq]
         start,end = max(s.timestamp(),at),min(e.timestamp(),at+GAME_WINDOW)
         prior = active.get(seq)
         if prior and prior["end"] == start:
-            prior.update(end=end,max_frame_ms=max(prior["max_frame_ms"],ms),last_observed=last_observed)
+            prior.update(end=end,max_frame_ms=max(prior["max_frame_ms"],ms),
+                         last_observed=max(prior["last_observed"],last_observed))
         else:
             prior = dict(id=f"game:{start}:{exe}",kind="game",start=start,end=end,game_name=title,
                          process_name=exe,max_frame_ms=ms,last_observed=last_observed)
@@ -468,19 +515,32 @@ def read_smooth_history(until=None, *, timeout=20):
         seen = [event for event in events if a <= event["start"] < b]
         observed = sum(event["kind"] == "game" for event in seen)
         hangs = sum(event["kind"] == "hang" for event in seen)
-        covered = merge((max(a,s),min(b,e)) for s,e in known+measured if a < e and b > s)
-        game_complete = covered == [(a,b)]
-        program_at, hang_complete = sampled.get(a, (None, False))
         clip = lambda spans: [(max(a,s), min(b,e)) for s,e in spans if a < e and b > s]
+        cell = ceil(a / GAME_WINDOW) * GAME_WINDOW
+        # The first counted cell may continue an event that began before the window.
+        boundary = [(cell, min(e,b,cell+GAME_WINDOW)) for seq,(s,e) in enumerate(game_windows)
+                    if s < a and cell < min(b,e) and (seq,cell) in timed_peaks
+                    and not frame_covered(coverage_by_seq.get(seq, ()), max(s,cell-GAME_WINDOW), cell)]
+        uncovered = merge(missing(clip(known+measured), a, b) + clip(unmeasured_games) + boundary)
+        game_complete = a < b and not uncovered
+        program_at, hang_complete = sampled.get(a, (None, False))
         present = clip(recorded)
         gaps = recording_gaps(recording, a, b, pending=pending if end == until else None)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
+        game_event_gaps = explain_game_gaps(uncovered, [
+            ("foreground_recording_missing", gaps),
+            *untimed.items(),
+            ("frame_coverage_missing", unmeasured_games),
+            ("game_count_boundary_unconfirmed", boundary),
+            ("foreground_identity_unconfirmed", [(a,b)]),
+        ], a, b) if include_gaps else None
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
                     game_uncovered_seconds=round(sum(e-s for s,e in gaps),3),
                     game_unrecognized_seconds=round(max(0,unrecognized),3),
                     program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
                     hang_complete=hang_complete,program_sampled_at=program_at,
-                    **({"game_uncovered_spans": gaps, "game_recording_basis": RECORDING_BASIS} if include_gaps else {}))
+                    **(dict(game_uncovered_spans=gaps, game_recording_basis=RECORDING_BASIS,
+                            game_event_gaps=game_event_gaps) if include_gaps else {}))
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
@@ -502,7 +562,7 @@ def read_smooth_history(until=None, *, timeout=20):
                              if frames_through >= start.timestamp() else None),
                     method=dict(game_window_seconds=GAME_WINDOW,hang_sample_seconds=HANG_STEP,
                         hang_threshold_seconds=HANG_THRESHOLD,hardware_sample_seconds=HARDWARE_STEP,
-                        game_min_ms=MICRO,severe_min_ms=SEVERE,frame_peak_basis="latest_frame_and_attributed_batches",
+                        game_min_ms=MICRO,severe_min_ms=SEVERE,frame_peak_basis="timed_frames_with_observed_fallback",
                         hang_basis="recorded_active_process_samples")),
                 fps=dict(sources_at=data["last_frame"],
                          sources=[dict(start=s,end=e,process_name=PureWindowsPath(name).name if name else None,fps=fps)

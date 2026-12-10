@@ -70,7 +70,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 ### 游戏局内最低 1% 与帧耗时分布
 
-硬件样本的 `measurement_quality.game_frame_histogram` 保存 `start`、`end`（UTC）、`source`（`rtss` 或 `presentmon`）和 `bins`。同一行的 `frame_source` 给出实际 PID、exe 及前台匹配。RTSS 用累计帧数和环游标只读新增值。PresentMon 沿原 stdout 回退入口，按同一前台进程和同一交换链的连续 QPC（Windows 高精度计数器）逐帧计数。切换源、环覆盖或无法确认归属时保留缺口。
+硬件样本的 `measurement_quality.game_frame_histogram` 保存 `start`、`end`（UTC）、`source`（`rtss` 或 `presentmon`）和 `bins`。同一行的 `frame_source` 给出实际 PID、exe 及前台匹配。RTSS 用累计帧数和环游标只读新增值。PresentMon 沿原 stdout 回退入口，按同一前台进程和同一交换链的连续 QPC（Windows 高精度计数器）逐帧计数。合格新批次另存 `long_frames`，每项是 `[帧结束时刻的 Unix 秒, 耗时桶的下界微秒]`，无长帧则为 `[]`。旧批次和 RTSS 帧时环没有对应到每帧的时刻。切换源、环覆盖或无法确认归属时保留缺口。新字段随原硬件分区一同保留和清理。
 
 `smooth_history_reader.read_game_efficiency` 按北京时间日窗读取游戏能效。只计完整落在已确认游戏前台区间、PID 和 exe 与该游戏一致的合格逐帧批次。用同一硬件记录的 CPU 封装和 GPU 板卡功率估算该批次电量，再用帧数除以估算能量。返回硬件、帧、双功率、匹配游戏帧各自的样本数及游戏证据缺段和实际配对时长；另给前台与用机记录未能对上的时长，缺同次功率时带上已识别的游戏名。游戏证据、逐帧记录或同次功率缺失时不补算。回查旧游戏局时，最低 1% 缺少原始帧时间与帧历史查询失败分别给出原因。
 
@@ -80,7 +80,9 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 消费同一批数据时，`fps.apps[].stutter_pct` 口径为 `100 × (耗时至少 50000 微秒的帧数) ÷ 总帧数`，保留两位小数。相应时段的帧分布覆盖不全或总帧数为零时给 null。RTSS 已识别的桌面壁纸渲染进程可以独立记录帧分布。游戏局内的统计仍要求前台身份吻合。已知游戏保持前台时，单纯键鼠和手柄输入空闲仍算游戏前台；锁屏、熄屏、睡眠继续排除。 Steam 已登记游戏的启动器拉起同安装目录下的渲染程序时，实时和当日历史用原进程记录中的启动器名称和游戏目录确认归属，原帧源 PID／程序名核对照常。
 
-游戏画面卡仍按相邻 3 秒格合并。格内原逐帧批次可补报点值没有捕捉到的长帧。无长帧的实测批次可证明跨格没有卡顿；含长帧又跨格的批次缺逐帧时刻，不能判归属完整。游戏格的精确覆盖取原逐帧批次的实际起止，不用一次最近帧点填满 3 秒。没有逐帧批次的旧窗仍给已观察到的卡顿。
+游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要能连续核对游戏前台身份和新 PresentMon 批次的实际起止。使用每帧的结束时刻定格。RTSS、旧 PresentMon 批次和最近帧点仍供观察计数，单格内的批次峰值可以补报漏掉的观测。这些读数缺少证明跨格归属及连续时段所需的原始时间。
+
+滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 表示当时的前台是否需要计游戏帧未确认，`rtss_frame_timing_unavailable` 表示 RTSS 有帧批次且缺逐帧时刻，`legacy_frame_timing_unavailable` 表示旧 PresentMon 批次缺时刻，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
 
 ### 卡顿历史里的程序无响应
 
