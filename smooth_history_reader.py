@@ -124,15 +124,28 @@ SQL = GAME_HISTOGRAMS + """
          percentile_cont(0.1) WITHIN GROUP (ORDER BY fps) AS low, s.stutter_pct
   FROM app_samples a JOIN durations d USING(name) JOIN app_stutters s USING(name)
   GROUP BY a.name,d.seconds,s.stutter_pct
-), game_frames AS (
-  SELECT g.seq,date_bin('{game_window} seconds',h.timestamp,'2000-01-01+00'::timestamptz) AS at,
-         max(h.frametime_ms) AS ms,max(h.timestamp) AS observed_at,
-         sum(h.current_fps::double precision) AS fps_sum,count(*) AS fps_samples
+), game_frame_records AS MATERIALIZED (
+  SELECT g.seq,g.s,g.e,h.timestamp,h.frametime_ms,h.current_fps,h.valid_point,h.histogram
   FROM game_slices g CROSS JOIN b CROSS JOIN LATERAL (
-    SELECT h.timestamp,h.frametime_ms,h.current_fps FROM public.fact_system_hardware h
-    WHERE h.timestamp >= b.s AND h.timestamp < b.e AND h.timestamp >= g.s AND h.timestamp < g.e
-      AND ({game_frame_match}) AND ({valid}) OFFSET 0
-  ) h GROUP BY 1,2
+    SELECT h.timestamp,h.frametime_ms,h.current_fps,({valid}) AS valid_point,
+           h.measurement_quality->'game_frame_histogram' AS histogram
+    FROM public.fact_system_hardware h
+    WHERE h.timestamp >= b.s AND h.timestamp < b.e AND h.timestamp >= g.s
+      AND h.timestamp < g.e+interval '{edge} seconds' AND ({game_frame_match}) OFFSET 0
+  ) h
+), game_frames AS (
+  SELECT seq,date_bin('{game_window} seconds',timestamp,'2000-01-01+00'::timestamptz) AS at,
+         max(frametime_ms) AS ms,max(timestamp) AS observed_at,
+         sum(current_fps::double precision) AS fps_sum,count(*) AS fps_samples
+  FROM game_frame_records WHERE timestamp<e AND valid_point GROUP BY 1,2
+), game_batches AS (
+  SELECT g.seq,x.start,x."end",CASE WHEN x.stutter_count=0 THEN 0 ELSE (
+      SELECT max((bin->>0)::bigint)/1000.0 FROM jsonb_array_elements(x.bins) AS f(bin)
+    ) END AS peak_ms
+  FROM game_frame_records g CROSS JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
+    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb)
+  WHERE x.start>=g.s AND x.start<x."end" AND x."end"<=g.e
+    AND x.source IN ('rtss','presentmon') AND x.stutter_count>=0 AND jsonb_typeof(x.bins)='array'
 ), hung_hits AS MATERIALIZED (
   SELECT a.timestamp,a.process_key,a.os_pid FROM public.fact_process_activity a,b
   WHERE a.timestamp >= b.s AND a.timestamp < b.e AND a.is_not_responding=1
@@ -176,12 +189,15 @@ SELECT jsonb_build_object(
   'session_lows',{session_values},
   'games',(SELECT json_agg(json_build_array(seq,extract(epoch FROM at),ms,observed_at,fps_sum,fps_samples)
                           ORDER BY seq,at) FROM game_frames),
+  'game_batches',(SELECT json_agg(json_build_array(seq,extract(epoch FROM start),extract(epoch FROM "end"),peak_ms)
+                                 ORDER BY seq,start) FROM game_batches WHERE peak_ms IS NOT NULL),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
   'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete)) FROM sampled),
   'recorded',{recorded});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
-    "{hardware_step}",str(HARDWARE_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
+    "{hardware_step}",str(HARDWARE_STEP)).replace("{edge}",str(GAME_EDGE_SECONDS)).replace(
+    "{game_frame_match}", GAME_FRAME_MATCH).replace(
     "{session_values}", SESSION_VALUES).replace("{recorded}", RECORDING)
 
 
@@ -340,7 +356,7 @@ def remember_low_fps_date(history):
     return known
 
 
-def session_performance(session, games, samples_by_seq, events_by_seq):
+def session_performance(session, games, samples_by_seq, events_by_seq, coverage_by_seq=None):
     if session is None:
         return None
     result = dict(session, avg_fps=None, low_fps=None, game_events=None)
@@ -351,15 +367,17 @@ def session_performance(session, games, samples_by_seq, events_by_seq):
     start, end = (parse_utc(session[key]).timestamp() for key in ("start", "end"))
     sequences = session_sequences(session, games)
     records = [sample for seq in sequences for sample in samples_by_seq.get(seq, ())]
-    if not records:
+    covered = merge(span for seq in sequences for span in (coverage_by_seq or {}).get(seq, ()))
+    if not records and not covered:
         return dict(result, fps_reason="no_frame_samples", low_fps_reason="no_frame_samples",
                     game_events_reason="no_frame_samples")
 
     # Current FPS is sampled once per hardware reading. Rolling FPS and 1% low
     # do not preserve the original frames across an entire session.
-    result.update(avg_fps=sum(fps_sum for _, _, fps_sum, _ in records) / sum(n for _, _, _, n in records),
-                  fps_reason=None, low_fps_reason="raw_frame_times_unavailable")
-    complete = merge((a, b) for a, b, _, _ in records) == [(start, end)]
+    if records:
+        result["avg_fps"] = sum(fps_sum for _, _, fps_sum, _ in records) / sum(n for _, _, _, n in records)
+    result.update(fps_reason=None if records else "no_frame_samples", low_fps_reason="raw_frame_times_unavailable")
+    complete = covered == [(start, end)]
     result.update(game_events=sum(events_by_seq[seq] for seq in sequences) if complete else None,
                   game_events_reason=None if complete else "frame_coverage_gap")
     return result
@@ -384,17 +402,30 @@ def read_smooth_history(until=None, *, timeout=20):
     data, = query(sql, lower, until, timeout=deadline-time.monotonic())
     away = [(s.timestamp(), e.timestamp()) for s,e in excluded]
     starts = [s for s,_ in away]
-    events, active, measured = [], {}, []
+    events, active = [], {}
     frame_rows = data["games"] or []
-    samples_by_seq, events_by_seq = defaultdict(list), Counter()
+    samples_by_seq, coverage_by_seq, events_by_seq = defaultdict(list), defaultdict(list), Counter()
+    peaks = {}
     for seq, at, ms, observed_at, fps_sum, n in frame_rows:
+        s,e,*_ = games[seq]
+        start,end = max(s.timestamp(),at),min(e.timestamp(),at+GAME_WINDOW)
+        samples_by_seq[seq].append((start, end, fps_sum, n))
+        if ms >= MICRO:
+            peaks[seq, at] = (ms, parse_utc(observed_at).timestamp())
+    point_times = {key: value[1] for key, value in peaks.items()}
+    for seq, start, end, ms in data.get("game_batches") or ():
+        at = start // GAME_WINDOW * GAME_WINDOW
+        # A positive batch crossing a counting boundary doesn't locate the long frame.
+        if ms >= MICRO and end > at + GAME_WINDOW:
+            continue
+        coverage_by_seq[seq].append((start, end))
+        if ms >= MICRO:
+            peak, last = peaks.get((seq, at), (0, start))
+            peaks[seq, at] = (max(ms, peak), point_times.get((seq, at), max(end, last)))
+    measured = [span for spans in coverage_by_seq.values() for span in spans]
+    for (seq, at), (ms, last_observed) in sorted(peaks.items()):
         s,e,title,_,exe = games[seq]
         start,end = max(s.timestamp(),at),min(e.timestamp(),at+GAME_WINDOW)
-        measured.append((start,end))
-        samples_by_seq[seq].append((start, end, fps_sum, n))
-        if ms < MICRO:
-            continue
-        last_observed = parse_utc(observed_at).timestamp()
         prior = active.get(seq)
         if prior and prior["end"] == start:
             prior.update(end=end,max_frame_ms=max(prior["max_frame_ms"],ms),last_observed=last_observed)
@@ -452,22 +483,24 @@ def read_smooth_history(until=None, *, timeout=20):
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
     for key in SESSION_KEYS:
-        history[key] = session_performance(history[key], games, samples_by_seq, events_by_seq)
+        history[key] = session_performance(history[key], games, samples_by_seq, events_by_seq, coverage_by_seq)
     apply_session_lows(history, data.get("session_lows"))
     fill_archive_game_sessions(history, lower, deadline)
     read_archive_lows(history, lower, deadline)
     history["low_fps_since"] = remember_low_fps_date(history)
     summary = counts(start,until,include_gaps=True)
+    frames_through = max([parse_utc(row[3]).timestamp() for row in frame_rows] + [b for _, b in measured], default=0)
     return dict(summary=summary,game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
                     **counts(week+i*DAY,min(week+(i+1)*DAY,until))) for i in range(7)],
                 stutters=dict(window=window,events=sorted(
                     (event for event in events if event["start"]>=start.timestamp()),key=lambda event: event["start"]),
                     observed_at=dict(hang=summary["program_sampled_at"],
-                        game=max((row[3] for row in frame_rows if parse_utc(row[3])>=start),default=None)),
+                        game=format_utc(dt.datetime.fromtimestamp(frames_through, dt.timezone.utc))
+                             if frames_through >= start.timestamp() else None),
                     method=dict(game_window_seconds=GAME_WINDOW,hang_sample_seconds=HANG_STEP,
                         hang_threshold_seconds=HANG_THRESHOLD,hardware_sample_seconds=HARDWARE_STEP,
-                        game_min_ms=MICRO,severe_min_ms=SEVERE,frame_peak_basis="recorded_latest_frame_samples",
+                        game_min_ms=MICRO,severe_min_ms=SEVERE,frame_peak_basis="latest_frame_and_attributed_batches",
                         hang_basis="recorded_active_process_samples")),
                 fps=dict(sources_at=data["last_frame"],
                          sources=[dict(start=s,end=e,process_name=PureWindowsPath(name).name if name else None,fps=fps)
