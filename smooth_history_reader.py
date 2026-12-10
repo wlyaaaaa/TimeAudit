@@ -9,12 +9,14 @@ from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
-    from .game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
+    from .game_live_reader import FRESH, fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
     from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from .runtime_health import HEARTBEAT_FILE
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
-    from game_live_reader import fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
+    from game_live_reader import FRESH, fill_archive_game_sessions, read_focus, read_game_evidence, summarize_game_history
     from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from runtime_health import HEARTBEAT_FILE
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
@@ -91,6 +93,16 @@ segments AS (
 )
 SELECT json_agg(json_build_array(extract(epoch FROM lower(span)),extract(epoch FROM upper(span))) ORDER BY span)
 FROM unnest((SELECT range_agg(span) FROM segments)) AS joined(span))
+"""
+
+OPEN_FOREGROUND = """
+(SELECT json_build_array(extract(epoch FROM timestamp),os_pid)
+ FROM (
+   SELECT timestamp,end_timestamp,os_pid FROM public.fact_process_context
+   WHERE is_foreground=1 AND timestamp>=:'after_utc'::timestamptz-interval '1 day'
+     AND timestamp<=:'until_utc'::timestamptz
+   ORDER BY timestamp DESC LIMIT 1
+ ) latest WHERE end_timestamp IS NULL)
 """
 
 NO_HANG_PROBES = "SELECT NULL::timestamptz AS slot_at, NULL::timestamptz AS sample_at, " \
@@ -236,11 +248,11 @@ SELECT jsonb_build_object(
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
   'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete,gaps)) FROM sampled),
-  'recorded',{recorded});
+  'recorded',{recorded},'open_foreground',{open_foreground});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
     "{hardware_step}",str(HARDWARE_STEP)).replace("{edge}",str(GAME_EDGE_SECONDS)).replace(
     "{hang_step}", str(HANG_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
-    "{session_values}", SESSION_VALUES).replace("{recorded}", RECORDING)
+    "{session_values}", SESSION_VALUES).replace("{recorded}", RECORDING).replace("{open_foreground}", OPEN_FOREGROUND)
 
 
 def game_spans(evidence):
@@ -315,9 +327,10 @@ SELECT jsonb_build_object(
   'first_paired_at', (SELECT min(start) FROM pairs),
   'last_paired_at', (SELECT max("end") FROM pairs),
   'efficiency', (SELECT round(1000.0 * sum(frame_count) / nullif(sum(watts*duration),0)::numeric,2) FROM pairs),
-  'recorded',{recorded})
+  'recorded',{recorded},'open_foreground',{open_foreground})
 FROM samples;
-""".replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH).replace("{recorded}", RECORDING)
+""".replace("{valid}", VALID_FRAME_SQL).replace("{match}", GAME_FRAME_MATCH).replace(
+    "{recorded}", RECORDING).replace("{open_foreground}", OPEN_FOREGROUND)
 
 
 def recording_gaps(recorded, start, end, *, pending=None):
@@ -338,6 +351,31 @@ def recording_tail(until):
         return since.timestamp() - GAME_EDGE_SECONDS, sampled.timestamp() + GAME_EDGE_SECONDS
 
 
+def open_recording_span(open_row, until):
+    if not open_row:
+        return None
+    start, pid = open_row
+    later = dt.timedelta(seconds=RECORDING_TAIL_SECONDS)
+    health, sampled, since = read_focus(until, later=later)
+    if (sampled is None or not pid or health.get("focus_pid") != pid or health.get("state") != "healthy"
+            or health.get("locked") or health.get("screen_off")):
+        return None
+    try:
+        published = parse_utc(HEARTBEAT_FILE.read_text(encoding="ascii"))
+    except (OSError, ValueError):
+        return None
+    if until - FRESH <= published <= until + later:
+        # Only the overlap with continuous AHK observation can be awaiting a seal.
+        return max(start, since.timestamp()), min(until, sampled).timestamp()
+
+
+def split_open_recording_gaps(gaps, open_span, start, end):
+    if open_span is None:
+        return gaps, []
+    pending = intersect(gaps, [open_span])
+    return intersect(gaps, missing(pending, start, end)), pending
+
+
 def read_game_efficiency(after, until):
     """Calculate frames per measured joule from paired batches entirely inside a confirmed game."""
     evidence = read_game_evidence(after, until, timeout=10)
@@ -345,9 +383,11 @@ def read_game_efficiency(after, until):
     facts, = query(bind_games(EFFICIENCY_SQL, games, {}), after, until, timeout=20)
     facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
     facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
-    gaps = recording_gaps(facts.pop("recorded") or [], after.timestamp(), until.timestamp(),
-                          pending=recording_tail(until))
+    a,b = after.timestamp(),until.timestamp()
+    gaps = recording_gaps(facts.pop("recorded") or [], a, b, pending=recording_tail(until))
+    gaps, pending = split_open_recording_gaps(gaps, open_recording_span(facts.pop("open_foreground", None), until), a, b)
     facts["game_uncovered_spans"] = gaps
+    facts["game_recording_pending_spans"] = pending
     facts["game_uncovered_seconds"] = round(sum(b-a for a,b in gaps), 3)
     facts["game_recording_basis"] = RECORDING_BASIS
     facts["paired_seconds"] = facts["paired_seconds"] or 0
@@ -556,6 +596,7 @@ def read_smooth_history(until=None, *, timeout=20):
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
     recording = data["recorded"] or []
     pending = recording_tail(until)
+    open_span = open_recording_span(data.get("open_foreground"), until)
     sampled = {a: (at, complete, gaps) for a, at, complete, gaps in data["sampled"] or []}
 
     def counts(start, end, *, include_gaps=False):
@@ -574,6 +615,7 @@ def read_smooth_history(until=None, *, timeout=20):
         program_at, hang_complete, hang_gaps = sampled.get(a, (None, False, []))
         present = clip(recorded)
         gaps = recording_gaps(recording, a, b, pending=pending if end == until else None)
+        gaps, pending_spans = split_open_recording_gaps(gaps, open_span if end == until else None, a, b)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
         game_event_gaps = explain_game_gaps(uncovered, [
             ("foreground_recording_missing", gaps),
@@ -581,6 +623,7 @@ def read_smooth_history(until=None, *, timeout=20):
             ("frame_coverage_missing", unmeasured_games),
             ("game_count_boundary_unconfirmed", boundary),
             ("foreground_identity_unconfirmed", unknown),
+            ("foreground_recording_pending", pending_spans),
             ("foreground_evidence_discontinuous", [(a,b)]),
         ], a, b) if include_gaps else None
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
@@ -589,6 +632,7 @@ def read_smooth_history(until=None, *, timeout=20):
                     program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
                     hang_complete=hang_complete,program_sampled_at=program_at,
                     **(dict(game_uncovered_spans=gaps, game_recording_basis=RECORDING_BASIS,
+                            game_recording_pending_spans=pending_spans,
                             game_event_gaps=game_event_gaps, hang_event_gaps=hang_gaps) if include_gaps else {}))
 
     start = until - DAY

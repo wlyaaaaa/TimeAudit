@@ -258,3 +258,15 @@ class SmoothHistoryTest(unittest.TestCase):
                 self.assertIsNone(games.read_focus(cutoff)[1])
                 self.assertEqual(reader.recording_gaps([(end-60,gap_start)], end-60, end,
                                                        pending=reader.recording_tail(cutoff)), [(gap_start,end)] if extra else [])
+            heartbeat = path.with_name("telemetry_heartbeat")
+            heartbeat.write_text(cutoff.isoformat(), encoding="ascii")
+            cases = [(8, cutoff, [(gap_start,gap_start+3)]),
+                     (7, cutoff, []), (8, cutoff-dt.timedelta(minutes=1), [])]
+            with patch.object(reader, "HEARTBEAT_FILE", heartbeat):
+                for pid, published, expected in cases:
+                    heartbeat.write_text(published.isoformat(), encoding="ascii")
+                    path.write_text(json.dumps(dict(health, focus_pid=pid)), encoding="utf-8")
+                    opened = reader.open_recording_span((end-600, 8), cutoff)
+                    gaps = [(gap_start-30,gap_start-25), (gap_start,gap_start+3)]
+                    missing, pending = reader.split_open_recording_gaps(gaps, opened, end-600, end)
+                    self.assertEqual((missing, pending), ([span for span in gaps if span not in expected], expected))
