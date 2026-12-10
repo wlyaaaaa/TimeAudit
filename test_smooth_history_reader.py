@@ -156,6 +156,10 @@ class SmoothHistoryTest(unittest.TestCase):
             result = reader.read_smooth_history(now)
         summary = result["summary"]
         self.assertEqual(summary["game_uncovered_spans"], [(at(17).timestamp(), at(20).timestamp())])
+        self.assertEqual([(x["start"]-start.timestamp(), x["end"]-start.timestamp(), x["reason"])
+                          for x in summary["game_event_gaps"]],
+                         [(0,10,"foreground_identity_unconfirmed"), (10,17,"foreground_evidence_discontinuous"),
+                          (17,20,"foreground_recording_missing"), (20,30,"frame_coverage_missing")])
         self.assertEqual((summary["game_uncovered_seconds"], summary["game_unrecognized_seconds"]), (3, 10))
         self.assertEqual(summary["game_recording_basis"], "foreground_or_usage")
         self.assertFalse(summary["game_complete"])

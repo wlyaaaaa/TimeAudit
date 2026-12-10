@@ -551,6 +551,7 @@ def read_smooth_history(until=None, *, timeout=20):
         active[key,pid] = prior
 
     known = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind in ("away","non_game"))
+    unknown = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind == "unknown")
     recorded = merge((s.timestamp(),e.timestamp()) for s,e,_,_,_,_ in evidence)
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
     recording = data["recorded"] or []
@@ -579,7 +580,8 @@ def read_smooth_history(until=None, *, timeout=20):
             *untimed.items(),
             ("frame_coverage_missing", unmeasured_games),
             ("game_count_boundary_unconfirmed", boundary),
-            ("foreground_identity_unconfirmed", [(a,b)]),
+            ("foreground_identity_unconfirmed", unknown),
+            ("foreground_evidence_discontinuous", [(a,b)]),
         ], a, b) if include_gaps else None
         return dict(game_events=observed if observed or game_complete else None, game_complete=game_complete,
                     game_uncovered_seconds=round(sum(e-s for s,e in gaps),3),
