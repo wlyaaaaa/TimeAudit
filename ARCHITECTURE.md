@@ -46,7 +46,9 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 | 电脑和手机使用时间 | `TimeAudit.ahk` 记录、`ingest.py` 入库，`personal_activity_reader.py` 读用机区间。`live_usage.py` 读取 Windows 电源事件，把成对确证的关机和睡眠段裁到查询窗。转储头与同一轮启动、同停止代码的事件对上时，另给蓝屏起点至重启区间，使用时间按离线计。单有重启时点时，前面的空白仍是缺记录。PCConfig 半小时读历史，手机联显仍取原手机收取。 | 查 `log/ahk_health.json` 的 `committed_until_utc`、`log/ingester_heartbeat.json` 及 `app_usage_logs` 的实际入库覆盖。电脑电源窗口独立于用机活动水位，手机用自己的采集水位。 |
 | 安全事件及数据库大小 | `lifecycle_worker.py` 和 `dim_process_registry` 提供进程起止、签名及提权；PCConfig 另读 Windows 防护/更新及原系统审计。数据库大小由 PCConfig 的存储读口每小时执行原 Grafana 查询。 | 生命周期看 `log/lifecycle_health.json` 及最近实际已入库批次，审计看分类本身的读数和事件时间。大小看存储页的 `database.at` 及该项读取结果；最近一次数据库写入时刻不是容量查询时刻。 |
 
-游戏身份由现有启动器登记和 Windows 游戏名单核对，显卡驱动档案只作对应佐证。已观测到的普通可执行文件不在游戏来源里，按不是游戏算；确有游戏线索而身份仍对不上、已知模拟器或当时无法取到身份时保留未识别。滚动 24 小时的 `summary.game_uncovered_spans` 给前台与使用记录未能对齐的区间，各段为 Unix 秒起止对。`game_unrecognized_seconds` 另计已经观察但仍未识别的时长，`game_complete` 保留原来的合格游戏帧覆盖判断。
+游戏身份由现有启动器登记和 Windows 游戏名单核对，显卡驱动档案只作对应佐证。已观测到的普通可执行文件不在游戏来源里，按不是游戏算；确有游戏线索而身份仍对不上、已知模拟器或当时无法取到身份时保留未识别。`game_unrecognized_seconds` 计已经观察但仍未识别的时长，`game_complete` 保留原来的合格游戏帧覆盖判断。
+
+流畅与游戏能效共用 `game_recording_basis=foreground_or_usage`。主前台表或 AHK 用机表任一路已记到，就有录制证据；身份与帧数继续用原来的同名交集和原实测。只把两路都没记录的区间给 `game_uncovered_spans`（Unix 秒起止对），已确证的关机和睡眠由 PCConfig 按电源时段扣除。相邻已记录区间之间至多 2 秒属原采样间隔。窗尾只有活跃 AHK 样本实证且在原封段、取样及入库的 42 秒内才按仍在写处理。功耗保留原 `game_unjoined_seconds` 作诊断。2026-12-10 08:35 实际整日窗两源合起来没有漏录，原来总数来自两路不同步及晚闭合；单路异常照原健康诊断查。
 
 ## 表与关键含义
 
