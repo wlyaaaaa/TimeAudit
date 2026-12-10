@@ -206,6 +206,22 @@ def sanitize_command_line(process_name, cmdline):
         cmdline = re.sub(r'/adpopid=[a-f0-9]{32}', '/adpopid=<md5-adpopid>', cmdline)
     return cmdline
 
+WINDOW_HANG_PROBE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS public.fact_window_hang_probe (
+    slot_at timestamptz PRIMARY KEY,
+    sample_at timestamptz NOT NULL,
+    finished_at timestamptz NOT NULL,
+    reason text
+)
+"""
+
+
+async def ensure_window_hang_probe_schema(pool):
+    async with pool.acquire() as conn:
+        if not await conn.fetchval("SELECT to_regclass('public.fact_window_hang_probe') IS NOT NULL"):
+            await conn.execute(WINDOW_HANG_PROBE_SCHEMA)
+
+
 class ProcessActivityWorker:
     def __init__(self):
         self.key_cache = {}      
@@ -229,7 +245,6 @@ class ProcessActivityWorker:
         self.collection_state_lock = threading.Lock()
         self.net_conn_cache = {}
         self.shared_vram_cache = {}
-        self.hung_pids_cache = (0, None)
         self.stop_event = threading.Event()
         self.net_connection_sampler = IsolatedConnectionSampler()
         
@@ -258,14 +273,13 @@ class ProcessActivityWorker:
         self.bg_thread.start()
 
     def reset_on_resume(self):
-        """唤醒后丢弃睡眠前的进程采样基线和无响应读数。"""
+        """唤醒后丢弃睡眠前的进程采样基线。"""
         with self.collection_state_lock:
             self.cpu_time_cache.clear()
             self.io_delta_cache.clear()
             self.public_network.reset()
             with self.cache_lock:
                 self.system_net_rates_kib = (None, None)
-                self.hung_pids_cache = (0, None)
 
     def sample_public_network(self):
         """Sample (upload, download) in bytes/s and update the legacy DB inputs."""
@@ -415,11 +429,17 @@ class ProcessActivityWorker:
 
             def _cb(hwnd, _lparam):
                 try:
-                    if user32.IsWindowVisible(hwnd) and user32.IsHungAppWindow(hwnd):
-                        pid = wintypes.DWORD(0)
-                        if not user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)):
+                    if user32.IsWindowVisible(hwnd):
+                        owner = wintypes.DWORD()
+                        thread = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+                        if not thread:
                             return False
-                        hung.add(pid.value)
+                        if user32.IsHungAppWindow(hwnd):
+                            pid = wintypes.DWORD()
+                            if (user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) != thread
+                                    or not pid.value or pid.value != owner.value):
+                                return False
+                            hung.add(pid.value)
                 except Exception:
                     return False
                 return True
@@ -432,8 +452,6 @@ class ProcessActivityWorker:
         try:
             self._background_telemetry_loop()
         finally:
-            with self.cache_lock:
-                self.hung_pids_cache = (0, None)
             self.public_network.close()
 
     def _background_telemetry_loop(self):
@@ -585,15 +603,11 @@ class ProcessActivityWorker:
             temp_vram_map.update(temp_pdh_dedicated_gb)
             temp_gpu_util_map.update(temp_pdh_gpu_util)
 
-            hang_scan_at = time.time()
-            temp_hung_pids = self._scan_hung_pids()
-
             with self.cache_lock:
                 self.net_conn_cache = temp_net_conn
                 self.shared_vram_cache = temp_shared_vram
                 self.vram_map_cache = temp_vram_map
                 self.gpu_util_map_cache = temp_gpu_util_map
-                self.hung_pids_cache = (hang_scan_at, temp_hung_pids)
 
             self.stop_event.wait(2.0)
 
@@ -667,11 +681,11 @@ class ProcessActivityWorker:
             self.key_cache[cache_tuple] = p_key
         return p_key
 
-    def collect_active_processes(self):
+    def collect_active_processes(self, hang_slot=None):
         with self.collection_state_lock:
-            return self._collect_active_processes_unlocked()
+            return self._collect_active_processes_unlocked(hang_slot)
 
-    def _collect_active_processes_unlocked(self):
+    def _collect_active_processes_unlocked(self, hang_slot):
         active_list = []
         next_io_cache = {}
         now_ts = time.monotonic()
@@ -681,7 +695,6 @@ class ProcessActivityWorker:
             local_vram_cache = dict(self.shared_vram_cache)
             local_vram_map = dict(self.vram_map_cache)
             local_gpu_util_map = dict(self.gpu_util_map_cache)
-            hang_scan_at, local_hung_pids = self.hung_pids_cache
             system_send_rate, system_recv_rate = self.system_net_rates_kib
 
         if not local_vram_map and self.nvml_initialized:
@@ -702,6 +715,16 @@ class ProcessActivityWorker:
                     local_gpu_util_map = {**fallback_gpu_util, **local_gpu_util_map}
                 except Exception:
                     pass
+
+        hang_scan_at = time.time()
+        local_hung_pids = self._scan_hung_pids()
+        hang_finished_at = time.time()
+        hang_reason = None
+        if hang_slot is not None and not hang_slot <= hang_scan_at <= hang_finished_at < hang_slot + 3:
+            hang_reason = "probe_expired"
+            local_hung_pids = None
+        elif local_hung_pids is None:
+            hang_reason = "window_scan_failed"
 
         proc_list = fetch_system_processes()
         
@@ -788,7 +811,7 @@ class ProcessActivityWorker:
                 self.cpu_time_cache[cache_key] = (cpu_time, now_ts)
 
             # A PID created after the window scan has yet to be observed in this process instance.
-            is_dead = pid in local_hung_pids if local_hung_pids is not None and create_time <= hang_scan_at else None
+            is_dead = pid in local_hung_pids if local_hung_pids is not None and 0 < create_time <= hang_scan_at else None
             if not is_dead and cpu_raw <= 0.1 and r_rate_mb <= 0.01 and w_rate_mb <= 0.01 and other_rate_kb <= 0.5:
                 continue
 
@@ -828,6 +851,8 @@ class ProcessActivityWorker:
                             if "-k" in cmd_parts:
                                 idx = cmd_parts.index("-k")
                                 if idx + 1 < len(cmd_parts): service_name = f"Group:{cmd_parts[idx+1]}"[:100]
+                    if is_dead and abs(psutil.Process(pid).create_time() - create_time) > 0.000001:
+                        continue
                 except (psutil.AccessDenied, psutil.NoSuchProcess):
                     continue
 
@@ -885,6 +910,12 @@ class ProcessActivityWorker:
         self.cpu_time_cache = {k: v for k, v in self.cpu_time_cache.items() if k in active_keys}
         self.affinity_cache = {k: v for k, v in self.affinity_cache.items() if k in active_keys}
         
+        if hang_slot is not None:
+            if hang_reason is None and local_hung_pids != {p["os_pid"] for p in active_list if p["is_not_responding"]}:
+                hang_reason = "process_identity_unconfirmed"
+            # A zero key makes an older publisher ignore the receipt on rollback.
+            active_list.append({"process_key": 0, "hang_probe": (hang_slot, hang_finished_at, hang_reason)})
+
         return active_list
 
     async def write_to_db_by_worker(self, pool, active_processes, timestamp=None):
@@ -894,6 +925,10 @@ class ProcessActivityWorker:
         if not active_processes: return
         now = timestamp if timestamp is not None else datetime.datetime.now(datetime.timezone.utc)
         
+        hang_probe = active_processes[-1].get("hang_probe")
+        if hang_probe is not None:
+            active_processes = active_processes[:-1]
+
         uncached_procs = []
         for proc in active_processes:
             if proc.get("process_key") is None:
@@ -932,8 +967,21 @@ class ProcessActivityWorker:
                         proc["net_conn_count"], proc["net_remote"], proc["affinity"], proc["threads"], 
                         int(unresponsive) if unresponsive is not None else None
                     ))
-                if batch_args: 
+                if batch_args:
                     await conn.executemany(query, batch_args)
+                if hang_probe is not None:
+                    slot, finished_at, reason = hang_probe
+                    if reason is None:
+                        if not slot <= now.timestamp() <= finished_at < slot + 3:
+                            reason = "probe_expired"
+                        elif any(p["is_not_responding"] and not p.get("process_key") for p in active_processes):
+                            reason = "process_identity_unconfirmed"
+                    tz = datetime.timezone.utc
+                    await conn.execute("""
+                        INSERT INTO public.fact_window_hang_probe (slot_at,sample_at,finished_at,reason)
+                        VALUES ($1,$2,$3,$4) ON CONFLICT (slot_at) DO NOTHING
+                    """, datetime.datetime.fromtimestamp(slot, tz), now,
+                        datetime.datetime.fromtimestamp(finished_at, tz), reason)
 
             minute = minute_floor(now)
             if batch_args and minute != self.minute_rollup_at:

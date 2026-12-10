@@ -93,6 +93,17 @@ SELECT json_agg(json_build_array(extract(epoch FROM lower(span)),extract(epoch F
 FROM unnest((SELECT range_agg(span) FROM segments)) AS joined(span))
 """
 
+NO_HANG_PROBES = "SELECT NULL::timestamptz AS slot_at, NULL::timestamptz AS sample_at, " \
+    "NULL::timestamptz AS finished_at, NULL::text AS reason WHERE false"
+HANG_PROBE_PRELUDE = rf"""
+SELECT to_regclass('public.fact_window_hang_probe') IS NOT NULL AS ta_has_hang_probes \gset
+\if :ta_has_hang_probes
+\set ta_hang_probe_source 'SELECT slot_at,sample_at,finished_at,reason FROM public.fact_window_hang_probe'
+\else
+\set ta_hang_probe_source '{NO_HANG_PROBES}'
+\endif
+"""
+
 SQL = GAME_HISTOGRAMS + """
 , frames AS MATERIALIZED (
   SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
@@ -169,12 +180,14 @@ SQL = GAME_HISTOGRAMS + """
   SELECT coalesce(range_agg(tstzrange(s,e)), '{}'::tstzmultirange) AS spans
   FROM jsonb_to_recordset('{away}'::jsonb) AS a(s timestamptz,e timestamptz)
 ), hang_windows AS (
-  SELECT w.s,w.e,b.s AS lower_bound,b.e AS upper_bound,
+  SELECT w.s,w.e,b.s AS lower_bound,b.e AS upper_bound,away.spans AS excluded,
          tstzmultirange(tstzrange(w.s,w.e)) - away.spans AS eligible
   FROM windows w CROSS JOIN b CROSS JOIN away
+), hang_probes AS NOT MATERIALIZED (
+  :ta_hang_probe_source
 ), sampled AS (
-  -- Only an entirely excluded window is known complete. Activity rows carry no scan receipt.
-  SELECT w.s, w.s < w.e AND isempty(w.eligible) AS complete, (
+  SELECT w.s, w.s < w.e AND proof.complete AS complete, proof.gaps,
+         greatest(proof.at, (
     SELECT hit.at
     FROM (SELECT r, lower(r) AS lo FROM unnest(w.eligible) AS u(r) ORDER BY lo DESC OFFSET 0) span
     CROSS JOIN LATERAL (
@@ -185,8 +198,31 @@ SQL = GAME_HISTOGRAMS + """
         ORDER BY a.timestamp DESC FETCH FIRST 1 ROW WITH TIES
       ) h WHERE h.hang_flag IN (0,1) LIMIT 1
     ) hit ORDER BY span.lo DESC LIMIT 1
-  ) AS at
+  )) AS at
   FROM hang_windows w
+  CROSS JOIN LATERAL (
+    WITH probed AS MATERIALIZED (
+      SELECT p.reason, max(p.finished_at) FILTER (WHERE p.finished_at>=w.s) AS at,
+             range_agg(tstzrange(p.slot_at,p.slot_at+interval '{hang_step} seconds')) * w.eligible AS spans
+      FROM hang_probes p
+      WHERE p.slot_at>=w.s-interval '{hang_step} seconds' AND p.slot_at<w.e
+        AND (p.reason IS NOT NULL OR (p.finished_at<=w.e AND p.sample_at<w.e
+            AND NOT w.excluded @> p.sample_at AND NOT w.excluded @> p.finished_at))
+      GROUP BY p.reason
+    ), gaps AS (
+      SELECT p.reason,u.span FROM probed p CROSS JOIN LATERAL unnest(p.spans) AS u(span)
+      WHERE p.reason IS NOT NULL
+      UNION ALL
+      SELECT 'probe_not_committed',span FROM unnest(
+        w.eligible - coalesce((SELECT range_agg(spans) FROM probed), '{}'::tstzmultirange)
+      ) AS u(span)
+    )
+    SELECT (SELECT at FROM probed WHERE reason IS NULL) AS at, count(*)=0 AS complete,
+           coalesce(jsonb_agg(jsonb_build_object('start',extract(epoch FROM lower(span)),
+             'end',extract(epoch FROM upper(span)),'reason',reason) ORDER BY span)
+             FILTER (WHERE w.s=w.upper_bound-interval '24 hours'), '[]'::jsonb) AS gaps
+    FROM gaps
+  ) proof
 )
 SELECT jsonb_build_object(
   'bands',(SELECT json_agg(json_build_array(extract(epoch FROM s),extract(epoch FROM e),name,fps) ORDER BY s) FROM bands),
@@ -199,11 +235,11 @@ SELECT jsonb_build_object(
                                  ORDER BY seq,start) FROM game_batches WHERE peak_ms IS NOT NULL),
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
-  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete)) FROM sampled),
+  'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete,gaps)) FROM sampled),
   'recorded',{recorded});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{game_window}", str(GAME_WINDOW)).replace(
     "{hardware_step}",str(HARDWARE_STEP)).replace("{edge}",str(GAME_EDGE_SECONDS)).replace(
-    "{game_frame_match}", GAME_FRAME_MATCH).replace(
+    "{hang_step}", str(HANG_STEP)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
     "{session_values}", SESSION_VALUES).replace("{recorded}", RECORDING)
 
 
@@ -459,7 +495,15 @@ def read_smooth_history(until=None, *, timeout=20):
     excluded = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "away")
     excluded_json = json.dumps([dict(s=format_utc(s),e=format_utc(e)) for s,e in excluded])
     sql = bind_games(SQL.replace("{away}", excluded_json), games, {key: history[key] for key in SESSION_KEYS})
-    data, = query(sql, lower, until, timeout=deadline-time.monotonic())
+    remaining = deadline - time.monotonic()
+    try:
+        data, = query(HANG_PROBE_PRELUDE + sql, lower, until, timeout=remaining - min(3, remaining/4))
+    except ActivityQueryError:
+        if time.monotonic() >= deadline:
+            raise
+        fallback = sql.replace(":ta_hang_probe_source", NO_HANG_PROBES).replace(
+            "'probe_not_committed'", "'probe_read_failed'")
+        data, = query(fallback, lower, until, timeout=deadline-time.monotonic())
     away = [(s.timestamp(), e.timestamp()) for s,e in excluded]
     starts = [s for s,_ in away]
     events, active = [], {}
@@ -508,7 +552,7 @@ def read_smooth_history(until=None, *, timeout=20):
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
     recording = data["recorded"] or []
     pending = recording_tail(until)
-    sampled = {a: (at, complete) for a, at, complete in data["sampled"] or []}
+    sampled = {a: (at, complete, gaps) for a, at, complete, gaps in data["sampled"] or []}
 
     def counts(start, end, *, include_gaps=False):
         a,b = start.timestamp(),end.timestamp()
@@ -523,7 +567,7 @@ def read_smooth_history(until=None, *, timeout=20):
                     and not frame_covered(coverage_by_seq.get(seq, ()), max(s,cell-GAME_WINDOW), cell)]
         uncovered = merge(missing(clip(known+measured), a, b) + clip(unmeasured_games) + boundary)
         game_complete = a < b and not uncovered
-        program_at, hang_complete = sampled.get(a, (None, False))
+        program_at, hang_complete, hang_gaps = sampled.get(a, (None, False, []))
         present = clip(recorded)
         gaps = recording_gaps(recording, a, b, pending=pending if end == until else None)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
@@ -540,7 +584,7 @@ def read_smooth_history(until=None, *, timeout=20):
                     program_hangs=hangs if hangs or program_at is not None or hang_complete else None,
                     hang_complete=hang_complete,program_sampled_at=program_at,
                     **(dict(game_uncovered_spans=gaps, game_recording_basis=RECORDING_BASIS,
-                            game_event_gaps=game_event_gaps) if include_gaps else {}))
+                            game_event_gaps=game_event_gaps, hang_event_gaps=hang_gaps) if include_gaps else {}))
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
@@ -563,7 +607,7 @@ def read_smooth_history(until=None, *, timeout=20):
                     method=dict(game_window_seconds=GAME_WINDOW,hang_sample_seconds=HANG_STEP,
                         hang_threshold_seconds=HANG_THRESHOLD,hardware_sample_seconds=HARDWARE_STEP,
                         game_min_ms=MICRO,severe_min_ms=SEVERE,frame_peak_basis="timed_frames_with_observed_fallback",
-                        hang_basis="recorded_active_process_samples")),
+                        hang_basis="window_probe_receipts_and_activity_samples")),
                 fps=dict(sources_at=data["last_frame"],
                          sources=[dict(start=s,end=e,process_name=PureWindowsPath(name).name if name else None,fps=fps)
                                   for s,e,name,fps in data["bands"] or []],apps=data["apps"] or []))

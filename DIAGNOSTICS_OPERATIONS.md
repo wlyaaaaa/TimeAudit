@@ -141,13 +141,14 @@ timeout reported by psql is `query_timeout` (SQLSTATE `57014`). The activity
 reader splits time windows only for statement timeout or oversized output.
 The legacy PCConfig stutter panel shares this transport and can publish its last
 successful result with the latest error on both `stutters` and `summary`.
-The classified smoothness reader shares a 20 second budget between game
-evidence and the remaining PostgreSQL query. For each reporting window it checks
-eligible intervals from newest to oldest, keeping all flags at the newest
-instant in each interval before deciding if it has a sample. Hang events retain
-their original rows; the query resolves the process name once per process key.
-The native TimeAudit diagnostic
-summary makes its own read. A fresh AHK heartbeat can coexist with a stopped
+The classified smoothness reader shares its query budget between game evidence
+and PostgreSQL history. Program hang coverage uses committed three-second probe
+receipts from the activity lane. A queue entry or a recent process sample alone
+cannot confirm coverage. Check fact_window_hang_probe by slot_at for the reported
+gap and compare the activity queue and publisher logs if the row is missing.
+Hang events retain their original rows, with legacy observations available if
+the receipt table is absent or its read fails. See the architecture document for
+the gap reasons. The native TimeAudit diagnostic summary makes its own read. A fresh AHK heartbeat can coexist with a stopped
 database and unconsumed activity segments. After engine recovery, verify
 database timestamps and the ingester backlog separately from collector heartbeats.
 

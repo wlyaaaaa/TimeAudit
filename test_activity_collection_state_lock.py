@@ -24,7 +24,7 @@ class ActivityCollectionStateLockTest(unittest.TestCase):
         reset_finished = threading.Event()
         thread_errors = []
 
-        def slow_unlocked_collection():
+        def slow_unlocked_collection(hang_slot):
             collection_entered.set()
             if not release_collection.wait(timeout=2.0):
                 raise TimeoutError("test did not release process collection")

@@ -48,6 +48,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_process_bloodline
 CREATE INDEX IF NOT EXISTS idx_dim_registry_name_btree
     ON public.dim_process_registry (process_name);
 
+-- 活动慢通道的逐轮窗口探测回执，和该轮无响应进程同事务写入。
+CREATE TABLE IF NOT EXISTS public.fact_window_hang_probe (
+    slot_at timestamptz PRIMARY KEY,
+    sample_at timestamptz NOT NULL,
+    finished_at timestamptz NOT NULL,
+    reason text
+);
+ALTER TABLE public.fact_window_hang_probe OWNER TO leyang;
+
 -- ====================== 2. 进程活跃事实表（按周分区）======================
 -- 每 3 秒一拍，记录每个"在动"的进程的 CPU/GPU/内存/显存/磁盘/网络等瞬时指标。
 CREATE TABLE IF NOT EXISTS public.fact_process_activity (
