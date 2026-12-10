@@ -33,6 +33,7 @@ class PresentMonFrames:
         self.key, self.wall, self.qpc = key, wall, qpc
         self.chain = self.start = self.last = None
         self.bins = Counter()
+        self.long_frames = []
         self.valid = True
 
     def add(self, chain, at, ms):
@@ -48,14 +49,20 @@ class PresentMonFrames:
         if start >= self.qpc and self.valid:
             if self.start is None:
                 self.start = start
-            self.bins[bucket(ms * 1000)] += 1
+            us = bucket(ms * 1000)
+            self.bins[us] += 1
+            if us >= 50_000:
+                self.long_frames.append((at, us))
 
     def drain(self):
         if not self.bins:
             return None
-        end = self.last
-        result = histogram(self.wall + timedelta(seconds=self.start - self.qpc),
-                           self.wall + timedelta(seconds=end - self.qpc), "presentmon", self.bins)
-        self.start = end
+        def utc(at):
+            return self.wall + timedelta(seconds=at - self.qpc)
+
+        result = histogram(utc(self.start), utc(self.last), "presentmon", self.bins)
+        result["long_frames"] = [(utc(at).timestamp(), us) for at, us in self.long_frames]
+        self.start = self.last
         self.bins.clear()
+        self.long_frames.clear()
         return result
