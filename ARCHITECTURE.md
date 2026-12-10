@@ -64,7 +64,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 | `fact_process_lifecycle_events` | 进程生命周期事件 | 不分区 |
 | `app_usage_logs` | 可重叠的前台使用区间 | 不分区 |
 
-`proc_cpu_usage` 按机器逻辑核数归一到 0–100%；进程 GPU 计数按 NVIDIA 独显身份匹配，不混核显或虚拟显示器。`window_mode` 中 2 为全屏/无边框、3 为普通窗口；`duration_ms` 是聚焦毫秒数，跨睡眠/锁屏区间截断。`signature_status` 与 `is_elevated` 的失败值表示未知，不据此断定恶意。
+`proc_cpu_usage` 按机器逻辑核数归一到 0–100%；进程 GPU 计数按 NVIDIA 独显身份匹配，不混核显或虚拟显示器。进程 GPU 利用率、专用显存和共享显存分别保留已测的 0，该拍没有该进程的对应读数就存 NULL。应用榜和趋势的均值按各字段有效样本计算，查询跨旧采集时段时，旧 0 仍混有缺测，无法逐笔还原。`window_mode` 中 2 为全屏/无边框、3 为普通窗口；`duration_ms` 是聚焦毫秒数，跨睡眠/锁屏区间截断。`signature_status` 与 `is_elevated` 的失败值表示未知，不据此断定恶意。
 
 查询事实分区表须明确时间范围；使用区间须按查询窗裁剪、合并重叠，不能只按起点筛选后累加。原生内存黑匣子、个人活动读取与诊断摘要分别遵守各自已有接口文档，不拿主采集器心跳证明所有来源已落库。
 
