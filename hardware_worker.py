@@ -1452,19 +1452,11 @@ class HardwareTelemetryWorker:
 
         try:
             while not self.stop_event.is_set():
-                cpu_temp = cpu_power = cpu_vcore = gpu_voltage = gpu_hotspot = disk_temperature = None
-                gpu_hotspot_supported = None
-                lhm_gpu_metrics = {
-                    "gpu_usage": None,
-                    "gpu_core_temp": None,
-                    "gpu_board_power": None,
-                }
-                json_ok = False
+                cpu_temp = cpu_power = cpu_vcore = gpu_voltage = None
                 try:
                     with urllib.request.urlopen(url, timeout=1.5) as resp:
                         flat, sensors = {}, {}
                         flatten(_json.loads(resp.read().decode("utf-8", "ignore")), "", flat, sensors)
-                    json_ok = True
                     disk_temperature = self.disk_temperature(sensors)
 
                     # Memory Junction is a different sensor and cannot be
@@ -1481,27 +1473,24 @@ class HardwareTelemetryWorker:
                             gpu_voltage = self._lhm_num(raw)
                     lhm_gpu_metrics = self._extract_lhm_gpu_metrics(flat)
                 except Exception:
-                    pass
-
-                if json_ok:
-                    endpoint_down = False
-                else:
                     if not endpoint_down:
-                        print("[⚠️ 硬件探针] LHM Web 端点不可用；由外部 telemetry watchdog 负责恢复，当前样本留空。")
+                        print("[⚠️ 硬件探针] LHM Web 端点不可用；由 telemetry watchdog 负责恢复，上一次实际读数到期后留空。")
                         endpoint_down = True
-
-                with self.wmi_lock:
-                    self._lhm_sample_monotonic = time.monotonic() if json_ok else None
-                    self.cached_wmi_temp = cpu_temp
-                    self.cached_wmi_power = cpu_power
-                    self.cached_cpu_vcore = cpu_vcore
-                    self.cached_gpu_voltage = gpu_voltage
-                    self.cached_gpu_hotspot = gpu_hotspot
-                    self.cached_gpu_hotspot_supported = gpu_hotspot_supported
-                    self.cached_disk_temperature = disk_temperature
-                    self.cached_lhm_gpu_usage = lhm_gpu_metrics["gpu_usage"]
-                    self.cached_lhm_gpu_core_temp = lhm_gpu_metrics["gpu_core_temp"]
-                    self.cached_lhm_gpu_board_power = lhm_gpu_metrics["gpu_board_power"]
+                else:
+                    endpoint_down = False
+                    # A failed poll must not erase or renew a still-fresh reading.
+                    with self.wmi_lock:
+                        self._lhm_sample_monotonic = time.monotonic()
+                        self.cached_wmi_temp = cpu_temp
+                        self.cached_wmi_power = cpu_power
+                        self.cached_cpu_vcore = cpu_vcore
+                        self.cached_gpu_voltage = gpu_voltage
+                        self.cached_gpu_hotspot = gpu_hotspot
+                        self.cached_gpu_hotspot_supported = gpu_hotspot_supported
+                        self.cached_disk_temperature = disk_temperature
+                        self.cached_lhm_gpu_usage = lhm_gpu_metrics["gpu_usage"]
+                        self.cached_lhm_gpu_core_temp = lhm_gpu_metrics["gpu_core_temp"]
+                        self.cached_lhm_gpu_board_power = lhm_gpu_metrics["gpu_board_power"]
 
                 for _ in range(10):
                     if self.stop_event.is_set():
