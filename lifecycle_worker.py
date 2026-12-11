@@ -12,6 +12,7 @@ import re
 import os
 import stat
 import ctypes
+from collections import deque
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
@@ -251,13 +252,18 @@ class DummyProcess:
         return 0
 
 class ProcessLifecycleWorker:
-    def __init__(self, shared_pid_key_map):
+    def __init__(self, shared_pid_key_map, pending=None):
         self.shared_pid_key_map = shared_pid_key_map
         self.ps_process = None
         self.thread = None
         self.pid_start_time = {}
         self.harvest_cache = {}
         self.event_queue = asyncio.Queue()
+        self.pending = pending
+        self._restored_batches = len(pending.pending) if pending is not None else 0
+        self._live = deque()
+        self._replay = deque()
+        self._queued_starts = {}
         self.writer_task = None
         self.is_running = False
         self.pool = None  
@@ -442,8 +448,9 @@ class ProcessLifecycleWorker:
             
         p_key = await self._resolve_metadata_to_db(conn, os_pid, metadata)
         if p_key:
-            self.shared_pid_key_map[instance_key] = p_key
-            self.harvest_cache[instance_key] = metadata
+            # A queued START can have committed while registration awaited SQL.
+            p_key = self.shared_pid_key_map.setdefault(instance_key, p_key)
+            self.harvest_cache.setdefault(instance_key, metadata)
         return p_key
 
     async def _resolve_metadata_to_db(self, conn, os_pid, metadata):
@@ -540,7 +547,7 @@ class ProcessLifecycleWorker:
                         )
 
                         loop.call_soon_threadsafe(
-                            self.event_queue.put_nowait,
+                            self._enqueue,
                             {
                                 "type": "START",
                                 "os_pid": pid,
@@ -572,7 +579,7 @@ class ProcessLifecycleWorker:
                                 kernel32.CloseHandle(h_proc)
 
                         loop.call_soon_threadsafe(
-                            self.event_queue.put_nowait,
+                            self._enqueue,
                             {
                                 "type": "EXIT",
                                 "os_pid": pid,
@@ -594,25 +601,97 @@ class ProcessLifecycleWorker:
             if self.is_running:
                 time.sleep(1.0)
 
+    def _enqueue(self, event):
+        event["_queued_at"] = time.monotonic()
+        key = event["instance_key"]
+        if event["type"] == "START":
+            self._queued_starts[key] = event["metadata"]
+        else:
+            # EXIT may survive a restart after its START batch was removed.
+            event["metadata"] = self._queued_starts.pop(key, None) or self.harvest_cache.get(key)
+        self.event_queue.put_nowait(event)
+
+    def protect_backlog(self, now):
+        # Called from the existing one-second collector tick, even while the
+        # writer is awaiting a database reply. The head stays live until ack.
+        if self.pending is None or not (self._live or self.pending.pending):
+            return
+        if not self.pending.pending and self.pool is not None:
+            if now - self._live[0]["_queued_at"] < CONNECTION_TIMEOUT_SEC:
+                return
+        while not self.event_queue.empty():
+            self._live.append(self.event_queue.get_nowait())
+        if not self._live:
+            return
+        rows = []
+        for event in self._live:
+            if event["type"] == "EXIT":
+                event["_registered_key"] = self.shared_pid_key_map.get(event["instance_key"])
+            row = dict(event, timestamp=event["timestamp"].isoformat())
+            row.pop("_queued_at")
+            rows.append(row)
+        first_batch = not self.pending.pending
+        try:
+            self.pending.record("lifecycle", datetime.datetime.now(datetime.timezone.utc), rows, durable=True)
+        except OSError as exc:
+            print(f"[进程起止] 暂存失败，事件仍在内存 ({type(exc).__name__})")
+            return
+        if first_batch:
+            # Keep the exact object already being written, including any key
+            # resolved while that operation finishes. Later batches stay on disk.
+            self._replay.extend(self._live)
+        self._live.clear()
+
+    async def _next_event(self):
+        if self.pending is not None and self.pending.pending:
+            if not self._replay:
+                _, _, rows = self.pending.first()
+                for row in rows:
+                    row["timestamp"] = datetime.datetime.fromisoformat(row["timestamp"])
+                    row["instance_key"] = tuple(row["instance_key"])
+                self._replay.extend(rows)
+            return self._replay[0]
+        if not self._live:
+            self._live.append(await self.event_queue.get())
+        return self._live[0]
+
+    def _acknowledge_event(self):
+        if self._replay:
+            restored = self._restored_batches > 0
+            if len(self._replay) == 1:
+                self.pending.acknowledge()
+                if restored:
+                    self._restored_batches -= 1
+            self._replay.popleft()
+            if restored:
+                return
+        else:
+            self._live.popleft()
+        self.event_queue.task_done()
+
     async def _database_writer_loop(self):
         while True:
-            event = await self.event_queue.get()
-            self.write_started_at = time.monotonic()
+            event = None
             write_failed = False
             while True:
                 try:
+                    if event is None:
+                        event = await self._next_event()
+                        self.write_started_at = time.monotonic()
                     while self.pool is None:
                         await asyncio.sleep(1.0)
                     # Retry the same event on the current pool after a connection change.
                     async with asyncio.timeout(EVENT_WRITE_TIMEOUT_SEC):
                         await self._process_queued_event(self.pool, event)
+                    self._acknowledge_event()
                     break
                 except Exception as err:
+                    if self.write_started_at is None:
+                        self.write_started_at = time.monotonic()
                     if not write_failed:
                         print(f"⚠️ [离散事件舱] 写入数据库暂时阻断: {type(err).__name__}，2 秒后重试...")
                     write_failed = True
                     await asyncio.sleep(2.0)
-            self.event_queue.task_done()
             self.write_started_at = None
 
     async def _process_queued_event(self, pool, event):
@@ -646,8 +725,27 @@ class ProcessLifecycleWorker:
             elif event["type"] == "EXIT":
                 os_pid = event["os_pid"]
                 instance_key = self._resolve_event_instance_key(event)
-                p_key = event.get("_resolved_process_key") or self.shared_pid_key_map.get(instance_key)
-                metadata = self.harvest_cache.get(instance_key)
+                p_key = event.get("_resolved_process_key")
+                if not p_key and "_registered_key" in event and event.get("create_time"):
+                    # An earlier START batch may already be gone, and a second
+                    # bootstrap may have seen different metadata for this PID.
+                    born = datetime.datetime.fromtimestamp(event["create_time"], datetime.timezone.utc)
+                    p_key = await conn.fetchval(
+                        "SELECT process_key FROM public.fact_process_lifecycle_events "
+                        "WHERE event_timestamp=$1 AND os_pid=$2 AND event_type='START'",
+                        born, os_pid,
+                    )
+                    if not p_key and not event["_registered_key"]:
+                        # Processes already alive on first scan have no START.
+                        # A late registration may have supplied a key since the
+                        # batch was saved and its EXIT may already be committed.
+                        p_key = await conn.fetchval(
+                            "SELECT process_key FROM public.fact_process_lifecycle_events "
+                            "WHERE event_timestamp=$1 AND os_pid=$2 AND event_type='EXIT'",
+                            event["timestamp"], os_pid,
+                        )
+                p_key = p_key or event.get("_registered_key") or self.shared_pid_key_map.get(instance_key)
+                metadata = event.get("metadata") or self.harvest_cache.get(instance_key)
                 
                 if not metadata:
                     metadata = {
