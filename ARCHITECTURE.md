@@ -52,7 +52,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 ## 表与关键含义
 
-完整字段、索引与扩展由 [schema.sql](schema.sql) 定义。
+完整字段、索引与扩展由 [schema.sql](schema.sql) 定义。进程的远端地址串完整保存在 `fact_process_activity.proc_remote_ip_port`。网络覆盖索引只附带收发速率和连接数，面板需要地址时回表读取。
 
 | 表 | 记录 | 分区 |
 | --- | --- | --- |
