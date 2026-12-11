@@ -254,8 +254,8 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         
         # 1. 模拟写入活动表
         active_sample = [{
-            "os_pid": 1234, "create_time": time.time() - 3600, "name": "python.exe", "exe": "C:\\Python\\python.exe", "cmdline": "",
-            "parent_name": None, "service_name": None, "cpu": 5.0, "gpu": 0.0,
+            "os_pid": 1234, "create_time": test_timestamp.timestamp() - 3600, "name": "python.exe", "exe": "C:\\Python\\python.exe", "cmdline": "",
+            "parent_name": None, "service_name": None, "is_elevated": 0, "cpu": 5.0, "gpu": 0.0,
             "ram_mb": 128, "vram_gb": 0.0, "vram_shared_mb": 0, "r_rate": 0.0, "w_rate": 0.0,
             "iops": 0, "net_send_kb": 0.0, "net_recv_kb": 0.0, "affinity": 65535, "threads": 4,
             "is_not_responding": 0, "net_conn_count": 0, "net_remote": None
@@ -267,7 +267,9 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         activity_worker.key_cache[("python.exe", "C:\\Python\\python.exe", None, "", None, 0, 1)] = 99
         
         # 绑定测试映射
-        activity_worker.pid_key_cache[(1234, active_sample[0]["create_time"])] = 99
+        activity_worker.pid_key_cache[(1234, active_sample[0]["create_time"])] = (
+            99, test_timestamp, ("python.exe", "C:\\Python\\python.exe", None, "", None, 0)
+        )
         
         self.loop.run_until_complete(activity_worker.write_batch_to_db(mock_pool, active_sample, test_timestamp))
         
