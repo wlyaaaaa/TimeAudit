@@ -45,7 +45,7 @@
                       "editorMode": "code",
                       "format": "table",
                       "rawQuery": true,
-                      "rawSql": "WITH process_map(proc_name, alias_name) AS (\n  VALUES\n    ('weixin.exe', '💬 微信电脑版'),\n    ('pixpin.exe', '📌 PixPin 截图工具'),\n    ('code.exe', '📝 VS Code 编辑器'),\n    ('idea64.exe', '☕ IntelliJ IDEA'),\n    ('datagrip64.exe', '🛢️ DataGrip 数据库'),\n    ('chrome.exe', '🌐 Chrome 浏览器'),\n    ('msedge.exe', '🌐 Edge 浏览器'),\n    ('discord.exe', '💬 Discord 社区'),\n    ('claude.exe', '🤖 Claude 桌面端'),\n    ('docker desktop.exe', '🐳 Docker 桌面端'),\n    ('windowsterminal.exe', '💻 Windows 终端'),\n    ('blackmythwukong.exe', '🐒 黑神话：悟空'),\n    ('cyberpunk2077.exe', '🦾 赛博朋克 2077'),\n    ('league of legends.exe', '⚔️ 英雄联盟'),\n    ('cities2.exe', '🏗️ 城市：天际线 2'),\n    ('slaythespire2.exe', '🃏 杀戮尖塔 2'),\n    ('qq.exe', '🐧 QQ 电脑版'),\n    ('bilibili.exe', '📺 哔哩哔哩')\n)\nSELECT * FROM (\nSELECT COALESCE(pm.alias_name, '⚙️ ' || process_name) AS \"进程\", executable_path AS \"程序路径\",\n  ROUND((sum(proc_cpu_usage_sum) / NULLIF(sum(proc_cpu_usage_count),0))::numeric,2) AS \"平均 CPU (%)\", ROUND(max(proc_cpu_usage_max)::numeric,2) AS \"峰值 CPU (%)\", ROUND((sum(proc_gpu_usage_sum) / NULLIF(sum(proc_gpu_usage_count),0))::numeric,2) AS \"平均 GPU (%)\", ROUND((sum(proc_ram_mb_sum) / NULLIF(sum(proc_ram_mb_count),0))::numeric,0) AS \"平均内存 (MB)\", ROUND(max(proc_ram_mb_max)::numeric,0) AS \"峰值内存 (MB)\", ROUND((sum(proc_vram_used_gb_sum) / NULLIF(sum(proc_vram_used_gb_count),0))::numeric,3) AS \"平均显存 (GB)\", sum(sample_count)::bigint AS \"采样点数\"\nFROM public.activity_app_stats($__timeFrom()::timestamptz, $__timeTo()::timestamptz, CASE WHEN $__timeTo()::timestamptz - $__timeFrom()::timestamptz >= interval '30 days' THEN 86400 ELSE 3600 END)\nLEFT JOIN process_map pm ON LOWER(process_name)=pm.proc_name\nGROUP BY process_name, executable_path, pm.alias_name\nHAVING sum(sample_count) >= 3\n\n) totals ORDER BY \"平均 CPU (%)\" + COALESCE(\"平均 GPU (%)\", 0) + \"平均内存 (MB)\"/1024.0 DESC NULLS LAST LIMIT 25;"
+                      "rawSql": "WITH process_map(proc_name, alias_name) AS (\n  VALUES\n    ('weixin.exe', '💬 微信电脑版'),\n    ('pixpin.exe', '📌 PixPin 截图工具'),\n    ('code.exe', '📝 VS Code 编辑器'),\n    ('idea64.exe', '☕ IntelliJ IDEA'),\n    ('datagrip64.exe', '🛢️ DataGrip 数据库'),\n    ('chrome.exe', '🌐 Chrome 浏览器'),\n    ('msedge.exe', '🌐 Edge 浏览器'),\n    ('discord.exe', '💬 Discord 社区'),\n    ('claude.exe', '🤖 Claude 桌面端'),\n    ('docker desktop.exe', '🐳 Docker 桌面端'),\n    ('windowsterminal.exe', '💻 Windows 终端'),\n    ('blackmythwukong.exe', '🐒 黑神话：悟空'),\n    ('cyberpunk2077.exe', '🦾 赛博朋克 2077'),\n    ('league of legends.exe', '⚔️ 英雄联盟'),\n    ('cities2.exe', '🏗️ 城市：天际线 2'),\n    ('slaythespire2.exe', '🃏 杀戮尖塔 2'),\n    ('qq.exe', '🐧 QQ 电脑版'),\n    ('bilibili.exe', '📺 哔哩哔哩')\n)\nSELECT * FROM (\nSELECT COALESCE(pm.alias_name, '⚙️ ' || process_name) AS \"进程\", executable_path AS \"程序路径\",\n  ROUND((sum(proc_cpu_usage_sum) / NULLIF(sum(proc_cpu_usage_count),0))::numeric,2) AS \"平均 CPU (%)\", ROUND(max(proc_cpu_usage_max)::numeric,2) AS \"峰值 CPU (%)\", ROUND((sum(proc_gpu_usage_sum) / NULLIF(sum(proc_gpu_usage_count),0))::numeric,2) AS \"平均 GPU (%)\", ROUND((sum(proc_ram_mb_sum) / NULLIF(sum(proc_ram_mb_count),0))::numeric,0) AS \"平均内存 (MB)\", ROUND(max(proc_ram_mb_max)::numeric,0) AS \"峰值内存 (MB)\", sum(proc_vram_used_gb_sum) / NULLIF(sum(proc_vram_used_gb_count),0) AS \"平均显存 (GB)\", sum(proc_vram_used_gb_count)::bigint AS \"专用显存非空记录数\", sum(sample_count)::bigint AS \"采样点数\"\nFROM public.activity_app_stats($__timeFrom()::timestamptz, $__timeTo()::timestamptz, CASE WHEN $__timeTo()::timestamptz - $__timeFrom()::timestamptz >= interval '30 days' THEN 86400 ELSE 3600 END)\nLEFT JOIN process_map pm ON LOWER(process_name)=pm.proc_name\nGROUP BY process_name, executable_path, pm.alias_name\nHAVING sum(sample_count) >= 3\n\n) totals ORDER BY \"平均 CPU (%)\" + COALESCE(\"平均 GPU (%)\", 0) + \"平均内存 (MB)\"/1024.0 DESC NULLS LAST LIMIT 25;"
                     },
                     "version": "v0"
                   },
@@ -54,7 +54,22 @@
               }
             ],
             "queryOptions": {},
-            "transformations": []
+            "transformations": [
+              {
+                "group": "organize",
+                "kind": "Transformation",
+                "spec": {
+                  "options": {
+                    "excludeByName": {
+                      "专用显存非空记录数": true
+                    },
+                    "includeByName": {},
+                    "indexByName": {},
+                    "renameByName": {}
+                  }
+                }
+              }
+            ]
           }
         },
         "description": "最近60天保留逐进程明细（周边界可多留不足一周）；更早资源统计来自长期小时/北京时间日汇总，旧边界不足一小时按整小时统计。NULL表示缺测。 应用均值按每个有效进程样本加权；峰值是单进程样本峰值，不是多个PID合计峰值。整机曲线先逐采样时刻合计，再计算桶内均值。累计量沿既有速率×3.1秒估算，网络按连接占比分摊。IP和亲和性仅有近期明细。",
