@@ -919,6 +919,7 @@ async def _run_collector():
                         tracker,
                         lambda pid: psutil.Process(pid).name(),
                     )
+                    hardware_worker.dpc_checker.sample_started = time.monotonic()
                     sample_timestamp = datetime.datetime.now(datetime.timezone.utc)
                     hw_data = hardware_worker.collect_hardware_snapshot(fg_app_name, hardware_pid)
                     wall_anchor, detected_after_hardware = _observe_sleep_resume(
@@ -1020,6 +1021,7 @@ async def _run_collector():
     except asyncio.CancelledError:
         print("[主控] 捕获终止信号，停机...")
     finally:
+        hardware_worker.dpc_checker.sample_started = None
         await _cancel_and_reap_activity_task(activity_task)
         await _cancel_and_reap_maintenance_task(maintenance_task)
         foreground.cancel()

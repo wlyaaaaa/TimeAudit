@@ -9,6 +9,7 @@ import datetime
 import asyncio
 import subprocess
 import threading
+import sys
 import logging
 import re
 import math
@@ -73,6 +74,25 @@ class DpcLatencyChecker:
         self.max_jitter_us = 0.0
         self.stop_event = threading.Event()
         self.thread = None
+        self.sample_started = None
+        self.reported_sample = None
+
+    def _report_stalled_sample(self):
+        started = self.sample_started
+        if started is None or started == self.reported_sample:
+            return
+        elapsed = time.monotonic() - started
+        if elapsed <= 5:
+            return
+        frame = sys._current_frames().get(threading.main_thread().ident)
+        locations = []
+        while frame and len(locations) < 4:
+            locations.append(f"{frame.f_code.co_name}:{frame.f_lineno}")
+            frame = frame.f_back
+        if locations and self.sample_started == started:
+            self.reported_sample = started
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            print(f"[{now}] hardware_gap elapsed={elapsed:.3f}s main={' <- '.join(locations)}")
 
     def start(self):
         def loop():
@@ -105,6 +125,8 @@ class DpcLatencyChecker:
 
                 if t1 - last_reset >= 1.0:
                     self.max_jitter_us = jitter_us
+                    if t1 - last_reset < 2.0:  # Skip the first tick after a suspended observer.
+                        self._report_stalled_sample()
                     last_reset = t1
             winmm.timeEndPeriod(1)
 

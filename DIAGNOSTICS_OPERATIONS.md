@@ -109,6 +109,12 @@ waiting in memory can be lost if the process is forcibly stopped. A database
 step that hangs, including transaction cleanup, triggers a reconnect after 15
 seconds.
 
+While hardware sampling is active, the existing jitter thread checks once a
+second for a sample interval over five seconds. At most one `hardware_gap` line
+per interval in `telemetry.log` gives UTC, seconds since the last sample began,
+and up to four main thread functions and line numbers, innermost first.
+This snapshot cannot time individual calls. A paused observer can miss a gap.
+
 The collector uses Normal Windows priority for scanning processes, writing
 the pending queue, and publishing to the database. Only the synchronous live
 sample and the sensor reader threads for PDH, LibreHardwareMonitor, and ping
