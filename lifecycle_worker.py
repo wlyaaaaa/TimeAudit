@@ -13,6 +13,7 @@ import os
 import stat
 import ctypes
 from collections import deque
+from itertools import islice
 from ctypes import wintypes
 
 user32 = ctypes.windll.user32
@@ -101,6 +102,7 @@ SIGNATURE_CACHE = {}
 MAX_SIGNATURE_CACHE_SIZE = 5000
 LIFECYCLE_PROGRESS_TIMEOUT_SEC = 60.0
 EVENT_WRITE_TIMEOUT_SEC = 15.0
+EVENT_BATCH_SIZE = 128
 CONNECTION_TIMEOUT_SEC = 5.0
 INSERT_LIFECYCLE_EVENT = """
     INSERT INTO public.fact_process_lifecycle_events
@@ -453,24 +455,26 @@ class ProcessLifecycleWorker:
             self.harvest_cache.setdefault(instance_key, metadata)
         return p_key
 
-    async def _resolve_metadata_to_db(self, conn, os_pid, metadata):
-        query = """
-            INSERT INTO public.dim_process_registry 
-            (process_name, executable_path, parent_process, command_line, service_name, is_elevated, signature_status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (
-                process_name, md5(executable_path), COALESCE(parent_process, ''::character varying), 
-                md5(COALESCE(command_line, ''::text)), COALESCE(service_name, ''::character varying), 
-                is_elevated, signature_status
-            )
-            DO UPDATE SET process_name = EXCLUDED.process_name
-            RETURNING process_key;
-        """
-        p_key = await conn.fetchval(
-            query, metadata["name"], metadata["exe"], metadata["parent_name"], metadata["cmdline"],
-            metadata["service_name"], metadata["is_elevated"], metadata["signature_status"]
+    _REGISTER_PROCESS = """
+        INSERT INTO public.dim_process_registry
+        (process_name, executable_path, parent_process, command_line, service_name, is_elevated, signature_status)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+        ON CONFLICT (
+            process_name, md5(executable_path), COALESCE(parent_process, ''::character varying),
+            md5(COALESCE(command_line, ''::text)), COALESCE(service_name, ''::character varying),
+            is_elevated, signature_status
         )
-        return p_key
+        DO UPDATE SET process_name = EXCLUDED.process_name
+        RETURNING process_key;
+    """
+
+    @staticmethod
+    def _identity_args(metadata):
+        return (metadata["name"], metadata["exe"], metadata["parent_name"], metadata["cmdline"],
+                metadata["service_name"], metadata["is_elevated"], metadata["signature_status"])
+
+    async def _resolve_metadata_to_db(self, conn, os_pid, metadata):
+        return await conn.fetchval(self._REGISTER_PROCESS, *self._identity_args(metadata))
 
     def start_kernel_listener(self, pool):
         self.pool = pool  
@@ -642,7 +646,7 @@ class ProcessLifecycleWorker:
             self._replay.extend(self._live)
         self._live.clear()
 
-    async def _next_event(self):
+    async def _next_batch(self):
         if self.pending is not None and self.pending.pending:
             if not self._replay:
                 _, _, rows = self.pending.first()
@@ -650,40 +654,45 @@ class ProcessLifecycleWorker:
                     row["timestamp"] = datetime.datetime.fromisoformat(row["timestamp"])
                     row["instance_key"] = tuple(row["instance_key"])
                 self._replay.extend(rows)
-            return self._replay[0]
+            return list(islice(self._replay, EVENT_BATCH_SIZE))
+
         if not self._live:
             self._live.append(await self.event_queue.get())
-        return self._live[0]
+        # Drain only what is ready. A single event never waits for a batch.
+        while len(self._live) < EVENT_BATCH_SIZE and not self.event_queue.empty():
+            self._live.append(self.event_queue.get_nowait())
+        return list(islice(self._live, EVENT_BATCH_SIZE))
 
-    def _acknowledge_event(self):
-        if self._replay:
-            restored = self._restored_batches > 0
-            if len(self._replay) == 1:
-                self.pending.acknowledge()
-                if restored:
-                    self._restored_batches -= 1
-            self._replay.popleft()
+    def _acknowledge_batch(self, count):
+        # The one-second tick may have moved an in-flight batch onto disk.
+        queue = self._replay or self._live
+        restored = self._restored_batches > 0
+        if self._replay and len(queue) == count:
+            self.pending.acknowledge()
             if restored:
-                return
-        else:
-            self._live.popleft()
-        self.event_queue.task_done()
+                self._restored_batches -= 1
+        for _ in range(count):
+            queue.popleft()
+            if not restored:
+                self.event_queue.task_done()
 
     async def _database_writer_loop(self):
         while True:
-            event = None
+            batch = None
             write_failed = False
+            committed = False
             while True:
                 try:
-                    if event is None:
-                        event = await self._next_event()
+                    if batch is None:
+                        batch = await self._next_batch()
                         self.write_started_at = time.monotonic()
-                    while self.pool is None:
-                        await asyncio.sleep(1.0)
-                    # Retry the same event on the current pool after a connection change.
-                    async with asyncio.timeout(EVENT_WRITE_TIMEOUT_SEC):
-                        await self._process_queued_event(self.pool, event)
-                    self._acknowledge_event()
+                    if not committed:
+                        while self.pool is None:
+                            await asyncio.sleep(1.0)
+                        async with asyncio.timeout(EVENT_WRITE_TIMEOUT_SEC):
+                            await self._process_batch(self.pool, batch)
+                        committed = True
+                    self._acknowledge_batch(len(batch))
                     break
                 except Exception as err:
                     if self.write_started_at is None:
@@ -695,84 +704,97 @@ class ProcessLifecycleWorker:
             self.write_started_at = None
 
     async def _process_queued_event(self, pool, event):
+        await self._process_batch(pool, [event])
+
+    # A saved EXIT can outlive its START file or a bootstrap registration.
+    # One scalar result per input preserves the position of misses in fetchmany.
+    _LOOKUP_SAVED_EXIT = """
+        SELECT COALESCE(
+            (SELECT process_key FROM public.fact_process_lifecycle_events
+             WHERE event_timestamp=$1 AND os_pid=$2 AND event_type='START' LIMIT 1),
+            (SELECT process_key FROM public.fact_process_lifecycle_events
+             WHERE event_timestamp=$3 AND os_pid=$2 AND event_type='EXIT' LIMIT 1))
+    """
+
+    @staticmethod
+    async def _fetch_keys(conn, query, args):
+        if len(args) == 1:
+            return [await conn.fetchval(query, *args[0])]
+        if not args:
+            return []
+        return [row[0] for row in await conn.fetchmany(query, args)]
+
+    async def _process_batch(self, pool, batch):
         # asyncpg also uses the acquire timeout for the shielded connection release.
         async with pool.acquire(timeout=CONNECTION_TIMEOUT_SEC) as conn:
-            if event["type"] == "START":
-                os_pid = event["os_pid"]
-                instance_key = self._resolve_event_instance_key(event)
-                
-                # 【修复】：兼容测试套件或脱机模拟中直接投递不带 metadata 结构的 START 测试事件的场景
-                metadata = event.get("metadata")
-                if not metadata:
-                    name = event.get("name", "Unknown")
-                    exe = event.get("exe") or unknown_executable_path(name)
-                    metadata = await asyncio.to_thread(self.harvest_live_pid_metadata_sync, os_pid, name, exe,
-                                                       create_time=event.get("create_time"))
-                    event["metadata"] = metadata
-                
-                if not metadata:
-                    raise RuntimeError("lifecycle_metadata_unavailable")
-                
-                p_key = event.get("_resolved_process_key") or await self._resolve_metadata_to_db(conn, os_pid, metadata)
-                if not p_key:
-                    raise RuntimeError("lifecycle_process_key_unavailable")
-                event["_resolved_process_key"] = p_key
-                await conn.execute(INSERT_LIFECYCLE_EVENT, event["timestamp"], p_key, os_pid, "START", None, None)
-                self.shared_pid_key_map[instance_key] = p_key
-                self.harvest_cache[instance_key] = metadata
-                print(f"[{datetime.datetime.now().strftime('%X')} 👶 迎接新生] 捕获进程创建 -> PID: {os_pid} | {metadata['name']}")
-            
-            elif event["type"] == "EXIT":
-                os_pid = event["os_pid"]
-                instance_key = self._resolve_event_instance_key(event)
+            lookups = {
+                i: (datetime.datetime.fromtimestamp(e["create_time"], datetime.timezone.utc),
+                    e["os_pid"], e["timestamp"])
+                for i, e in enumerate(batch) if "_registered_key" in e and e.get("create_time")
+                and not e.get("_resolved_process_key")
+            }
+            saved = await self._fetch_keys(conn, self._LOOKUP_SAVED_EXIT, list(lookups.values()))
+            saved_keys = dict(zip(lookups, saved, strict=True))
+            starts, registrations, identities = {}, {}, []
+            for i, event in enumerate(batch):
+                key = self._resolve_event_instance_key(event)
                 p_key = event.get("_resolved_process_key")
-                if not p_key and "_registered_key" in event and event.get("create_time"):
-                    # An earlier START batch may already be gone, and a second
-                    # bootstrap may have seen different metadata for this PID.
-                    born = datetime.datetime.fromtimestamp(event["create_time"], datetime.timezone.utc)
-                    p_key = await conn.fetchval(
-                        "SELECT process_key FROM public.fact_process_lifecycle_events "
-                        "WHERE event_timestamp=$1 AND os_pid=$2 AND event_type='START'",
-                        born, os_pid,
-                    )
-                    if not p_key and not event["_registered_key"]:
-                        # Processes already alive on first scan have no START.
-                        # A late registration may have supplied a key since the
-                        # batch was saved and its EXIT may already be committed.
-                        p_key = await conn.fetchval(
-                            "SELECT process_key FROM public.fact_process_lifecycle_events "
-                            "WHERE event_timestamp=$1 AND os_pid=$2 AND event_type='EXIT'",
-                            event["timestamp"], os_pid,
+                if event["type"] == "START":
+                    metadata = event.get("metadata")
+                    if not metadata:
+                        name = event.get("name", "Unknown")
+                        metadata = await asyncio.to_thread(
+                            self.harvest_live_pid_metadata_sync, event["os_pid"], name,
+                            event.get("exe") or unknown_executable_path(name),
+                            create_time=event.get("create_time"),
                         )
-                p_key = p_key or event.get("_registered_key") or self.shared_pid_key_map.get(instance_key)
-                metadata = event.get("metadata") or self.harvest_cache.get(instance_key)
-                
-                if not metadata:
-                    metadata = {
-                        "name": "Unknown_Exited_Process",
-                        "exe": unknown_executable_path("Unknown.exe"),
-                        "parent_name": None,
-                        "cmdline": "",
-                        "service_name": None,
-                        "is_elevated": -1,
-                        "signature_status": -1
-                    }
-                
-                if not p_key:
-                    p_key = await self._resolve_metadata_to_db(conn, os_pid, metadata)
+                        event["metadata"] = metadata
+                    if not metadata:
+                        raise RuntimeError("lifecycle_metadata_unavailable")
+                    identity = p_key or self._identity_args(metadata)
+                    starts[key] = identity
+                else:
+                    identity = (starts.get(key) or p_key or saved_keys.get(i) or event.get("_registered_key")
+                                or self.shared_pid_key_map.get(key))
+                    if not identity:
+                        meta = event.get("metadata") or self.harvest_cache.get(key)
+                        identity = self._identity_args(meta) if meta else (
+                            "Unknown_Exited_Process", unknown_executable_path("Unknown.exe"),
+                            None, "", None, -1, -1,
+                        )
+                # Unregistered identities use their immutable registry arguments
+                # until PostgreSQL returns the key. A matching EXIT uses it too.
+                if isinstance(identity, tuple):
+                    registrations[identity] = None
+                identities.append((key, identity))
+
+            ids = await self._fetch_keys(conn, self._REGISTER_PROCESS, list(registrations))
+            registered = dict(zip(registrations, ids, strict=True))
+            rows = []
+            for event, (_, identity) in zip(batch, identities):
+                p_key = registered.get(identity, identity)
                 if not p_key:
                     raise RuntimeError("lifecycle_process_key_unavailable")
-                # Keep the same key if the write committed but the pool could
-                # not confirm it on release, after the instance was removed.
                 event["_resolved_process_key"] = p_key
-                
-                lifetime_sec = event["lifetime_sec"]
-                exit_code_str = event["exit_code"]
-                
-                await conn.execute(INSERT_LIFECYCLE_EVENT, event["timestamp"], p_key, os_pid, "EXIT", lifetime_sec, exit_code_str)
-                self.harvest_cache.pop(instance_key, None)
-                self.shared_pid_key_map.pop(instance_key, None)
-                print(f"[{datetime.datetime.now().strftime('%X')} 💀 临终尸检] 捕获进程消亡 -> PID: {os_pid} | 寿命: {f'{lifetime_sec}秒' if lifetime_sec else '未知'} | 真实状态码: {exit_code_str}")
+                rows.append((event["timestamp"], p_key, event["os_pid"], event["type"],
+                             event.get("lifetime_sec") if event["type"] == "EXIT" else None,
+                             event.get("exit_code") if event["type"] == "EXIT" else None))
+
+            # The registry operation has already committed. executemany commits the
+            # ordered facts atomically; retries retain their exact original keys.
+            if len(rows) == 1:
+                await conn.execute(INSERT_LIFECYCLE_EVENT, *rows[0])
+            else:
+                await conn.executemany(INSERT_LIFECYCLE_EVENT, rows)
+
+        for event, (key, _) in zip(batch, identities):
+            if event["type"] == "START":
+                self.shared_pid_key_map[key] = event["_resolved_process_key"]
+                self.harvest_cache[key] = event["metadata"]
+            else:
+                self.harvest_cache.pop(key, None)
+                self.shared_pid_key_map.pop(key, None)
+        print(f"[{datetime.datetime.now():%X} 进程起止] 写入 {len(rows)} 条，末条采样时间 {rows[-1][0].isoformat()}")
 
     def terminate(self):
         self.is_running = False

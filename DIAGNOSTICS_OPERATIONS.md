@@ -215,8 +215,9 @@ ingest transaction. Process lifecycle events normally retry in memory. When
 the pool disconnects, the oldest event waits five seconds, or a saved batch
 is still pending, the collector saves unconfirmed events once per second in
 `PendingTelemetry\lifecycle`. Count these files separately from the hardware
-and activity backlog. The writer replays oldest first, deleting each batch
-only after all its events commit. Before replacing a collector, check both
+and activity backlog. The writer replays oldest first, committing up to 128
+events at a time in queue order and deleting a file only after all its events
+commit. Before replacing a collector, check both
 the actual START and EXIT timestamps and outstanding batches. A restart can
 still lose events from the last few seconds. Native foreground context tracks window changes
 from the online database lane. An unchanged window keeps its open row, which

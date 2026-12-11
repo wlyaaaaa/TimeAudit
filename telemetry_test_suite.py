@@ -435,12 +435,7 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         self.assertEqual(worker.event_queue.qsize(), 0, "数据库自愈重连后，悬挂队列未能正常完成全量消化落库。")
         
         # 🚨 验证 2：确保落库的物理时序严格遵守先进先出（FIFO）（START 必先于 EXIT 发生）
-        # 🟢 对齐 AsyncMock 在 Python 3.11 下 awaited 调用写入 await_args_list 或 call_args_list 的行为，
-        # 通过提取两者的并集列表，彻底降服由于 Mock 内部执行流读取空跑带来的时差偏离断言失败！
-        calls = mock_conn.execute.await_args_list or mock_conn.execute.call_args_list
-        # event_type("START"/"EXIT")是参数化值(位置 $4)，并不在 SQL 字面量里；旧断言在 SQL 文本中检索
-        # "START" 永远为 False。改为提取每次 execute 的第 5 个位置参数(event_type)校验落库时序。
-        executed_types = [call.args[4] for call in calls if len(call.args) > 4]
+        executed_types = [row[3] for call in mock_conn.executemany.await_args_list for row in call.args[1]]
 
         self.assertEqual(executed_types[:2], ["START", "EXIT"], "致命时序倒置：离散事件重连重组后 EXIT 在 START 前落库，将导致数仓时序错乱！")
         
