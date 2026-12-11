@@ -615,6 +615,8 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
     initial_registration = None
     last_connection_error = last_failure = None
     next_backfill_heartbeat = 0.0
+    # Capture process transitions even if the first connection is unavailable.
+    lifecycle.start_kernel_listener(None)
     try:
         while True:
             pool = None
@@ -628,10 +630,8 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                     await _await_database_step(pool, ensure_fps_capture_schema(pool))
                     await _await_database_step(pool, ensure_window_hang_probe_schema(pool))
                     await _await_database_step(pool, cleanup_orphan_context_sessions(pool))
-                    lifecycle.start_kernel_listener(pool)
                     initial_registration = asyncio.create_task(_register_initial_processes(lifecycle))
-                else:
-                    lifecycle.update_pool(pool)
+                lifecycle.update_pool(pool)
                 while True:
                     if not pending.pending:
                         if progress.get("context_sample", 0) > progress.get("context", 0):
@@ -714,7 +714,9 @@ async def _run_collector():
     tracker = WindowStateTracker()
     hardware_worker = HardwareTelemetryWorker()
     activity_worker = ProcessActivityWorker()
-    lifecycle_worker = ProcessLifecycleWorker(global_pid_key_map)
+    lifecycle_worker = ProcessLifecycleWorker(
+        global_pid_key_map, PendingTelemetry(pending_telemetry.root / "lifecycle"),
+    )
     try:
         live_metrics = LiveMetrics()
     except OSError as exc:
@@ -966,6 +968,7 @@ async def _run_collector():
                     ACTIVITY_HEALTH_INITIAL_GRACE_SEC,
                     ACTIVITY_HEALTH_MAX_AGE_SEC,
                 )
+                lifecycle_worker.protect_backlog(health_now)
                 lifecycle_issue = lifecycle_worker.health_issue(health_now)
                 if health_now >= lifecycle_report_due_at or lifecycle_issue != lifecycle_last_reported_issue:
                     if write_lifecycle_health(lifecycle_issue):

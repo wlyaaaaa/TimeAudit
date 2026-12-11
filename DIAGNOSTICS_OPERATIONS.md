@@ -56,7 +56,8 @@ progress or with an uncommitted event, the lifecycle check degrades and the main
 heartbeat stops renewing. The existing watchdog can then recover the exact
 collector after its normal grace and PostgreSQL readiness checks. The separate
 `log/lifecycle_health.json` receipt expires if the collector stops reporting.
-Missing lifecycle events cannot be reconstructed by recovery.
+Recovery replays saved lifecycle batches. Events never sampled or lost before
+the next spill cannot be reconstructed from the collector.
 
 The existing watchdog also restores the Docker dependencies before checking
 collectors. If Docker Desktop has exited, it invokes the existing registered
@@ -210,8 +211,14 @@ after the rollout once the cache is warm.
 
 Hardware including available FPS, and process snapshots are retried from
 `PendingTelemetry`. AHK activity survives in local CSV segments until a successful
-ingest transaction. Process lifecycle events can retry in memory while the
-Windows collector stays up. Native foreground context tracks window changes
+ingest transaction. Process lifecycle events normally retry in memory. When
+the pool disconnects, the oldest event waits five seconds, or a saved batch
+is still pending, the collector saves unconfirmed events once per second in
+`PendingTelemetry\lifecycle`. Count these files separately from the hardware
+and activity backlog. The writer replays oldest first, deleting each batch
+only after all its events commit. Before replacing a collector, check both
+the actual START and EXIT timestamps and outstanding batches. A restart can
+still lose events from the last few seconds. Native foreground context tracks window changes
 from the online database lane. An unchanged window keeps its open row, which
 can cover the interruption after the next recorded switch closes it. A switch
 during the database interruption can lose exact native context, while AHK's
