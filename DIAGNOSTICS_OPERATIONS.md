@@ -136,6 +136,14 @@ original timestamp and use existing fact keys. A separate, short-lived receipt
 lets the watchdog recognize an active backfill while the ordinary database
 heartbeat still reflects fresh database writes.
 
+After the 45-second wait and successful SELECT 1, the watchdog rechecks
+the ordinary heartbeat. If still stale, a fresh, healthy lifecycle receipt
+allows deferral for backfill that started during the wait. With an open
+write failure from this collector, the same lifecycle check and new local
+hardware and activity samples also defer replacement. Both must be sampled
+during the wait or query and meet their usual 15- and 30-second age limits.
+Local capture leaves the database health warning in place.
+
 Docker readiness uses `version --format {{.Server.Version}}`. `docker info`
 enumerates every CLI plugin even with a server-only format; slow plugin metadata
 must not be reported as a Docker API timeout or block dependency recovery.

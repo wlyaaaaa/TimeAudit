@@ -37,7 +37,7 @@ class _Pool:
     def __init__(self, connection):
         self.connection = connection
 
-    def acquire(self):
+    def acquire(self, *, timeout=None):
         return _AsyncContext(self.connection)
 
 
