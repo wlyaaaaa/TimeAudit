@@ -936,8 +936,8 @@ async def _run_collector():
                     hardware_worker.stamp_sample(hw_data)
                     pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
-                        scheduled_wall = activity_wall_offset + next_activity_deadline
-                        hang_slot = round(scheduled_wall / ACTIVITY_INTERVAL_SEC) * ACTIVITY_INTERVAL_SEC
+                        # After a pause the due deadline can still belong to a missed slot.
+                        hang_slot = sample_timestamp.timestamp() // ACTIVITY_INTERVAL_SEC * ACTIVITY_INTERVAL_SEC
                         activity_task = _start_activity_task_if_due(
                             activity_task,
                             activity_due,
