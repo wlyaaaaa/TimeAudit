@@ -99,6 +99,8 @@ SIGNATURE_LOCK = threading.Lock()
 SIGNATURE_CACHE = {}
 MAX_SIGNATURE_CACHE_SIZE = 5000
 LIFECYCLE_PROGRESS_TIMEOUT_SEC = 60.0
+EVENT_WRITE_TIMEOUT_SEC = 15.0
+CONNECTION_TIMEOUT_SEC = 5.0
 INSERT_LIFECYCLE_EVENT = """
     INSERT INTO public.fact_process_lifecycle_events
     (event_timestamp, process_key, os_pid, event_type, process_lifetime, exit_code)
@@ -601,7 +603,9 @@ class ProcessLifecycleWorker:
                 try:
                     while self.pool is None:
                         await asyncio.sleep(1.0)
-                    await self._process_queued_event(self.pool, event)
+                    # Retry the same event on the current pool after a connection change.
+                    async with asyncio.timeout(EVENT_WRITE_TIMEOUT_SEC):
+                        await self._process_queued_event(self.pool, event)
                     break
                 except Exception as err:
                     if not write_failed:
@@ -612,7 +616,8 @@ class ProcessLifecycleWorker:
             self.write_started_at = None
 
     async def _process_queued_event(self, pool, event):
-        async with pool.acquire() as conn:
+        # asyncpg also uses the acquire timeout for the shielded connection release.
+        async with pool.acquire(timeout=CONNECTION_TIMEOUT_SEC) as conn:
             if event["type"] == "START":
                 os_pid = event["os_pid"]
                 instance_key = self._resolve_event_instance_key(event)
@@ -629,9 +634,10 @@ class ProcessLifecycleWorker:
                 if not metadata:
                     raise RuntimeError("lifecycle_metadata_unavailable")
                 
-                p_key = await self._resolve_metadata_to_db(conn, os_pid, metadata)
+                p_key = event.get("_resolved_process_key") or await self._resolve_metadata_to_db(conn, os_pid, metadata)
                 if not p_key:
                     raise RuntimeError("lifecycle_process_key_unavailable")
+                event["_resolved_process_key"] = p_key
                 await conn.execute(INSERT_LIFECYCLE_EVENT, event["timestamp"], p_key, os_pid, "START", None, None)
                 self.shared_pid_key_map[instance_key] = p_key
                 self.harvest_cache[instance_key] = metadata

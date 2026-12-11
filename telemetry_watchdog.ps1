@@ -22,6 +22,7 @@ $lhmTaskName = 'LibreHardwareMonitor'
 $lhmEndpoint = 'http://127.0.0.1:18085/data.json'
 $heartbeat = 'E:\Projects\Tools\TimeAudit\log\telemetry_heartbeat'
 $backfillHeartbeat = 'E:\Projects\Tools\TimeAudit\log\telemetry_backfill_heartbeat'
+$pendingTelemetry = 'E:\Data\TimeAudit\PendingTelemetry'
 $ahkHeartbeat = 'E:\Projects\Tools\TimeAudit\log\ahk_heartbeat'
 $ingesterHeartbeat = 'E:\Projects\Tools\TimeAudit\log\ingester_heartbeat.json'
 $docker = 'C:\Program Files\Docker\Docker\resources\bin\docker.exe'
@@ -77,6 +78,43 @@ function Test-HeartbeatFresh($path, $maxAgeSeconds) {
     if (-not $item) { return $false }
     $ageSeconds = ((Get-Date).ToUniversalTime() - $item.LastWriteTimeUtc).TotalSeconds
     return ($ageSeconds -le $maxAgeSeconds)
+}
+
+function Test-LifecycleHealthy {
+    $receipt = Join-Path $PSScriptRoot 'log\lifecycle_health.json'
+    if (-not (Test-HeartbeatFresh $receipt 30)) { return $false }
+    $health = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+    return ($health.schema -eq 'timeaudit.lifecycle-health.v1' -and $health.state -eq 'healthy')
+}
+
+function Test-LocalCaptureDuringWriteFailure($process, $since) {
+    # Identical retries do not refresh the error. Only accept this collector's open failure.
+    $failure = Get-Item -LiteralPath (Join-Path $PSScriptRoot 'log\telemetry_failure_lane3.json') -ErrorAction SilentlyContinue
+    if (-not $failure -or -not $process.CreationDate -or $failure.LastWriteTimeUtc -lt ([datetime]$process.CreationDate).ToUniversalTime()) { return $false }
+    if ((Get-Content -LiteralPath $failure.FullName -Raw | ConvertFrom-Json).state -ne 'error') { return $false }
+
+    # PendingTelemetry names carry UTC sample time. Read only the kind, never the rows.
+    $now = (Get-Date).ToUniversalTime()
+    $hardware = $activity = $false
+    $prefix = [byte[]]::new(11)
+    foreach ($minute in $now, $now.AddMinutes(-1)) {
+        $pattern = $minute.ToString('yyyyMMddTHHmm') + '*-*.json'
+        foreach ($path in [IO.Directory]::EnumerateFiles($pendingTelemetry, $pattern)) {
+            if ([IO.Path]::GetFileName($path) -notmatch '^(\d{8}T\d{12})-') { continue }
+            $stamp = [datetime]::ParseExact($Matches[1], 'yyyyMMddTHHmmssffffff', $null)
+            $age = ($now - $stamp).TotalSeconds
+            if ($stamp -le $since -or $age -lt 0 -or $age -gt 30) { continue }
+            try {
+                $file = [IO.File]::Open($path, 'Open', 'Read', 'ReadWrite, Delete')
+                try { if ($file.Read($prefix, 0, 11) -ne 11) { continue } } finally { $file.Dispose() }
+            } catch [IO.IOException] { continue } # A successful commit removes its file.
+            $kind = [Text.Encoding]::ASCII.GetString($prefix)
+            if ($kind -eq '["hardware"' -and $age -le 15) { $hardware = $true }
+            if ($kind -eq '["activity"') { $activity = $true }
+            if ($hardware -and $activity) { return $true }
+        }
+    }
+    return $false
 }
 
 function Test-AutoStartWithinGrace {
@@ -567,15 +605,24 @@ if (-not $mainProc) {
         Log ("main.py heartbeat stale but live process is within its {0}s startup grace - defer" -f $mainStartupHeartbeatGraceSeconds)
     } else {
         Log ("main.py heartbeat stale - waiting {0}s for startup/resume recovery" -f $heartbeatGraceSeconds)
+        $graceStarted = (Get-Date).ToUniversalTime()
         Start-Sleep -Seconds $heartbeatGraceSeconds
         $mainProc = Find-MainProc
         if (-not $mainProc) {
             Restart-Main 'stopped during heartbeat grace period'
         } elseif (-not (Test-HeartbeatFresh $heartbeat $heartbeatMaxAgeSeconds)) {
-            if (Test-DatabaseQuery) {
-                Restart-Main 'heartbeat stale after grace period'
-            } else {
+            if (-not (Test-DatabaseQuery)) {
                 Log ("main.py heartbeat remains stale but PostgreSQL endpoint {0}:{1} is unavailable - defer restart" -f $dbHost, $dbHostPort)
+            } elseif (Test-HeartbeatFresh $heartbeat $heartbeatMaxAgeSeconds) {
+                Log 'main.py heartbeat recovered during database check'
+            } elseif (-not (Test-LifecycleHealthy)) {
+                Restart-Main 'heartbeat stale and lifecycle unhealthy after grace period'
+            } elseif (Test-HeartbeatFresh $backfillHeartbeat $heartbeatMaxAgeSeconds) {
+                Log 'The collector started committing historical samples - defer main.py restart'
+            } elseif (Test-LocalCaptureDuringWriteFailure $mainProc $graceStarted) {
+                Log 'main.py database writes failing, new hardware and activity samples pending locally - defer restart'
+            } else {
+                Restart-Main 'heartbeat stale after grace period'
             }
         }
     }

@@ -31,7 +31,7 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 - `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。前台切换按原采样时刻先写现有 `PendingTelemetry`，数据库恢复后顺序补写，数据库提交成功才清除本机副本。
 - `activity_worker.py`：同一系统快照里的进程身份及 CPU、磁盘、I/O 等差分，写 `fact_process_activity` 和 `dim_process_registry`。进程网络流量按连接数占比近似分摊，不是精确流量计。
 - `hardware_worker.py`：整机硬件与帧率，写 `fact_system_hardware`。NVML 无效数据不截成正常值；使用有效 LHM 回退，否则存 NULL，历史异常保留。
-- `lifecycle_worker.py`：按 Windows 进程创建时刻记录 START，从同轮系统快照取父进程，在进程存在时保留绑定同一实例的句柄。原路径或签名取不到时保留未知，签名缓存随文件更换失效。EXIT 未从句柄读到退出码时写 NULL。结果写 `fact_process_lifecycle_events` 和 `dim_process_registry`。
+- `lifecycle_worker.py`：按 Windows 进程创建时刻记录 START，从同轮系统快照取父进程，在进程存在时保留绑定同一实例的句柄。原路径或签名取不到时保留未知，签名缓存随文件更换失效。EXIT 未从句柄读到退出码时写 NULL。结果写 `fact_process_lifecycle_events` 和 `dim_process_registry`。进程起止事件按顺序在内存中等写入。单次写入限 15 秒，取连接和归还连接各限 5 秒。超时后 2 秒用当前连接池重试原事件，复用已解析的进程键，成功后才移出队列。该队列不随主程序退出保存。
 
 ### 实况读取和水位
 
