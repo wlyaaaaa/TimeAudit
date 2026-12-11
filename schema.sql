@@ -95,10 +95,10 @@ CREATE INDEX IF NOT EXISTS idx_activity_is_not_responding
 CREATE INDEX IF NOT EXISTS idx_activity_proc_key_ts
     ON public.fact_process_activity (process_key, "timestamp");
 
--- 覆盖索引(含网络字段+局部条件)：安全审计「网络流量大户/远端IP」面板只读索引不回表，且只索引有网络活动的行。
+-- 只覆盖网络数值。远端地址串长度不定，保留在表中，避免超过 B-tree 单个索引项的长度限制。
 CREATE INDEX IF NOT EXISTS idx_process_activity_network_covering
     ON public.fact_process_activity ("timestamp", process_key, os_pid)
-    INCLUDE (proc_network_send_kb, proc_network_recv_kb, proc_active_connections, proc_remote_ip_port)
+    INCLUDE (proc_network_send_kb, proc_network_recv_kb, proc_active_connections)
     WHERE (proc_network_send_kb > 0 OR proc_network_recv_kb > 0 OR proc_active_connections > 0);
 
 -- 局部索引：仅索引有远端连接的行，加速「静默外联/高危端口」审计，避免全量明细扫描。
