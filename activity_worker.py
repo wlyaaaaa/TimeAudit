@@ -815,7 +815,8 @@ class ProcessActivityWorker:
             if not is_dead and cpu_raw <= 0.1 and r_rate_mb <= 0.01 and w_rate_mb <= 0.01 and other_rate_kb <= 0.5:
                 continue
 
-            p_key = self.pid_key_cache.get(cache_key)
+            registered = self.pid_key_cache.get(cache_key)
+            p_key = registered[0] if registered else None
             
             exe_path = None
             cmdline_str = ""
@@ -929,18 +930,25 @@ class ProcessActivityWorker:
         if hang_probe is not None:
             active_processes = active_processes[:-1]
 
-        uncached_procs = []
-        for proc in active_processes:
-            if proc.get("process_key") is None:
-                uncached_procs.append(proc)
-        
         async with pool.acquire() as conn:
-            if uncached_procs:
-                for p in uncached_procs:
-                    p_key = await self.get_or_register_cached(conn, p)
-                    if p_key:
-                        p["process_key"] = p_key
-                        self.pid_key_cache[(p["os_pid"], p["create_time"])] = p_key
+            # Queued samples predate registration. Reuse only the same instance
+            # and recorded identity, never a later observation of that PID.
+            for p in active_processes:
+                if p.get("process_key") is not None:
+                    continue
+                instance = (p["os_pid"], p["create_time"])
+                identity = (p["name"], p["exe"], p["parent_name"], p["cmdline"],
+                            p["service_name"], p.get("is_elevated"))
+                cached = self.pid_key_cache.get(instance)
+                if (cached and (instance[0] or 0) > 0 and 0 < (instance[1] or 0) <= now.timestamp()
+                        and p.get("is_elevated") in (0, 1)
+                        and cached[1] <= now and cached[2] == identity):
+                    p["process_key"] = cached[0]
+                    continue
+                p_key = await self.get_or_register_cached(conn, p)
+                if p_key:
+                    p["process_key"] = p_key
+                    self.pid_key_cache[instance] = (p_key, now, identity)
 
             query = """
                 INSERT INTO public.fact_process_activity 
