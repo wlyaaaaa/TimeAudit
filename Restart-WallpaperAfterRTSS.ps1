@@ -8,30 +8,37 @@ if ($session -eq 0) { throw 'Wallpaper restart requires an interactive session.'
 $wallpaper = Get-Item -LiteralPath $WallpaperPath
 $loaderQuery = "Name='RTSSHooksLoader64.exe' AND SessionId=$session"
 
-if (-not (Get-CimInstance Win32_Process -Filter $loaderQuery)) {
-    $eventName = 'RTSSHooksLoaderStarted'
-    $query = "SELECT * FROM Win32_ProcessStartTrace WHERE ProcessName='RTSSHooksLoader64.exe' AND SessionID=$session"
-    Register-CimIndicationEvent -Query $query -SourceIdentifier $eventName | Out-Null
+# The loader may appear several minutes before the server initializes its mapping.
+$wait = [Diagnostics.Stopwatch]::StartNew()
+while ($wait.Elapsed.TotalMinutes -lt 7) {
+    Start-Sleep -Seconds 2
     try {
-        # Subscribe first so a loader starting during discovery is also observed.
-        if (-not (Get-CimInstance Win32_Process -Filter $loaderQuery) -and
-            -not (Wait-Event -SourceIdentifier $eventName -Timeout 90)) {
-            throw 'RTSS 64-bit hook loader did not start in this session.'
+        $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('RTSSSharedMemoryV2', [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
+    } catch [IO.FileNotFoundException] { continue }
+    $view = $null
+    try {
+        $view = $map.CreateViewAccessor(0, 0, [IO.MemoryMappedFiles.MemoryMappedFileAccess]::Read)
+        $size, $offset, $count = $view.ReadUInt32(8), $view.ReadUInt32(12), $view.ReadUInt32(16)
+        if ($view.ReadUInt32(0) -ne 0x52545353 -or $view.ReadUInt32(4) -lt 0x20005 -or
+            $size -lt 284 -or $size -gt 65536 -or $count -lt 1 -or $count -gt 4096 -or
+            $offset -lt 72 -or $offset -gt 64MB -or $offset + $size * $count -gt $view.Capacity) { continue }
+        $rtss = Get-Process -Name RTSS -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
+        if (-not (Get-CimInstance Win32_Process -Filter $loaderQuery | Where-Object { $_.ParentProcessId -in $rtss.Id })) { continue }
+        $renderer = @(Get-Process -Name $wallpaper.BaseName -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $session -and $_.Path -eq $wallpaper.FullName })
+        if ($renderer.Count -eq 0) { continue }
+        if ($renderer.Count -gt 1) { throw 'Expected one running Wallpaper Engine renderer in this session.' }
+        # An attached renderer may be paused. Do not require a fresh frame to leave it alone.
+        for ($i = 0; $i -lt $count; $i++) {
+            if ($view.ReadUInt32($offset + $size * $i) -eq $renderer[0].Id) { return }
         }
+        break
     } finally {
-        Unregister-Event -SourceIdentifier $eventName
-        Remove-Event -SourceIdentifier $eventName -ErrorAction SilentlyContinue
+        if ($view) { $view.Dispose() }
+        $map.Dispose()
     }
 }
-Start-Sleep -Seconds 3
-$rtss = Get-Process -Name RTSS -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
-if (-not (Get-CimInstance Win32_Process -Filter $loaderQuery | Where-Object { $_.ParentProcessId -in $rtss.Id })) {
-    throw 'RTSS and its 64-bit hook loader are not running together in this session.'
-}
-
-$renderer = @(Get-Process -Name $wallpaper.BaseName -ErrorAction SilentlyContinue |
-    Where-Object { $_.SessionId -eq $session -and $_.Path -eq $wallpaper.FullName })
-if ($renderer.Count -ne 1) { throw 'Expected one running Wallpaper Engine renderer in this session.' }
+if ($wait.Elapsed.TotalMinutes -ge 7) { throw 'RTSS or renderer not ready within seven minutes. Wallpaper left untouched.' }
 
 # Explorer launches the renderer with the desktop user's normal privileges.
 $desktopHandle = 0

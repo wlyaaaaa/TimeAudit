@@ -238,11 +238,11 @@ Windows 重启后，主采集器可能已经恢复入库，RTSS 共享内存却�
 
 确认壁纸暂停且前台无画面更新的时段没有帧可测。发现壁纸仍有 GPU 活动而没有挂钩时，检查 RTSS 共享内存的壁纸条目，并将这段列为疑似漏采。无法确定有没有出帧的时段保留未知；重启主采集器不能补回已缺的帧。
 
-保留 Wallpaper Engine 的高优先级服务和播放设置。主机的 `TimeAudit_WallpaperAfterRTSS` 任务在本人登录约一分钟后运行，沿用隐藏启动器跳过 AI 子会话。RTSS 的登录任务持续运行，因此单独使用同一登录触发。若同会话的 64 位加载器尚未起来，最多等一次 90 秒的 Windows 进程启动通知。加载器起来后，把既有壁纸渲染进程以 `wallpaper64.exe -silent` 重开一次，任务随即退出。桌面会短暂闪一下。
+保留 Wallpaper Engine 的高优先级服务和播放设置。主机的 `TimeAudit_WallpaperAfterRTSS` 任务在本人登录约一分钟后运行，沿用隐藏启动器跳过 AI 子会话。加载器启动可能比共享内存可读早几分钟。任务最多再等七分钟，每两秒检查同会话的 RTSS 共享内存。数据头有效、RTSS 的 64 位加载器及壁纸都在运行时，检查当前壁纸 PID。已有条目就退出，暂停时也不重开。没有条目才用 `wallpaper64.exe -silent` 重开一次，桌面可能短暂闪一下。等到超时仍未就绪就保留原壁纸，任务返回失败。
 
-执行脚本为 [Restart-WallpaperAfterRTSS.ps1](Restart-WallpaperAfterRTSS.ps1)，本机任务使用 `E:/Data/TimeAudit/Restart-WallpaperAfterRTSS.ps1` 的部署副本。重建时将脚本复制到该处，沿用登录用户、1 分钟延迟和提权交互运行条件，通过既有 `Invoke-PowerShellHidden.vbs` 启动并传入壁纸程序的绝对路径。停用时禁用该任务即可。
+执行脚本为 [Restart-WallpaperAfterRTSS.ps1](Restart-WallpaperAfterRTSS.ps1)，本机任务使用 `E:/Data/TimeAudit/Restart-WallpaperAfterRTSS.ps1` 的部署副本。重建时将脚本复制到该处，沿用登录用户、1 分钟延迟和提权交互运行条件，执行上限设为 8 分钟，通过既有 `Invoke-PowerShellHidden.vbs` 启动并传入壁纸程序的绝对路径。停用时禁用该任务即可。
 
-下次自然重启后，先查壁纸有无在 RTSS 之后换 PID、加载 `RTSSHooks64.dll` 并写入新 PID 的帧。任务失败或壁纸仍未被挂钩，电脑页「卡顿」会继续缺数。单独重启壁纸服务不会替换已经运行的壁纸进程。
+下次自然重启后，对照任务结果和进程时间线，确认原本已接上的壁纸没有被任务重开，未接上的只在 RTSS 就绪后重开一次。查运行中的壁纸是否加载 `RTSSHooks64.dll`，播放时是否写入当前 PID 的有效帧。任务成功本身不能证明已经有帧。任务失败或壁纸仍未被挂钩，电脑页「卡顿」可能继续缺数。单独重启壁纸服务不会替换已经运行的壁纸进程。
 
 ## Time-state persistence
 
