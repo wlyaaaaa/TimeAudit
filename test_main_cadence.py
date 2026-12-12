@@ -488,7 +488,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     collection_finished.set()
 
-            def record(self, kind, timestamp, rows):
+            async def record(self, kind, timestamp, rows):
                 self.write_calls += 1
 
         worker = SlowWorker()
@@ -535,7 +535,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
             def collect_active_processes(self, hang_slot):
                 return ["cross-sleep-snapshot"]
 
-            def record(self, kind, timestamp, rows):
+            async def record(self, kind, timestamp, rows):
                 self.write_calls += 1
 
         wall_times = iter((100.0, 161.0))
@@ -564,7 +564,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
             def collect_active_processes(self, hang_slot):
                 return ["snapshot"]
 
-            def record(self, kind, timestamp, rows):
+            async def record(self, kind, timestamp, rows):
                 self.written_timestamp = timestamp
 
         worker = Worker()
@@ -594,7 +594,7 @@ class ActivityLaneShutdownTest(unittest.IsolatedAsyncioTestCase):
                     raise TimeoutError("test did not release slow activity")
                 return ["snapshot"]
 
-            def record(self, kind, timestamp, rows):
+            async def record(self, kind, timestamp, rows):
                 self.write_calls += 1
 
         worker = SlowWorker()
@@ -744,7 +744,7 @@ class DatabasePoolRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(recovered.closed)
         self.assertFalse(recovered.terminated)
 
-    def test_pending_samples_survive_restart_until_acknowledged(self):
+    async def test_pending_samples_survive_restart_until_acknowledged(self):
         from telemetry_pending import PendingTelemetry
         stamp = datetime.datetime(2026, 11, 25, 13, 40, 21, tzinfo=datetime.timezone.utc)
         hardware = {"current_fps": None, "collector_instance_id": "before-restart", "collector_sample_seq": 19}
@@ -752,20 +752,20 @@ class DatabasePoolRecoveryTest(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as directory:
             pending = PendingTelemetry(directory)
             pending.allow_direct()
-            pending.record("hardware", stamp, hardware)
-            self.assertEqual(("hardware", stamp, hardware), pending.first())
+            await pending.record("hardware", stamp, hardware)
+            self.assertEqual(("hardware", stamp, hardware), await pending.first())
             self.assertFalse(list(Path(directory).iterdir()))
-            pending.defer()
-            pending.record("activity", stamp + datetime.timedelta(seconds=3), activity)
+            await pending.defer()
+            await pending.record("activity", stamp + datetime.timedelta(seconds=3), activity)
             latest = sorted(Path(directory).glob("*.json"))[-1]
             latest.rename(latest.with_suffix(".tmp"))
             (Path(directory) / "incomplete.tmp").write_text('["hardware",', encoding="utf-8")
             after_restart = PendingTelemetry(directory)
             self.assertFalse(list(Path(directory).glob("*.tmp")))
-            self.assertEqual(("hardware", stamp, hardware), after_restart.first())
-            after_restart.acknowledge()
-            self.assertEqual(("activity", stamp + datetime.timedelta(seconds=3), activity), after_restart.first())
-            after_restart.acknowledge()
+            self.assertEqual(("hardware", stamp, hardware), await after_restart.first())
+            await after_restart.acknowledge()
+            self.assertEqual(("activity", stamp + datetime.timedelta(seconds=3), activity), await after_restart.first())
+            await after_restart.acknowledge()
             self.assertFalse(PendingTelemetry(directory).pending)
 
 

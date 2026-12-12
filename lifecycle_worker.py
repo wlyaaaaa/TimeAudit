@@ -265,6 +265,7 @@ class ProcessLifecycleWorker:
         self._restored_batches = len(pending.pending) if pending is not None else 0
         self._live = deque()
         self._replay = deque()
+        self._backlog_lock = asyncio.Lock()
         self._queued_starts = {}
         self.writer_task = None
         self.is_running = False
@@ -615,7 +616,11 @@ class ProcessLifecycleWorker:
             event["metadata"] = self._queued_starts.pop(key, None) or self.harvest_cache.get(key)
         self.event_queue.put_nowait(event)
 
-    def protect_backlog(self, now):
+    async def protect_backlog(self, now):
+        async with self._backlog_lock:
+            await self._save_backlog(now)
+
+    async def _save_backlog(self, now):
         # Called from the existing one-second collector tick, even while the
         # writer is awaiting a database reply. The head stays live until ack.
         if self.pending is None or not (self._live or self.pending.pending):
@@ -636,7 +641,7 @@ class ProcessLifecycleWorker:
             rows.append(row)
         first_batch = not self.pending.pending
         try:
-            self.pending.record("lifecycle", datetime.datetime.now(datetime.timezone.utc), rows, durable=True)
+            await self.pending.record("lifecycle", datetime.datetime.now(datetime.timezone.utc), rows, durable=True)
         except OSError as exc:
             print(f"[进程起止] 暂存失败，事件仍在内存 ({type(exc).__name__})")
             return
@@ -647,28 +652,34 @@ class ProcessLifecycleWorker:
         self._live.clear()
 
     async def _next_batch(self):
+        # Never hold the lock while idle. The scanner queues events on this
+        # loop, and a fresh event cannot be saved until it has joined _live.
+        if not self._live and not (self.pending is not None and self.pending.pending):
+            self._live.append(await self.event_queue.get())
+        async with self._backlog_lock:
+            return await self._take_batch()
+
+    async def _take_batch(self):
         if self.pending is not None and self.pending.pending:
             if not self._replay:
-                _, _, rows = self.pending.first()
+                _, _, rows = await self.pending.first()
                 for row in rows:
                     row["timestamp"] = datetime.datetime.fromisoformat(row["timestamp"])
                     row["instance_key"] = tuple(row["instance_key"])
                 self._replay.extend(rows)
             return list(islice(self._replay, EVENT_BATCH_SIZE))
 
-        if not self._live:
-            self._live.append(await self.event_queue.get())
         # Drain only what is ready. A single event never waits for a batch.
         while len(self._live) < EVENT_BATCH_SIZE and not self.event_queue.empty():
             self._live.append(self.event_queue.get_nowait())
         return list(islice(self._live, EVENT_BATCH_SIZE))
 
-    def _acknowledge_batch(self, count):
+    async def _acknowledge_batch(self, count):
         # The one-second tick may have moved an in-flight batch onto disk.
         queue = self._replay or self._live
         restored = self._restored_batches > 0
         if self._replay and len(queue) == count:
-            self.pending.acknowledge()
+            await self.pending.acknowledge()
             if restored:
                 self._restored_batches -= 1
         for _ in range(count):
@@ -692,7 +703,8 @@ class ProcessLifecycleWorker:
                         async with asyncio.timeout(EVENT_WRITE_TIMEOUT_SEC):
                             await self._process_batch(self.pool, batch)
                         committed = True
-                    self._acknowledge_batch(len(batch))
+                    async with self._backlog_lock:
+                        await self._acknowledge_batch(len(batch))
                     break
                 except Exception as err:
                     if self.write_started_at is None:

@@ -117,6 +117,13 @@ waiting in memory can be lost if the process is forcibly stopped. A database
 step that hangs, including transaction cleanup, triggers a reconnect after 15
 seconds.
 
+Pending file writes, reads and removals use the existing worker pool. Each
+producer waits for its own file to be flushed and renamed. The database writer
+follows queue order even when files finish out of order, and waits for an
+in-flight save before removing a committed head. A blocked process, window
+or lifecycle file no longer occupies the hardware loop. A slow hardware file
+can still cause missed slots. A file still being written is not a saved sample.
+
 While hardware sampling is active, the existing jitter thread checks once a
 second for a sample interval over five seconds. At most one `hardware_gap` line
 per interval in `telemetry.log` gives UTC, seconds since the last sample began,
@@ -226,11 +233,10 @@ and activity backlog. The writer replays oldest first, committing up to 128
 events at a time in queue order and deleting a file only after all its events
 commit. Before replacing a collector, check both
 the actual START and EXIT timestamps and outstanding batches. A restart can
-still lose events from the last few seconds. Native foreground context tracks window changes
-from the online database lane. An unchanged window keeps its open row, which
-can cover the interruption after the next recorded switch closes it. A switch
-during the database interruption can lose exact native context, while AHK's
-independent activity samples keep recording.
+still lose events from the last few seconds. Native foreground changes go
+to local pending files even while the database is offline. The opening and
+closing timestamps survive replay. A slow foreground file can delay the next
+window observation. AHK activity samples continue independently.
 
 ## Measurement semantics
 
