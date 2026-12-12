@@ -58,7 +58,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 ## 表与关键含义
 
-完整字段、索引与扩展由 [schema.sql](schema.sql) 定义。进程的远端地址串完整保存在 `fact_process_activity.proc_remote_ip_port`。网络覆盖索引只附带收发速率和连接数，面板需要地址时回表读取。
+原始表、索引与扩展见 [schema.sql](schema.sql)，七天帧图用的分钟表和读取函数见 [frame_minutes.sql](frame_minutes.sql)。进程的远端地址串完整保存在 `fact_process_activity.proc_remote_ip_port`。网络覆盖索引只附带收发速率和连接数，面板需要地址时回表读取。
 
 | 表 | 记录 | 分区 |
 | --- | --- | --- |
@@ -67,12 +67,19 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 | `activity_app_hour`、`activity_app_day` | 每个程序按小时、按天的汇总，长期留；查几天到几个月的占用先用它，写法见技能 `timeaudit-diagnostics` | 不分区 |
 | `fact_process_context` | 前台会话及 duration_ms | 周 |
 | `fact_system_hardware` | 整机硬件采样 | 月 |
+| `hardware_frame_minute` | 七天帧率与单帧耗时的分钟统计，滚动留八天 | 不分区 |
 | `fact_process_lifecycle_events` | 进程生命周期事件 | 不分区 |
 | `app_usage_logs` | 可重叠的前台使用区间 | 不分区 |
 
 `proc_cpu_usage` 按机器逻辑核数归一到 0–100%；进程 GPU 计数按 NVIDIA 独显身份匹配，不混核显或虚拟显示器。进程 GPU 利用率、专用显存和共享显存分别保留已测的 0，该拍没有该进程的对应读数就存 NULL。应用榜和趋势的均值按各字段有效样本计算，查询跨旧采集时段时，旧 0 仍混有缺测，无法逐笔还原。`window_mode` 中 2 为全屏/无边框、3 为普通窗口；`duration_ms` 是聚焦毫秒数，跨睡眠/锁屏区间截断。`signature_status` 与 `is_elevated` 的失败值表示未知，不据此断定恶意。
 
 查询事实分区表须明确时间范围；使用区间须按查询窗裁剪、合并重叠，不能只按起点筛选后累加。原生内存黑匣子、个人活动读取与诊断摘要分别遵守各自已有接口文档，不拿主采集器心跳证明所有来源已落库。
+
+### 七天帧率和单帧耗时
+
+`public.frame_minutes(first_at, last_at)` 两端都包含，按 `m` 排序读取。每分钟返回实时帧率均值 `cur`、平均帧率均值 `av`、瞬时低帧率最低值 `lo` 和单帧耗时最高值 `ft`。四项分别用合格样本，没数的项为空。首尾分钟按实际起止取原始读数，缺行和还没算完的分钟也回原表算。完整七天含首尾共 10081 行，小时图对每项有值的分钟等权平均。此图与按逐帧分布统计的游戏局指标分开。
+
+硬件按原采样时刻唯一。插入成功后在同一事务累加对应分钟，迟到的样本归回原分钟，重复写入跳过。首次按半小时回填，靠同一快照的采样数识别并发写入，变化的分钟再独立补算。原 `main.auto_retention_cleanup` 每 12 小时执行无响应探测回执清理，语句结束时触发一次八天前分钟清理，即使没有回执过期也照清。进程统计进度不参与帧图计算。硬件只追加，若人工更正历史或调整合格条件，先将受影响的分钟标成 `ready=false`，再按[快速部署](快速部署.md)重新回填。
 
 ### 游戏局内最低 1% 与帧耗时分布
 
