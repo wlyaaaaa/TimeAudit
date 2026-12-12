@@ -94,7 +94,14 @@ without recreating containers, volumes or data. Grafana's local `/api/health`
 must report its database `ok`; a running Grafana that still fails after a grace
 period can be restarted individually. Docker commands have bounded waits, and
 an unconfirmed mutation is inspected on the next cycle. The ingester waits
-for a responding engine before it tries to inspect or restart its container.
+for a responding engine and PostgreSQL endpoint before it checks its container.
+Only a successful Docker inspection reporting `Running=false` triggers immediate
+recovery. When inspection times out or returns no usable state, the watchdog
+logs the unknown state and checks the same heartbeat as for a running container.
+A missing or stale heartbeat (older than 45 seconds) must still be missing or
+stale after the 15-second resume grace period to trigger recovery on this path.
+After a restart, a fresh heartbeat with unknown container state leaves recovery
+unconfirmed until the next check.
 Shared health includes Grafana, so collectors alone cannot make the service
 healthy. Public HTTPS reachability is a separate tunnel/publication check.
 Recovery does not reconstruct telemetry that was never collected.
