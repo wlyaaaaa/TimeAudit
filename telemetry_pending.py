@@ -1,11 +1,26 @@
 """Pending samples owned by the existing TimeAudit collector."""
 
+import asyncio
 from collections import deque
 from datetime import datetime
 import json
 import os
 from pathlib import Path
 from uuid import uuid4
+
+
+class _Slot:
+    __slots__ = ("value", "saving")
+
+    def __init__(self, value):
+        self.value = value
+        self.saving = None
+
+    async def ready(self):
+        # A publisher cancellation must not cancel a producer's file write.
+        while self.saving is not None:
+            await asyncio.wait((self.saving,))
+        return self.value
 
 
 class PendingTelemetry:
@@ -25,34 +40,61 @@ class PendingTelemetry:
                 temporary.unlink()
             else:
                 os.replace(temporary, published)
-        self.pending = deque(sorted(self.root.glob("*.json")))
+        self.pending = deque(_Slot(path) for path in sorted(self.root.glob("*.json")))
         self._direct = False
-        self._buffered = 0
+        self._buffered = {}
 
-    def record(self, kind, timestamp, rows, *, durable=False):
-        sample = (kind, timestamp, rows)
-        if durable:
-            self.pending.append(self._save(sample))
+    async def record(self, kind, timestamp, rows, *, durable=False):
+        # Reserve FIFO position before yielding. Each producer waits for its
+        # own file, even when a different producer has a slower flush.
+        slot = _Slot((kind, timestamp, rows))
+        self.pending.append(slot)
+        if not durable and self._direct and len(self._buffered) < self.MAX_DIRECT_PENDING:
+            self._buffered[slot] = None
             return
-        if self._direct and self._buffered < self.MAX_DIRECT_PENDING:
-            self.pending.append(sample)
-            self._buffered += 1
-            return
-        self.defer()
-        self.pending.append(self._save(sample))
+        if not durable:
+            self._protect_direct()
+        save = slot.saving = asyncio.create_task(self._persist(slot))
+        try:
+            await asyncio.shield(save)
+        except asyncio.CancelledError:
+            await save
+            raise
+
+    async def _persist(self, slot):
+        try:
+            sample = slot.value
+            if slot in self._buffered and sample[0] == "activity":
+                # An in-flight DB writer can still fill in process_key.
+                sample = (sample[0], sample[1], [row.copy() for row in sample[2]])
+            slot.value = await asyncio.to_thread(self._save, sample)
+            self._buffered.pop(slot, None)
+        except Exception as exc:
+            if slot in self._buffered:
+                # Keep the direct sample for the writer or the next flush.
+                print(f"[本机采样] 保存待确认样本失败 ({type(exc).__name__})。")
+                return
+            self.pending.remove(slot)
+            slot.value = None
+            raise
+        finally:
+            slot.saving = None
 
     def allow_direct(self):
         if not self.pending:
             self._direct = True
 
-    def defer(self):
+    def _protect_direct(self):
         """Protect the unconfirmed head as well as samples behind it."""
         self._direct = False
+        for slot in self._buffered:
+            if slot.saving is None:
+                slot.saving = asyncio.create_task(self._persist(slot))
+
+    async def defer(self):
+        self._protect_direct()
         if self._buffered:
-            for index, sample in enumerate(self.pending):
-                if isinstance(sample, tuple):
-                    self.pending[index] = self._save(sample)
-                    self._buffered -= 1
+            await asyncio.wait([slot.saving for slot in self._buffered])
 
     def _save(self, sample):
         kind, timestamp, rows = sample
@@ -69,21 +111,23 @@ class PendingTelemetry:
             temporary.unlink(missing_ok=True)
         return path
 
-    def first(self):
-        item = self.pending[0]
-        if isinstance(item, tuple):
+    async def first(self):
+        item = await self.pending[0].ready()
+        if item is None or isinstance(item, tuple):
             return item
-        return self._read(item)
+        return await asyncio.to_thread(self._read, item)
 
     @staticmethod
     def _read(path):
         kind, stamp, rows = json.loads(path.read_text(encoding="utf-8"))
         return kind, datetime.fromisoformat(stamp), rows
 
-    def acknowledge(self):
-        item = self.pending[0]
+    async def acknowledge(self):
+        # A direct head can move to disk while its transaction commits.
+        slot = self.pending[0]
+        item = await slot.ready()
         if isinstance(item, tuple):
-            self._buffered -= 1
+            self._buffered.pop(slot)
         else:
-            item.unlink()
+            await asyncio.to_thread(item.unlink)
         self.pending.popleft()

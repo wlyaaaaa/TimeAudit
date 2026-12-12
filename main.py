@@ -322,7 +322,7 @@ async def _collect_and_write_activity_snapshot(
         # that its delta baselines are no longer meaningful). Never persist that
         # mixed snapshot; the main loop will reset baselines on its next turn.
         return False
-    pending_telemetry.record("activity", sample_timestamp, active_procs)
+    await pending_telemetry.record("activity", sample_timestamp, active_procs)
     return True
 
 
@@ -548,7 +548,8 @@ async def _close_database_pool(pool):
     if pool is None:
         return
     try:
-        await asyncio.wait_for(pool.close(), timeout=DB_CLOSE_TIMEOUT_SEC)
+        async with asyncio.timeout(DB_CLOSE_TIMEOUT_SEC):
+            await pool.close()
     except Exception:
         try:
             pool.terminate()
@@ -580,7 +581,10 @@ async def _await_database_step(pool, operation):
     # for cancellation from a server that is no longer responsive.
     step = asyncio.create_task(operation)
     try:
-        return await asyncio.wait_for(asyncio.shield(step), DB_STEP_TIMEOUT_SEC)
+        # A simultaneous DB reply must not consume the publisher's shutdown
+        # cancellation (Python 3.11 wait_for can return the reply instead).
+        async with asyncio.timeout(DB_STEP_TIMEOUT_SEC):
+            return await asyncio.shield(step)
     except (asyncio.TimeoutError, asyncio.CancelledError):
         pool.terminate()
         step.cancel()
@@ -594,7 +598,7 @@ async def _sample_pending_foreground(pending, tracker, progress):
         timestamp = datetime.datetime.now(datetime.timezone.utc)
         try:
             await tracker.sample_foreground(timestamp)
-            tracker.stage_pending(pending, timestamp)
+            await tracker.stage_pending(pending, timestamp)
             progress["context_sample"] = asyncio.get_running_loop().time()
         except OSError as exc:
             print(f"[本机采样] 保存待确认切窗失败 ({type(exc).__name__})。")
@@ -639,8 +643,11 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         pending.allow_direct()
                         await asyncio.sleep(0.25)
                         continue
-                    stage, backfill = "pending_read", not isinstance(pending.pending[0], tuple)
-                    kind, sample_at, rows = pending.first()
+                    stage, backfill = "pending_read", not isinstance(pending.pending[0].value, tuple)
+                    sample = await pending.first()
+                    if sample is None:  # The producer's local write failed.
+                        continue
+                    kind, sample_at, rows = sample
                     stage, backfill = kind, time.time() - sample_at.timestamp() > fresh_for[kind]
                     try:
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
@@ -649,7 +656,7 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                             raise
                         await _await_database_step(pool, auto_warmup_partitions(pool, sample_at, kind))
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
-                    pending.acknowledge()
+                    await pending.acknowledge()
                     if last_connection_error is not None:
                         write_telemetry_result(*last_connection_error, failed=last_failure)
                         print("[数据库] 已恢复写入，按时间补回本机待写样本。")
@@ -668,14 +675,13 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                     print(f"[数据库] 待补写暂缓 ({reason})，本机继续采集。")
                 last_connection_error = failure
             finally:
-                try:
-                    pending.defer()
-                except OSError as exc:
-                    print(f"[本机采样] 保存待确认样本失败 ({type(exc).__name__})。")
                 lifecycle.update_pool(None)
                 for kind in writers:
                     progress.pop(kind, None)
-                await _close_database_pool(pool)
+                try:
+                    await pending.defer()
+                finally:
+                    await _close_database_pool(pool)
             await asyncio.sleep(DB_RETRY_INTERVAL_SEC)
     finally:
         if initial_registration is not None:
@@ -737,6 +743,7 @@ async def _run_collector():
     context_health_warning_active = False
     lifecycle_report_due_at = 0.0
     lifecycle_last_reported_issue = None
+    backlog_task = None
     latest_cpu_usage = None
 
     async def _retention_when_cpu_available(pool):
@@ -937,7 +944,7 @@ async def _run_collector():
                 latest_cpu_usage = hw_data.get("cpu_total_usage")
                 if not detected_after_hardware:
                     hardware_worker.stamp_sample(hw_data)
-                    pending_telemetry.record("hardware", sample_timestamp, hw_data)
+                    await pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
                         # After a pause the due deadline can still belong to a missed slot.
                         hang_slot = sample_timestamp.timestamp() // ACTIVITY_INTERVAL_SEC * ACTIVITY_INTERVAL_SEC
@@ -968,7 +975,11 @@ async def _run_collector():
                     ACTIVITY_HEALTH_INITIAL_GRACE_SEC,
                     ACTIVITY_HEALTH_MAX_AGE_SEC,
                 )
-                lifecycle_worker.protect_backlog(health_now)
+                if backlog_task is None or backlog_task.done():
+                    previous = backlog_task
+                    backlog_task = asyncio.create_task(lifecycle_worker.protect_backlog(health_now))
+                    if previous is not None:
+                        previous.result()
                 lifecycle_issue = lifecycle_worker.health_issue(health_now)
                 if health_now >= lifecycle_report_due_at or lifecycle_issue != lifecycle_last_reported_issue:
                     if write_lifecycle_health(lifecycle_issue):
@@ -1030,6 +1041,9 @@ async def _run_collector():
         foreground.cancel()
         publisher.cancel()
         await asyncio.gather(foreground, publisher, return_exceptions=True)
+        await pending_telemetry.defer()
+        if backlog_task is not None:
+            await asyncio.gather(backlog_task, return_exceptions=True)
         if live_metrics is not None:
             live_metrics.close()
         activity_worker.terminate()

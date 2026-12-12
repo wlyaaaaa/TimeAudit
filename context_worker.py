@@ -284,7 +284,7 @@ class WindowStateTracker:
 
         return True
 
-    def stage_pending(self, spool, timestamp):
+    async def stage_pending(self, spool, timestamp):
         if self.pending_inserts or self.pending_updates:
             def encode(item):
                 return {
@@ -293,9 +293,10 @@ class WindowStateTracker:
                 }
 
             rows = [[encode(item) for item in batch] for batch in (self.pending_inserts, self.pending_updates)]
-            spool.record("context", timestamp, rows, durable=True)
-            self.pending_inserts.clear()
-            self.pending_updates.clear()
+            await spool.record("context", timestamp, rows, durable=True)
+            # A resume can append a close event while this file is flushing.
+            del self.pending_inserts[:len(rows[0])]
+            del self.pending_updates[:len(rows[1])]
 
     async def write_pending(self, pool, rows, *, collector_started_at):
         def decode(item):
