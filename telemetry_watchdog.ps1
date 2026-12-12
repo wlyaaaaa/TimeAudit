@@ -671,9 +671,13 @@ if (-not $ahkProc) {
 
 # === 4. audit-ingester (CSV -> PostgreSQL sidecar) ===
 function Test-IngesterRunning {
-    if (-not (Test-Path -LiteralPath $docker)) { return $false }
     $state = Invoke-DockerBounded 'inspect --format {{.State.Running}} audit-ingester'
-    return ($state.Success -and $state.Output -eq 'true')
+    if ($state.Success -and $state.Output -in @('true', 'false')) {
+        return ($state.Output -eq 'true')
+    }
+    $reason = if ($state.TimedOut) { 'timed out' } else { 'returned no usable state' }
+    Log "audit-ingester inspect $reason - running state unknown"
+    return $null
 }
 
 function Restart-Ingester($reason) {
@@ -688,10 +692,15 @@ function Restart-Ingester($reason) {
     }
     if ($result.TimedOut) { Log 'audit-ingester recovery timed out - next cycle inspects state'; return }
     Start-Sleep -Seconds 12
-    if ((Test-IngesterRunning) -and (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
+    $running = Test-IngesterRunning
+    if (-not (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
+        Log "RESTART FAILED - audit-ingester heartbeat stale"
+    } elseif ($null -eq $running) {
+        Log "RESTART UNCONFIRMED - audit-ingester heartbeat fresh but state unavailable"
+    } elseif ($running) {
         Log "RESTART OK - audit-ingester heartbeat fresh"
     } else {
-        Log "RESTART FAILED - audit-ingester unavailable or heartbeat stale"
+        Log "RESTART FAILED - audit-ingester not running"
     }
 }
 
@@ -699,7 +708,7 @@ if (-not $dockerReady) {
     Log 'audit-ingester recovery deferred until the Docker engine API responds'
 } elseif (-not (Test-DatabaseEndpoint)) {
     Log ("audit-ingester recovery deferred because PostgreSQL endpoint {0}:{1} is unavailable" -f $dbHost, $dbHostPort)
-} elseif (-not (Test-IngesterRunning)) {
+} elseif ($false -eq (Test-IngesterRunning)) {
     Restart-Ingester 'NOT running'
 } elseif (-not (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
     Start-Sleep -Seconds $sidecarGraceSeconds
