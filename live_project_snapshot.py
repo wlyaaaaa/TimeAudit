@@ -162,7 +162,11 @@ def source_size():
         code_lines=sum(len(p.read_text("utf-8-sig").splitlines()) for p in code))
 
 
-def export_snapshot(aggregate, after, until, output, *, static=False, config_path=None):
+def export_snapshot(aggregate, after, until, output, *, static=False, config_path=None, land=False):
+    name = "docs/live.snapshot.json"
+    if land and (not static or Path(output).resolve() != ROOT / name):
+        raise RuntimeError("argument_invalid")
+    landing = None
     config = read(config_path or ROOT/"live.local.json")
     now = lambda: dt.datetime.now(dt.timezone.utc).isoformat()
     snapshot = dict(v=1, at=now(), scope="现有留存记录；不同单位不能相加", metrics={}, times={}, scopes={}, artifacts=[])
@@ -194,6 +198,18 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("earliest", earliest)
         retain_failed(snapshot, config["retained_output"])
         write(config["retained_output"], snapshot)
+        # Check the tracked file only after the slow runtime measurements are safe.
+        if land:
+            sys.path.append(r"E:\PCConfig\tools\remote-computer-mcp")
+            try:
+                from automation.stale_git import Generated
+            except ImportError:
+                print("实况快照未更新：PCConfig 提交工具不可用", file=sys.stderr)
+                return
+            landing = Generated(ROOT, "wlyaaaaa/TimeAudit", "main", (name,))
+            if landing.blocked:
+                print(landing.blocked, file=sys.stderr)
+                return
         snapshot.update(metrics={}, times={}, scopes={})
         snapshot["size"] = source_size()
         previous = read(output) if Path(output).exists() else {}
@@ -307,3 +323,5 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         write(config["owner_output"], owner)
     write(config["static_output" if static else "live_output"], snapshot)
     write(output, snapshot)
+    if landing is not None:
+        print(landing.land(), file=sys.stderr)

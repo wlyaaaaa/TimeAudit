@@ -57,6 +57,9 @@ refreshes source size on the existing daily backup run. Its tracked snapshot
 contains only source size; unchanged source retains its bytes and timestamps.
 The same run writes slow exact counts (`hardware`, `lifecycle`, `registry`) and
 the earliest activity/window dates to the configured runtime `retained_output`.
+With `--land-live-output`, these measurements are saved before checking Git.
+If the tracked snapshot has pending edits or the check is unavailable, the
+static snapshot and its mirror stay untouched.
 Both audience contracts read these facts and their measurement times from
 `timeaudit.retained`, with the existing two-day freshness threshold. These exact
 queries stay outside the two-minute refresh's 35-second process bound.
