@@ -784,6 +784,7 @@ class HardwareTelemetryWorker:
                             foreground_match=candidate_pid == foreground_pid if foreground_pid else None)
                         if first[920:5020] != second[920:5020]:
                             sample['frame_ring'] = None
+                            sample['ring_unstable'] = True
                     return sample, True
 
                 for candidate_pid in candidate_pids:
@@ -1752,13 +1753,17 @@ class HardwareTelemetryWorker:
             pass
         return 0.0
 
-    def _game_frame_histogram(self, source, rtss_fps, is_presentmon):
+    def _game_frame_histogram(self, source, rtss_fps, is_presentmon, quality=None):
+        def reject(reason):
+            if quality is not None:
+                quality["game_frame_reject_reason"] = reason
+
         wall, qpc = datetime.datetime.now(datetime.timezone.utc), time.perf_counter()
         app = self._normalize_presentmon_application(self.active_foreground_app)
         source_app = self._normalize_presentmon_application(source['exe']) if source else ""
         foreground_match = source and source['foreground_match'] and app and app == source_app
         desktop_renderer = (source and not is_presentmon
-                            and source['exe'].casefold() in self.RTSS_DESKTOP_RENDERERS)
+                            and (source['exe'] or '').casefold() in self.RTSS_DESKTOP_RENDERERS)
         key = (source['pid'], source_app) if foreground_match or desktop_renderer else None
         ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
         previous = self._rtss_frame_boundary
@@ -1768,20 +1773,41 @@ class HardwareTelemetryWorker:
             frames = self._presentmon_frames
             if not key or not is_presentmon or not self._presentmon_qpc_frequency:
                 self._presentmon_frames = None
-            elif (not frames or frames.key != key or not frames.valid
+            elif (not frames or frames.key != key or frames.reject_reason
                   or abs((wall - frames.wall).total_seconds() - (qpc - frames.qpc)) > 0.25):
                 self._presentmon_frames = PresentMonFrames(key, wall, qpc)
+                if not frames or frames.key != key:
+                    return reject("presentmon_baseline")
+                return reject(frames.reject_reason or "presentmon_clock_skew")
             elif frames.last is not None and 0 <= qpc - frames.last <= 2:
                 return frames.drain()
+            elif frames.bins:
+                return reject("presentmon_time_out_of_range")
+            else:
+                return None
 
-        if ring and previous and previous[0] == key:
-            _, start, previous_qpc, cursor = previous
-            elapsed = (wall - start).total_seconds()
-            if 0 < elapsed <= 2 and abs(elapsed - (qpc - previous_qpc)) <= 0.25:
-                bins = rtss_delta(cursor, ring)
-                if bins is not None:
-                    return histogram(start, wall, "rtss", bins)
-        return None
+        if not key:
+            if source and source["foreground_match"]:
+                return reject("foreground_name_mismatch" if app and source_app else "foreground_name_missing")
+            return None
+        if is_presentmon:
+            return reject("presentmon_clock_unavailable")
+        if not ring:
+            return reject("rtss_ring_unstable" if (rtss_fps or {}).get("ring_unstable") else "rtss_ring_missing")
+        if not previous:
+            return reject("rtss_baseline")
+        if previous[0] != key:
+            return reject("rtss_source_changed")
+        _, start, previous_qpc, cursor = previous
+        elapsed = (wall - start).total_seconds()
+        if not 0 < elapsed <= 2:
+            return reject("rtss_interval_out_of_range")
+        if abs(elapsed - (qpc - previous_qpc)) > 0.25:
+            return reject("rtss_clock_skew")
+        bins, reason = rtss_delta(cursor, ring)
+        if reason:
+            return reject(reason)
+        return histogram(start, wall, "rtss", bins)
 
     def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):
         self.active_foreground_app = foreground_app_name if foreground_app_name else ""
@@ -1936,7 +1962,7 @@ class HardwareTelemetryWorker:
             frametime_ms = rtss_fps["frametime_ms"]
             frametime_jitter = rtss_fps["frametime_jitter"]
         measurement_quality['frame_source'] = frame_source
-        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, bool(frametimes))
+        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, bool(frametimes), measurement_quality)
         if game_histogram is not None:
             measurement_quality['game_frame_histogram'] = game_histogram
 
