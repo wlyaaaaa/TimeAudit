@@ -85,7 +85,14 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 `smooth_history_reader.read_smooth_history()` 的 `game_history.sessions` 从新到旧列出能核实的前台场次，`latest_session`、`previous_session` 保留头两场摘要。按游戏合并相连的前台时段，切到后台就断开。近七天复用同一轮游戏证据和硬件查询。更早的时间沿用游戏名单和用机记录索引寻找程序名，每个名称用最近 12 条用机记录找匹配身份，再按确认的程序名查可对照的全部旧时段，逐段核前台和锁屏，整批查硬件，同一小时沿用已查成的旧场次。旧程序未被现有名单认出就不会列入。取旧档沿用整个读口的截止时间，找程序名和查对应时段各至多 6 秒。`sessions_from` 至 `at` 是本次检索范围，取到旧档时下界为两路记录都已开始的时间，未取到旧档时只报近七天。范围内仍可能漏录或没认出游戏。近 24 小时的 `played`、`seconds` 和 `games` 不含更早的场次。
 
-每场的 `start` 和 `end` 用 UTC 时间。只有 PID、程序名和前台匹配的合格瞬时帧率才计入 `sample_count`，它数硬件样本，不数帧。`avg_fps` 对全场有效样本等权平均。`fps_points` 每项是 [Unix 秒, 本格平均 FPS]，按 Unix 时间每 `bucket_seconds=3` 秒分格，首格截到开场时刻，末格只算结束前的样本。无样本的格给 null，画图在这里断开；整场都没有有效样本时给空数组。旧场次有时间也可以没有帧率。卡顿计数 `game_events` 须逐段覆盖完整才报数，包括实测零次。无法算出的项给 null，分别查 `fps_reason`、`low_fps_reason`、`game_events_reason`，其中 `frame_history_read_failed` 表示查旧帧记录失败。
+每场的 `start` 和 `end` 用 UTC 时间。场次和头两场摘要里的 `avg_fps` 与单场曲线取同一批记录，须同时匹配前台身份、进程号和程序名。按以下顺序选一项，整场只用一个来源。
+
+- `fps_source=frames` 取起止都在已确认的游戏前台区间内、帧数已知的 RTSS 或 PresentMon 批次。依次按开始、结束、采样时刻排序，与已计入时段重叠的后批整批跳过。`frame_count` 是帧数之和，`covered_seconds` 是这些批次的实际时长之和，按微秒累计后换算成秒，两者相除就是这部分的平均帧率。已确认零新增的批次照计时长。
+- 全场没有可用批次且有合格瞬时读数时，`fps_source=instant`，对有效瞬时样本等权平均。两种都没有时来源和平均帧率为空。后两种情况的 `frame_count` 和 `covered_seconds` 都为空。`sample_count` 始终只计合格瞬时样本，所以它为零时也可能有实测批次。
+
+`fps_points` 每项是 `[Unix 起秒, 本格平均 FPS]`，下一项的起点或本场结束时刻就是本格的终点。目标粒度 `bucket_seconds=3`。批次曲线从每段连续覆盖的起点开始，在最接近三秒的批次边界分格，每格用完整批次的帧数除以覆盖时长，不拆帧。批次曲线每处空缺只在起点给一个 null，含首尾缺段。瞬时曲线按 Unix 三秒整格分组，首尾裁到场次内，每个空格都给 null。整场无数据给空数组。最低 1% 与卡顿另按各自的覆盖要求判断。
+
+卡顿计数 `game_events` 须逐段覆盖完整才报数，包括实测零次。无法算出的项给 null，分别查 `fps_reason`、`low_fps_reason`、`game_events_reason`，其中 `frame_history_read_failed` 表示查旧帧记录失败。
 
 ### 游戏局内最低 1% 与帧耗时分布
 
@@ -101,11 +108,13 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 每个桶是 `[下界微秒, 帧数]`，宽 100 微秒，含下界。合并各批次的同桶计数后，`smooth_history_reader.py` 取局内按帧数加权的第 99 百分位耗时再换算 `low_fps`。只纳入完整落在同一已识别游戏前台区间内的批次，局中缺口留空，两端各允许最多 2 秒采样误差。一段未覆盖整局的孤立批次留空。
 
-`game_history.low_fps_since` 是已算出有效 `low_fps` 的游戏局开始日（北京时间 `YYYY-MM-DD`）。首次证据写入后，查询窗前移和采集器重启仍能取到这一天。没有成功局时返回 null。
+每场另给 `low_fps_measured` 和 `low_fps_covered_seconds`，把符合上述前台要求的批次合起来按同一算法算最低 1%，时长只加这些批次。已确认零新增帧的批次照计时长，合计没有帧时最低 1% 为空。只有整局 `low_fps` 才能确定 `game_history.low_fps_since`，即最早算出有效整局读数的场次开始日（北京时间 `YYYY-MM-DD`）。首次证据写入后，查询窗前移和采集器重启仍能取到这一天。没有成功局时返回 null。
 
 消费同一批数据时，`fps.apps[].stutter_pct` 口径为 `100 × (耗时至少 50000 微秒的帧数) ÷ 总帧数`，保留两位小数。相应时段的帧分布覆盖不全或总帧数为零时给 null。RTSS 已识别的桌面壁纸渲染进程可以独立记录帧分布。游戏局内的统计仍要求前台身份吻合。已知游戏保持前台时，单纯键鼠和手柄输入空闲仍算游戏前台；锁屏、熄屏、睡眠继续排除。 Steam 已登记游戏的启动器拉起同安装目录下的渲染程序时，实时和当日历史用原进程记录中的启动器名称和游戏目录确认归属，原帧源 PID／程序名核对照常。
 
 游戏画面卡仍将至少 50 毫秒的长帧按相邻 3 秒格合为一次。计数完整需要连续核对游戏前台身份与帧批次。新 PresentMon 批次用每帧的结束时刻定格。RTSS 和旧 PresentMon 批次没有逐帧绝对时刻，零长帧批次或完整落在同格内的正批次仍能提供覆盖证据。含长帧、触及或跨过下一格的旧批次，保留计数缺口。单次最近帧点仍可提供观察，其本身不证明连续覆盖。
+
+每场的 `game_events` 仍须完整覆盖。`game_events_measured` 只统计能定格的批次里出现的卡顿组，不混入瞬时帧点。`game_events_covered_seconds` 是这些批次在前台内的覆盖总时长。能定格的批次有新帧且没看到长帧才给 0。只有空批时保留观测时长，实测值给 null，即使其他跨格批次有帧也一样。整场计数按时间覆盖判断，空批也能覆盖时间，因此整场 0 不能证明有帧可判。缺段补齐后可能新增一组，也可能把两组合成一组。两项实测各自没有覆盖时，值和时长都给 null。近七天每次读历史都按当时已入库、已确认前台归属的批次重算，场次列表和最近两场摘要共用这次结果。
 
 滚动窗口的 `summary.game_event_gaps` 是 `{start,end,reason}` 列表，起止用 Unix 秒。`foreground_recording_missing` 表示两路前台都没记，`foreground_identity_unconfirmed` 仅表示有前台身份记录且确实无法判断是否为游戏，`foreground_recording_pending` 表示实时前台证据已确认仍等封段，`foreground_evidence_discontinuous` 表示前台来源未接成连续的游戏归属证据，`rtss_frame_timing_unavailable` 表示 RTSS 有长帧批次且无法确定所属计数格，`legacy_frame_timing_unavailable` 表示旧 PresentMon 有长帧批次且无法确定所属计数格，`frame_coverage_missing` 表示已确认游戏前台但缺连续帧批次，`game_count_boundary_unconfirmed` 表示起始计数格可能接着上一格的同次卡顿。`game_uncovered_spans` 仅描述前台录制缺口。
 
