@@ -215,11 +215,18 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
     return result
 
 
+def note_archive_timeout(history, error):
+    if error.args[0] == "query_timeout" or (error.diagnostic.get("query_id")
+            and error.diagnostic.get("exception_type") == "TimeoutExpired"):
+        history["_archive_timeout"] = True
+
+
 def fill_archive_game_sessions(history, lower, deadline, *, measure=None):
     try:
         bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
         archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure)
-    except ActivityQueryError:
+    except ActivityQueryError as error:
+        note_archive_timeout(history, error)
         history["archive_state"] = "failed"
         return
     if archive is None:
