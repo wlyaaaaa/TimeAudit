@@ -275,6 +275,8 @@ Windows 重启后，主采集器可能已经恢复入库，RTSS 共享内存却�
 
 主机的 `TimeAudit_WallpaperAfterRTSS` 任务在本人登录约一分钟后运行，沿用隐藏启动器跳过 AI 子会话。加载器启动可能比共享内存可读早几分钟。任务最多再等七分钟，每两秒检查同会话的 RTSS 共享内存。数据头有效、RTSS 自己的 64 位加载器已运行时，主屏右下角提示一次「RTSS 已就绪，可以开游戏了」，带上显示和隐藏快捷键，五秒后自动消失，不抢焦点。提示不等壁纸运行，不拦截游戏启动。已提前打开的游戏如果仍无监控，保存进度后重开游戏。
 
+RTSS 和 MSI Afterburner 会自行重建原厂登录任务。检查开始和等待期间，只把同一会话内优先级为 `BelowNormal` 的 RTSS、RTSSHooksLoader64、MSIAfterburner 进程调到 `Normal`，包括稍晚启动的加载器。进程退出或权限不足时照常检查就绪状态，不改原厂任务。
+
 保留 Wallpaper Engine 的高优先级服务和播放设置。壁纸和 RTSS 都就绪后检查当前壁纸 PID。已有条目就退出，暂停时也不重开。没有条目才用 `wallpaper64.exe -silent` 重开一次，桌面可能短暂闪一下。等到超时仍未就绪就保留原壁纸，任务返回失败。
 
 执行脚本为 [Restart-WallpaperAfterRTSS.ps1](Restart-WallpaperAfterRTSS.ps1)，本机任务使用 `E:/Data/TimeAudit/Restart-WallpaperAfterRTSS.ps1` 的部署副本。重建时将脚本复制到该处，沿用登录用户、1 分钟延迟和提权交互运行条件，执行上限设为 8 分钟，通过既有 `Invoke-PowerShellHidden.vbs` 启动并传入壁纸程序的绝对路径。停用时禁用该任务即可。

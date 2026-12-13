@@ -42,6 +42,14 @@ function Show-RtssReady {
 $notified = $false
 $wait = [Diagnostics.Stopwatch]::StartNew()
 while ($wait.Elapsed.TotalMinutes -lt 7) {
+    # Vendor tasks recreate themselves. Include loaders that start during the wait.
+    foreach ($monitor in Get-Process -Name RTSS,RTSSHooksLoader64,MSIAfterburner -ErrorAction SilentlyContinue) {
+        try {
+            if ($monitor.SessionId -eq $session -and $monitor.PriorityClass -eq 'BelowNormal' -and -not $WhatIfPreference) {
+                $monitor.PriorityClass = 'Normal'
+            }
+        } catch { Write-Warning "Monitor priority unchanged: $_" }
+    }
     Start-Sleep -Seconds 2
     try {
         $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('RTSSSharedMemoryV2', [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
