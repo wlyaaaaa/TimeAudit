@@ -18,12 +18,14 @@ def rtss_delta(previous, current):
     old_count, old_position = previous
     count, position, ring = current
     advance = (count - old_count) & 0xffffffff
-    if advance > len(ring) or (old_position + advance) % len(ring) != position:
-        return None
+    if advance > len(ring):
+        return None, "rtss_advance_out_of_range"
+    if (old_position + advance) % len(ring) != position:
+        return None, "rtss_cursor_mismatch"
     values = [ring[i % len(ring)] for i in range(position - advance, position)]
     if any(us < 100 for us in values):
-        return None
-    return Counter(map(bucket, values))
+        return None, "rtss_zero_duration" if 0 in values else "rtss_duration_below_100us"
+    return Counter(map(bucket, values)), None
 
 
 class PresentMonFrames:
@@ -34,19 +36,22 @@ class PresentMonFrames:
         self.chain = self.start = self.last = None
         self.bins = Counter()
         self.long_frames = []
-        self.valid = True
+        self.reject_reason = None
 
     def add(self, chain, at, ms):
-        if at <= self.qpc:
+        if at <= self.qpc or self.reject_reason:
             return
-        if not chain or not math.isfinite(ms) or ms < 0.1 or (self.chain and chain != self.chain):
-            self.valid = False
+        if not chain or (self.chain and chain != self.chain):
+            self.reject_reason = "presentmon_chain_changed" if chain else "presentmon_chain_missing"
+            return
+        if not math.isfinite(ms) or ms < 0.1:
+            self.reject_reason = "presentmon_invalid_duration"
             return
         start = at - ms / 1000
         if self.last is not None and (at <= self.last or abs(start - self.last) > 0.00001):
-            self.valid = False
+            self.reject_reason = "presentmon_discontinuous"
         self.chain, self.last = chain, at
-        if start >= self.qpc and self.valid:
+        if start >= self.qpc and not self.reject_reason:
             if self.start is None:
                 self.start = start
             us = bucket(ms * 1000)
