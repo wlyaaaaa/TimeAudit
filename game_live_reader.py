@@ -18,6 +18,7 @@ else:
 ROOT = Path(__file__).resolve().parent
 FRESH = dt.timedelta(seconds=15)
 DAY = dt.timedelta(days=1)
+SESSION_GAP = dt.timedelta(hours=1)
 LOCKED_OR_OFF = {"system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
 AWAY = LOCKED_OR_OFF | {"system_idle"}
 ARCHIVE_QUERY_SECONDS = 6
@@ -110,7 +111,7 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
     registry_table = "public.dim_process_registry"
     if archive_names:
         names = json.dumps(sorted(archive_names), ensure_ascii=False).replace("'", "''")
-        filters = json.dumps(sorted(AWAY | {n.lower() for n in archive_names})).replace("'", "''")
+        filters = json.dumps(sorted(AWAY | {"system_hung"} | {n.lower() for n in archive_names})).replace("'", "''")
         registry_table = "registry"
         registry = f"""{ARCHIVE_NAMES}, registry AS MATERIALIZED (
     SELECT r.* FROM jsonb_array_elements_text('{names}'::jsonb) n(name) CROSS JOIN LATERAL (
@@ -133,14 +134,17 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
         spans = usage[name] if pid is None else focus[name,pid,path,parent]
         spans.append((parse_utc(s),parse_utc(e)))
     idle = usage["system_idle"]
+    # AHK replaces the foreground executable with System_Hung while Windows reports
+    # an unresponsive window. Only the independent foreground trace can identify it.
+    unnamed = merge(idle + usage["system_hung"])
     locked_or_off = merge(span for name in LOCKED_OR_OFF for span in usage[name])
     evidence, verdicts = [], {}
     for (name,pid,path,parent),spans in focus.items():
         if name in AWAY:
             continue
         joined = intersect(usage.get(name, ()), spans)
-        idle_focus = intersect(idle, spans)
-        if not joined and not idle_focus:
+        unnamed_focus = intersect(unnamed, spans)
+        if not joined and not unnamed_focus:
             continue
         identity = path,parent
         if identity not in verdicts:
@@ -148,7 +152,7 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
         kind,title = verdicts[identity]
         if kind == "game":
             # Input idle can coexist with an observed game window. Lock and power states cannot.
-            joined = [(a,b) for s,e in merge(joined + idle_focus)
+            joined = [(a,b) for s,e in merge(joined + unnamed_focus)
                       for a,b in missing(intersect(locked_or_off, [(s,e)]),s,e)]
         evidence.extend((s,e,pid,path,kind,title) for s,e in joined)
     if archive_names:
@@ -157,6 +161,22 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
     idle_without_game = [part for s,e in idle for part in missing(intersect(played, [(s,e)]),s,e)]
     away = merge(locked_or_off + idle_without_game)
     return [(s,e,None,"","away",None) for s,e in away] + evidence
+
+
+def game_sessions(games, lower):
+    sessions = []
+    for name, intervals in games.items():
+        groups = []
+        for s,e in merge(intervals):
+            if not groups or s - groups[-1][-1][1] > SESSION_GAP:
+                groups.append([])
+            groups[-1].append((s,e))
+        for spans in groups:
+            start = spans[0][0]
+            sessions.append(dict(game_name=name, start=format_utc(start) if start > lower else None,
+                                 end=format_utc(spans[-1][1]), seconds=seconds(spans),
+                                 active_spans=[[s.timestamp(),e.timestamp()] for s,e in spans]))
+    return sorted(sessions, key=lambda row: row["end"], reverse=True)
 
 
 def summarize_game_history(evidence, until, *, sessions_from=None):
@@ -170,9 +190,7 @@ def summarize_game_history(evidence, until, *, sessions_from=None):
             games[title].append((s,e))
     recent = {name: [(max(s,after),e) for s,e in spans if e > after] for name,spans in games.items()}
     totals = {name: seconds(spans) for name,spans in recent.items() if spans}
-    sessions = sorted((s,e,name) for name,spans in games.items() for s,e in merge(spans))
-    sessions = [dict(game_name=name,start=format_utc(s) if s > sessions_from else None,end=format_utc(e))
-                for s,e,name in reversed(sessions)]
+    sessions = game_sessions(games, sessions_from)
     return dict(at=format_utc(until), played=True if totals else False if complete else None, complete=complete,
         game_name=next(iter(totals)) if len(totals) == 1 else None,
         seconds=seconds(span for spans in recent.values() for span in spans) if totals else 0 if complete else None,
@@ -209,6 +227,13 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
             measured = measure and measure(result, evidence)
             for row in result:
                 row["sessions_from"] = format_utc(lower)
+                # This hourly cache can overlap the rolling cutoff by up to one
+                # hour. Keep only the slices that could join a newer session.
+                if parse_utc(row["end"]) >= until - 2 * SESSION_GAP:
+                    a,b = row["active_spans"][0][0],row["active_spans"][-1][1]
+                    row["_edge"] = [(s,e,pid,PureWindowsPath(path).name)
+                                    for s,e,pid,path,_,title in evidence if title == row["game_name"]
+                                    and a <= s.timestamp() < e.timestamp() <= b]
             if not measured:
                 return result
     _archive_cache = (bucket, result)
@@ -221,7 +246,7 @@ def note_archive_timeout(history, error):
         history["_archive_timeout"] = True
 
 
-def fill_archive_game_sessions(history, lower, deadline, *, measure=None):
+def fill_archive_game_sessions(history, lower, deadline, *, measure=None, recent=()):
     try:
         bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
         archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure)
@@ -234,15 +259,40 @@ def fill_archive_game_sessions(history, lower, deadline, *, measure=None):
         return
     history["archive_state"] = "ok"
     sessions = history.setdefault("sessions", [])
-    clipped = {(row["game_name"], row["end"]): row for row in sessions if not row["start"]}
+    first = {row["game_name"]: row for row in sessions}
+    joined, slices = [], []
     for archived in archive:
         row = dict(archived)
         if "sessions_from" in row:
             history["sessions_from"] = row.pop("sessions_from")
-        if parse_utc(row["end"]) <= lower:
+        edge = row.pop("_edge", ())
+        name = row["game_name"]
+        current = first.get(name)
+        past = [(s,min(e,lower),pid,exe) for s,e,pid,exe in edge if s < lower]
+        if (past and current and current["active_spans"][0][0]
+                <= (max(e for _,e,_,_ in past) + SESSION_GAP).timestamp()):
+            # A crossing session must be measured from its original spans, not
+            # from two averages or percentiles. Rejoin a cut inside one span.
+            by_process = defaultdict(list)
+            for s,e,pid,exe in past:
+                by_process[pid,exe].append((s,e))
+            end = parse_utc(current["end"])
+            for s,e,pid,path,kind,title in recent:
+                if kind == "game" and title == name and e <= end:
+                    by_process[pid,PureWindowsPath(path).name].append((s,e))
+            spans = [(s,e,pid,exe,"game",name) for (pid,exe),parts in by_process.items()
+                     for s,e in merge(parts)]
+            merged, = game_sessions({name:[(s,e) for s,e,*_ in spans]}, parse_utc(history["sessions_from"]))
+            current.clear()
+            current.update(merged)
+            joined.append(current)
+            slices.extend(spans)
+            first.pop(name)
+        elif parse_utc(row["end"]) <= lower:
             sessions.append(row)
-        elif (current := clipped.get((row["game_name"], row["end"]))) and row["start"]:
-            current.update(row)
+    if joined and measure:
+        measure(joined, slices)
+    sessions.sort(key=lambda row: row["end"], reverse=True)
     for key, row in zip(("latest_session", "previous_session"), sessions):
         history[key] = row
 
