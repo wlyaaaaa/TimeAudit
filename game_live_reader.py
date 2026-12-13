@@ -18,7 +18,7 @@ else:
 ROOT = Path(__file__).resolve().parent
 FRESH = dt.timedelta(seconds=15)
 DAY = dt.timedelta(days=1)
-SESSION_GAP = dt.timedelta(0)  # Old website counts the entire span as play.
+SESSION_GAP = dt.timedelta(hours=1)
 LOCKED_OR_OFF = {"system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
 AWAY = LOCKED_OR_OFF | {"system_idle"}
 ARCHIVE_QUERY_SECONDS = 6
@@ -229,7 +229,7 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
                 row["sessions_from"] = format_utc(lower)
                 # This hourly cache can overlap the rolling cutoff by up to one
                 # hour. Keep only the slices that could join a newer session.
-                if parse_utc(row["end"]) >= until - dt.timedelta(hours=2):
+                if parse_utc(row["end"]) >= until - 2 * SESSION_GAP:
                     a,b = row["active_spans"][0][0],row["active_spans"][-1][1]
                     row["_edge"] = [(s,e,pid,PureWindowsPath(path).name)
                                     for s,e,pid,path,_,title in evidence if title == row["game_name"]

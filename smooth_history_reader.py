@@ -112,7 +112,7 @@ GAME_FIELDS = """
   'frame_readings',(SELECT json_agg(json_build_array(g.low_key,
       extract(epoch FROM CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e THEN g.timestamp ELSE x.start END),
       CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e AND (g.valid_point OR g.valid_timing) THEN json_build_array(
-          CASE WHEN g.valid_point THEN g.current_fps END,
+          CASE WHEN g.valid_timing AND g.current_fps BETWEEN 0.5 AND 10000 THEN g.current_fps END,
           CASE WHEN g.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN g.one_percent_low_fps END,
           g.frametime_ms,CASE WHEN g.frametime_jitter>0 OR (g.frametime_jitter=0 AND x.frame_count>=2)
                               THEN g.frametime_jitter END) END,
