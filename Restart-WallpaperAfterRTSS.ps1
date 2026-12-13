@@ -8,9 +8,48 @@ if ($session -eq 0) { throw 'Wallpaper restart requires an interactive session.'
 $wallpaper = Get-Item -LiteralPath $WallpaperPath
 $loaderQuery = "Name='RTSSHooksLoader64.exe' AND SessionId=$session"
 
+function Show-RtssReady {
+    # A local, non-activating notice also works when Windows silences notifications during games.
+    Add-Type -AssemblyName PresentationFramework
+    $notice = [Windows.Markup.XamlReader]::Parse(@'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" Title="RTSS 已就绪"
+        ShowActivated="False" ShowInTaskbar="False" Topmost="True" WindowStyle="None"
+        ResizeMode="NoResize" SizeToContent="WidthAndHeight" Background="Transparent" AllowsTransparency="True">
+    <Border Background="White" CornerRadius="10" Padding="22,15" BorderBrush="#00A650" BorderThickness="2">
+        <StackPanel TextBlock.FontFamily="Microsoft YaHei UI">
+            <TextBlock FontSize="18" FontWeight="SemiBold" Foreground="#135735">RTSS 已就绪，可以开游戏了</TextBlock>
+            <TextBlock Margin="0,6,0,0" FontSize="15" Foreground="#24352D">Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏</TextBlock>
+        </StackPanel>
+    </Border>
+</Window>
+'@)
+    $notice.Content.Measure([Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity))
+    $area = [Windows.SystemParameters]::WorkArea
+    $notice.Left = $area.Right - $notice.Content.DesiredSize.Width - 24
+    $notice.Top = $area.Bottom - $notice.Content.DesiredSize.Height - 24
+    $frame = [Windows.Threading.DispatcherFrame]::new()
+    $timer = [Windows.Threading.DispatcherTimer]::new()
+    $timer.Interval = [timespan]::FromSeconds(5)
+    $timer.add_Tick({ $frame.Continue = $false })
+    try {
+        $notice.Show()
+        $timer.Start()
+        [Windows.Threading.Dispatcher]::PushFrame($frame)
+    } finally { $timer.Stop(); $notice.Close() }
+}
+
 # The loader may appear several minutes before the server initializes its mapping.
+$notified = $false
 $wait = [Diagnostics.Stopwatch]::StartNew()
 while ($wait.Elapsed.TotalMinutes -lt 7) {
+    # Vendor tasks recreate themselves. Include loaders that start during the wait.
+    foreach ($monitor in Get-Process -Name RTSS,RTSSHooksLoader64,MSIAfterburner -ErrorAction SilentlyContinue) {
+        try {
+            if ($monitor.SessionId -eq $session -and $monitor.PriorityClass -eq 'BelowNormal' -and -not $WhatIfPreference) {
+                $monitor.PriorityClass = 'Normal'
+            }
+        } catch { Write-Warning "Monitor priority unchanged: $_" }
+    }
     Start-Sleep -Seconds 2
     try {
         $map = [IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting('RTSSSharedMemoryV2', [IO.MemoryMappedFiles.MemoryMappedFileRights]::Read)
@@ -24,6 +63,10 @@ while ($wait.Elapsed.TotalMinutes -lt 7) {
             $offset -lt 72 -or $offset -gt 64MB -or $offset + $size * $count -gt $view.Capacity) { continue }
         $rtss = Get-Process -Name RTSS -ErrorAction SilentlyContinue | Where-Object SessionId -eq $session
         if (-not (Get-CimInstance Win32_Process -Filter $loaderQuery | Where-Object { $_.ParentProcessId -in $rtss.Id })) { continue }
+        if (-not $notified -and -not $WhatIfPreference) {
+            $notified = $true
+            try { Show-RtssReady } catch { Write-Warning "RTSS ready notice failed: $_" }
+        }
         $renderer = @(Get-Process -Name $wallpaper.BaseName -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $session -and $_.Path -eq $wallpaper.FullName })
         if ($renderer.Count -eq 0) { continue }
