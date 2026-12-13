@@ -20,7 +20,8 @@ FRESH = dt.timedelta(seconds=15)
 DAY = dt.timedelta(days=1)
 LOCKED_OR_OFF = {"system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
 AWAY = LOCKED_OR_OFF | {"system_idle"}
-ARCHIVE_BUDGET = 6
+ARCHIVE_QUERY_SECONDS = 6
+ARCHIVE_SETUP = r"\set QUIET 1" + "\nSET jit=off;\n"
 ARCHIVE_BUCKET_SECONDS = 3600
 _archive_cache = (None, ())
 
@@ -43,30 +44,31 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
 
 HISTORY_SQL = """
 WITH b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
+{registry}focus AS (
+    SELECT greatest(c.timestamp,b.s) AS s, least(c.end_timestamp,b.e) AS e,
+           lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
+    FROM public.fact_process_context c JOIN {registry_table} r USING(process_key), b
+    WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1
+),
 usage AS (
     SELECT greatest(a.start_time,b.s) AS s, least(a.start_time + a.duration_seconds * interval '1 second',b.e) AS e,
            lower(a.process_name) AS name FROM public.app_usage_logs a, b
     WHERE a.start_time >= b.s - interval '1 day' AND a.start_time < b.e AND a.duration_seconds > 0
-      AND a.start_time + a.duration_seconds * interval '1 second' > b.s
-),
-focus AS (
-    SELECT greatest(c.timestamp,b.s) AS s, least(c.end_timestamp,b.e) AS e,
-           lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
-    FROM public.fact_process_context c JOIN public.dim_process_registry r USING(process_key), b
-    WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1
+      AND a.start_time + a.duration_seconds * interval '1 second' > b.s {usage_filter}
 )
-SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s
+SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s {focus_filter}
 UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
 """
 
-ARCHIVE_ANCHORS_SQL = """
+ARCHIVE_ANCHORS_SQL = ARCHIVE_SETUP + """
 WITH RECURSIVE names(name) AS (
   (SELECT process_name FROM public.app_usage_logs ORDER BY process_name LIMIT 1)
   UNION ALL
   SELECT (SELECT a.process_name FROM public.app_usage_logs a WHERE a.process_name>n.name
           ORDER BY a.process_name LIMIT 1) FROM names n WHERE n.name IS NOT NULL
 ), b AS NOT MATERIALIZED (
-  SELECT :'until_utc'::timestamptz AS e,(SELECT min(start_time) FROM public.app_usage_logs) AS first_at
+  SELECT :'until_utc'::timestamptz AS e, greatest((SELECT min(start_time) FROM public.app_usage_logs),
+         (SELECT min(timestamp) FROM public.fact_process_context WHERE is_foreground=1)) AS first_at
 ), anchors AS MATERIALIZED (
   SELECT n.name,u.s,u.e FROM names n CROSS JOIN b CROSS JOIN LATERAL (
     SELECT * FROM (
@@ -76,8 +78,10 @@ WITH RECURSIVE names(name) AS (
     ) recorded ORDER BY s DESC LIMIT 12
   ) u WHERE lower(n.name) = ANY(ARRAY(SELECT jsonb_array_elements_text('{hints}'::jsonb)))
 )
-SELECT json_build_array(a.s,matched.executable_path) FROM anchors a CROSS JOIN b CROSS JOIN LATERAL (
-  SELECT r.executable_path FROM public.fact_process_context c
+SELECT DISTINCT jsonb_build_array(b.first_at,b.e,matched.process_name,matched.os_pid,
+                                  matched.executable_path,matched.parent_process)
+FROM anchors a CROSS JOIN b CROSS JOIN LATERAL (
+  SELECT r.process_name,c.os_pid,r.executable_path,r.parent_process FROM public.fact_process_context c
   JOIN public.dim_process_registry r USING(process_key)
   WHERE c.timestamp>=b.first_at-interval '1 day' AND c.timestamp<b.e
     AND c.timestamp>=a.s-interval '1 day' AND c.timestamp<a.e AND c.end_timestamp>a.s
@@ -99,14 +103,26 @@ def read_focus(until, *, later=dt.timedelta()):
     return {}, None, None
 
 
-def read_game_evidence(after, until, *, timeout, windows=()):
+def read_game_evidence(after, until, *, timeout, archive_names=()):
     """Join recorded foreground and activity spans by executable name and time."""
-    sql = HISTORY_SQL
-    if windows:
-        read = HISTORY_SQL.strip().removesuffix(";")
-        reads = [read.replace(":'after_utc'", f"'{format_utc(s)}'").replace(
-            ":'until_utc'", f"'{format_utc(e)}'") for s, e in windows]
-        sql = "\nUNION ALL\n".join(f"({part})" for part in reads) + ";"
+    registry = usage_filter = focus_filter = ""
+    registry_table = "public.dim_process_registry"
+    if archive_names:
+        names = json.dumps(sorted(archive_names), ensure_ascii=False).replace("'", "''")
+        filters = json.dumps(sorted(AWAY | {n.lower() for n in archive_names})).replace("'", "''")
+        registry_table = "registry"
+        registry = f"""registry AS MATERIALIZED (
+    SELECT r.* FROM jsonb_array_elements_text('{names}'::jsonb) n(name) CROSS JOIN LATERAL (
+      SELECT process_key,process_name,executable_path,parent_process
+      FROM public.dim_process_registry WHERE process_name=n.name OFFSET 0
+    ) r
+), """
+        usage_filter = f"AND lower(a.process_name) IN (SELECT jsonb_array_elements_text('{filters}'::jsonb))"
+        focus_filter = "AND tstzrange(s,e) && (SELECT range_agg(tstzrange(s,e)) FROM focus WHERE e>s)"
+    sql = HISTORY_SQL.format(registry=registry, registry_table=registry_table,
+                             usage_filter=usage_filter, focus_filter=focus_filter)
+    if archive_names:
+        sql = ARCHIVE_SETUP + sql
     rows = query(sql, after, until, timeout=timeout)
     usage, focus = defaultdict(list), defaultdict(list)
     for s,e,name,pid,path,parent in rows:
@@ -131,6 +147,8 @@ def read_game_evidence(after, until, *, timeout, windows=()):
             joined = [(a,b) for s,e in merge(joined + idle_focus)
                       for a,b in missing(intersect(locked_or_off, [(s,e)]),s,e)]
         evidence.extend((s,e,pid,path,kind,title) for s,e in joined)
+    if archive_names:
+        return [row for row in evidence if row[4] == "game"]
     played = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "game")
     idle_without_game = [part for s,e in idle for part in missing(intersect(played, [(s,e)]),s,e)]
     away = merge(locked_or_off + idle_without_game)
@@ -150,15 +168,16 @@ def summarize_game_history(evidence, until, *, sessions_from=None):
     totals = {name: seconds(spans) for name,spans in recent.items() if spans}
     sessions = sorted((s,e,name) for name,spans in games.items() for s,e in merge(spans))
     sessions = [dict(game_name=name,start=format_utc(s) if s > sessions_from else None,end=format_utc(e))
-                for s,e,name in sessions[-2:]]
+                for s,e,name in reversed(sessions)]
     return dict(at=format_utc(until), played=True if totals else False if complete else None, complete=complete,
         game_name=next(iter(totals)) if len(totals) == 1 else None,
         seconds=seconds(span for spans in recent.values() for span in spans) if totals else 0 if complete else None,
         games=[dict(game_name=name,seconds=value) for name,value in totals.items()],sessions_from=format_utc(sessions_from),
-        latest_session=sessions[-1] if sessions else None, previous_session=sessions[-2] if len(sessions) > 1 else None)
+        sessions=sessions, latest_session=sessions[0] if sessions else None,
+        previous_session=sessions[1] if len(sessions) > 1 else None)
 
 
-def read_archive_game_sessions(bucket, *, timeout=ARCHIVE_BUDGET):
+def read_archive_game_sessions(bucket, *, timeout, measure):
     """Find older sessions from indexed usage anchors and the ordinary identity evidence."""
     global _archive_cache
     cached_bucket, cached = _archive_cache
@@ -167,63 +186,57 @@ def read_archive_game_sessions(bucket, *, timeout=ARCHIVE_BUDGET):
     if timeout < 3:
         return ()
     until = dt.datetime.fromtimestamp(bucket * ARCHIVE_BUCKET_SECONDS, tz=dt.timezone.utc)
-    deadline = time.monotonic() + min(timeout, ARCHIVE_BUDGET)
+    deadline = time.monotonic() + timeout
     _, steam, windows, nvidia = catalogs(time.monotonic() // 60)
     hints = {exe.name.lower() for _, kind, _, direct in steam.values() if kind == "game" for exe in direct}
     hints.update(name for name in windows if name.endswith(".exe"))
     hints.update(nvidia)
     values = json.dumps(sorted(hints), ensure_ascii=False).replace("'", "''")
     anchors = query(ARCHIVE_ANCHORS_SQL.replace("{hints}", values), until - DAY, until,
-                    timeout=deadline-time.monotonic())
-    verdicts = {path: classify(path)[0] for path in {path for _, path in anchors}}
-    china = dt.timezone(dt.timedelta(hours=8))
-    days = sorted({parse_utc(at).astimezone(china).date() for at, path in anchors
-                   if verdicts[path] == "game"}, reverse=True)[:4]
-    starts = [dt.datetime.combine(day, dt.time(), china) - dt.timedelta(hours=3) for day in days]
-    sessions = {}
-    cacheable = True
-    for offset in range(0, len(starts), 2):
-        windows = merge((start, min(until, start+dt.timedelta(hours=30))) for start in starts[offset:offset+2])
-        try:
-            rows = read_game_evidence(windows[0][0], windows[-1][1], windows=windows,
-                                      timeout=deadline-time.monotonic())
-        except ActivityQueryError:
-            if sessions:
-                cacheable = False
-                break
-            raise
-        for start, end in windows:
-            history = summarize_game_history([row for row in rows if start <= row[0] and row[1] <= end],
-                                             end, sessions_from=start)
-            for session in (history["latest_session"], history["previous_session"]):
-                if session and parse_utc(session["end"]) < end:
-                    sessions.setdefault((session["game_name"], session["end"]), session)
-        if len(sessions) >= 2:
-            break
-    result = sorted(sessions.values(), key=lambda row: parse_utc(row["end"]), reverse=True)
-    if cacheable:
-        _archive_cache = (bucket, result)
+                    timeout=min(ARCHIVE_QUERY_SECONDS, deadline-time.monotonic()))
+    # The indexed anchors identify executables, not the dates or number of sessions to return.
+    names = {name for _, _, name, _, path, parent in anchors if classify(path, parent)[0] == "game"}
+    result = []
+    if names and (lower := parse_utc(anchors[0][0])) < until:
+        evidence = read_game_evidence(lower, until, archive_names=names,
+                                      timeout=min(ARCHIVE_QUERY_SECONDS, deadline-time.monotonic()))
+        result = summarize_game_history(evidence, until, sessions_from=lower)["sessions"]
+        if result:
+            measured = measure and measure(result, evidence)
+            for row in result:
+                row["sessions_from"] = format_utc(lower)
+            if not measured:
+                return result
+    _archive_cache = (bucket, result)
     return result
 
 
-def fill_archive_game_sessions(history, lower, deadline):
-    if history["previous_session"] is not None:
-        return
+def fill_archive_game_sessions(history, lower, deadline, *, measure=None):
     try:
         bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
-        archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic())
+        archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure)
     except ActivityQueryError:
         return
-    older = (dict(row) for row in archive if parse_utc(row["end"]) <= lower)
-    for key in ("latest_session", "previous_session"):
-        if history[key] is None:
-            history[key] = next(older, None)
+    sessions = history.setdefault("sessions", [])
+    clipped = {(row["game_name"], row["end"]): row for row in sessions if not row["start"]}
+    for archived in archive:
+        row = dict(archived)
+        if "sessions_from" in row:
+            history["sessions_from"] = row.pop("sessions_from")
+        if parse_utc(row["end"]) <= lower:
+            sessions.append(row)
+        elif (current := clipped.get((row["game_name"], row["end"]))) and row["start"]:
+            current.update(row)
+    for key, row in zip(("latest_session", "previous_session"), sessions):
+        history[key] = row
 
 
 @lru_cache(maxsize=2)
 def read_history(bucket, timeout):
     until = dt.datetime.fromtimestamp(bucket * 15, tz=dt.timezone.utc)
-    return summarize_game_history(read_game_evidence(until - DAY, until, timeout=timeout), until)
+    history = summarize_game_history(read_game_evidence(until - DAY, until, timeout=timeout), until)
+    history.pop("sessions")
+    return history
 
 
 def read_game_status(until=None, *, timeout=5, include_history=True):
