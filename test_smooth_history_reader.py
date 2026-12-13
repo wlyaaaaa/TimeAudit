@@ -78,7 +78,7 @@ class SmoothHistoryTest(unittest.TestCase):
 
     def test_session_zero_requires_continuous_game_frame_receipts(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
-        recent, earlier = (now - dt.timedelta(seconds=n) for n in (60, 120))
+        recent, earlier = (now - dt.timedelta(seconds=n) for n in (60, 3720))
         evidence = [(s, s+dt.timedelta(seconds=6), pid, r"C:\Games\Game.exe", "game", "Game")
                     for s, pid in ((recent, 8), (earlier, 7))]
         t, e = recent.timestamp(), earlier.timestamp()
