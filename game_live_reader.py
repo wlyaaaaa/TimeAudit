@@ -43,12 +43,12 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
 """.replace("{valid_frame}", VALID_FRAME_SQL)
 
 HISTORY_SQL = """
-WITH b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
+WITH RECURSIVE b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
 {registry}focus AS (
     SELECT greatest(c.timestamp,b.s) AS s, least(c.end_timestamp,b.e) AS e,
            lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
     FROM public.fact_process_context c JOIN {registry_table} r USING(process_key), b
-    WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1
+    WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1 {key_filter}
 ),
 usage AS (
     SELECT greatest(a.start_time,b.s) AS s, least(a.start_time + a.duration_seconds * interval '1 second',b.e) AS e,
@@ -60,13 +60,14 @@ SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s {focus_fil
 UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
 """
 
-ARCHIVE_ANCHORS_SQL = ARCHIVE_SETUP + """
-WITH RECURSIVE names(name) AS (
+ARCHIVE_NAMES = """names(name) AS (
   (SELECT process_name FROM public.app_usage_logs ORDER BY process_name LIMIT 1)
   UNION ALL
   SELECT (SELECT a.process_name FROM public.app_usage_logs a WHERE a.process_name>n.name
           ORDER BY a.process_name LIMIT 1) FROM names n WHERE n.name IS NOT NULL
-), b AS NOT MATERIALIZED (
+)"""
+
+ARCHIVE_ANCHORS_SQL = ARCHIVE_SETUP + "WITH RECURSIVE " + ARCHIVE_NAMES + """, b AS NOT MATERIALIZED (
   SELECT :'until_utc'::timestamptz AS e, greatest((SELECT min(start_time) FROM public.app_usage_logs),
          (SELECT min(timestamp) FROM public.fact_process_context WHERE is_foreground=1)) AS first_at
 ), anchors AS MATERIALIZED (
@@ -105,22 +106,25 @@ def read_focus(until, *, later=dt.timedelta()):
 
 def read_game_evidence(after, until, *, timeout, archive_names=()):
     """Join recorded foreground and activity spans by executable name and time."""
-    registry = usage_filter = focus_filter = ""
+    registry = usage_filter = focus_filter = key_filter = ""
     registry_table = "public.dim_process_registry"
     if archive_names:
         names = json.dumps(sorted(archive_names), ensure_ascii=False).replace("'", "''")
         filters = json.dumps(sorted(AWAY | {n.lower() for n in archive_names})).replace("'", "''")
         registry_table = "registry"
-        registry = f"""registry AS MATERIALIZED (
+        registry = f"""{ARCHIVE_NAMES}, registry AS MATERIALIZED (
     SELECT r.* FROM jsonb_array_elements_text('{names}'::jsonb) n(name) CROSS JOIN LATERAL (
       SELECT process_key,process_name,executable_path,parent_process
       FROM public.dim_process_registry WHERE process_name=n.name OFFSET 0
     ) r
 ), """
-        usage_filter = f"AND lower(a.process_name) IN (SELECT jsonb_array_elements_text('{filters}'::jsonb))"
+        key_filter = "AND c.process_key = ANY(ARRAY(SELECT process_key FROM registry))"
+        # Match case variants once, then use the ordinary process_name index for their rows.
+        usage_filter = f"""AND a.process_name = ANY(ARRAY(
+            SELECT name FROM names WHERE lower(name) IN (SELECT jsonb_array_elements_text('{filters}'::jsonb))))"""
         focus_filter = "AND tstzrange(s,e) && (SELECT range_agg(tstzrange(s,e)) FROM focus WHERE e>s)"
     sql = HISTORY_SQL.format(registry=registry, registry_table=registry_table,
-                             usage_filter=usage_filter, focus_filter=focus_filter)
+                             usage_filter=usage_filter, focus_filter=focus_filter, key_filter=key_filter)
     if archive_names:
         sql = ARCHIVE_SETUP + sql
     rows = query(sql, after, until, timeout=timeout)
@@ -184,7 +188,7 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
     if bucket == cached_bucket:
         return cached
     if timeout < 3:
-        return ()
+        return None
     until = dt.datetime.fromtimestamp(bucket * ARCHIVE_BUCKET_SECONDS, tz=dt.timezone.utc)
     deadline = time.monotonic() + timeout
     _, steam, windows, nvidia = catalogs(time.monotonic() // 60)
@@ -216,7 +220,12 @@ def fill_archive_game_sessions(history, lower, deadline, *, measure=None):
         bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
         archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure)
     except ActivityQueryError:
+        history["archive_state"] = "failed"
         return
+    if archive is None:
+        history["archive_state"] = "budget"
+        return
+    history["archive_state"] = "ok"
     sessions = history.setdefault("sessions", [])
     clipped = {(row["game_name"], row["end"]): row for row in sessions if not row["start"]}
     for archived in archive:
