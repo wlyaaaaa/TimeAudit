@@ -1,6 +1,7 @@
 """Match Windows executable identities against the locally installed game catalogs."""
 from collections import defaultdict
 from functools import lru_cache
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -159,11 +160,33 @@ def load_catalog(read, path):
         return {}
 
 
-def registered_packages():
-    base = r"System\GameConfigStore\Children"
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base) as key:
+def catalog_user():
+    root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
+    if root.parent.parent.name.casefold() == "systemprofile":
+        # The live service runs as LocalSystem. Read the same installed game
+        # identities as its registered interactive user, without changing HKCU.
+        try:
+            config = Path(r"E:\PCConfig\registries\remote_computer_mcp.json")
+            sid = json.loads(config.read_text(encoding="utf-8-sig"))["boot_service"]["interactive_user_sid"]
+            if sid:
+                local = registry_value(winreg.HKEY_USERS,
+                    sid + r"\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Local AppData")
+                if not local:
+                    profile = registry_value(winreg.HKEY_LOCAL_MACHINE,
+                        rf"Software\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}", "ProfileImagePath")
+                    if profile:
+                        local = Path(os.path.expandvars(profile)) / "AppData/Local"
+                return Path(local or root), winreg.HKEY_USERS, sid + "\\"
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return root, winreg.HKEY_CURRENT_USER, ""
+
+
+def registered_packages(hive, prefix):
+    base = prefix + r"System\GameConfigStore\Children"
+    with winreg.OpenKey(hive, base) as key:
         for index in range(winreg.QueryInfoKey(key)[0]):
-            item = str(registry_value(winreg.HKEY_CURRENT_USER, base + "\\" + winreg.EnumKey(key, index), "UtmItemId"))
+            item = str(registry_value(hive, base + "\\" + winreg.EnumKey(key, index), "UtmItemId"))
             if item.startswith("P~"):
                 yield item[2:].casefold()
 
@@ -192,8 +215,8 @@ def package_identity(path, _minute):
 
 @lru_cache(maxsize=2)
 def catalogs(_minute):
-    root = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
-    steam_root = Path(registry_value(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
+    root, hive, prefix = catalog_user()
+    steam_root = Path(registry_value(hive, prefix + r"Software\Valve\Steam", "SteamPath")
                       or Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam")
     known_apps = {PureWindowsPath(steam_root / "steam.exe")}
     for var in ("ProgramFiles", "ProgramFiles(x86)"):
@@ -202,7 +225,7 @@ def catalogs(_minute):
     known_apps.add(PureWindowsPath(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe"))
     windows = load_catalog(windows_catalog, root / "Microsoft/GameDVR/KnownGameList.bin")
     try:
-        windows.update({app: [()] for app in registered_packages()})
+        windows.update({app: [()] for app in registered_packages(hive, prefix)})
     except OSError:
         pass
     return (known_apps, load_catalog(steam_catalog, steam_root), windows,
