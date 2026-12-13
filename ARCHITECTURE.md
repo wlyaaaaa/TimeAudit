@@ -81,6 +81,12 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 硬件按原采样时刻唯一。插入成功后在同一事务累加对应分钟，迟到的样本归回原分钟，重复写入跳过。首次按半小时回填，靠同一快照的采样数识别并发写入，变化的分钟再独立补算。原 `main.auto_retention_cleanup` 每 12 小时执行无响应探测回执清理，语句结束时触发一次八天前分钟清理，即使没有回执过期也照清。进程统计进度不参与帧图计算。硬件只追加，若人工更正历史或调整合格条件，先将受影响的分钟标成 `ready=false`，再按[快速部署](快速部署.md)重新回填。
 
+### 游戏场次与单局帧率
+
+`smooth_history_reader.read_smooth_history()` 的 `game_history.sessions` 从新到旧列出能核实的前台场次，`latest_session`、`previous_session` 保留头两场摘要。按游戏合并相连的前台时段，切到后台就断开。近七天复用同一轮游戏证据和硬件查询。更早的时间沿用游戏名单和用机记录索引寻找程序名，每个名称用最近 12 条用机记录找匹配身份，再按确认的程序名查可对照的全部旧时段，逐段核前台和锁屏，整批查硬件，同一小时沿用已查成的旧场次。旧程序未被现有名单认出就不会列入。取旧档沿用整个读口的截止时间，找程序名和查对应时段各至多 6 秒。`sessions_from` 至 `at` 是本次检索范围，取到旧档时下界为两路记录都已开始的时间，未取到旧档时只报近七天。范围内仍可能漏录或没认出游戏。近 24 小时的 `played`、`seconds` 和 `games` 不含更早的场次。
+
+每场的 `start` 和 `end` 用 UTC 时间。只有 PID、程序名和前台匹配的合格瞬时帧率才计入 `sample_count`，它数硬件样本，不数帧。`avg_fps` 对全场有效样本等权平均。`fps_points` 每项是 [Unix 秒, 本格平均 FPS]，按 Unix 时间每 `bucket_seconds=3` 秒分格，首格截到开场时刻，末格只算结束前的样本。无样本的格给 null，画图在这里断开；整场都没有有效样本时给空数组。旧场次有时间也可以没有帧率。卡顿计数 `game_events` 须逐段覆盖完整才报数，包括实测零次。无法算出的项给 null，分别查 `fps_reason`、`low_fps_reason`、`game_events_reason`，其中 `frame_history_read_failed` 表示查旧帧记录失败。
+
 ### 游戏局内最低 1% 与帧耗时分布
 
 硬件样本的 `measurement_quality.game_frame_histogram` 保存 `start`、`end`（UTC）、`source`（`rtss` 或 `presentmon`）和 `bins`。同一行的 `frame_source` 给出实际 PID、exe 及前台匹配。RTSS 用累计帧数和环游标只读新增值。PresentMon 沿原 stdout 回退入口，按同一前台进程和同一交换链的连续 QPC（Windows 高精度计数器）逐帧计数。合格新批次另存 `long_frames`，每项是 `[帧结束时刻的 Unix 秒, 耗时桶的下界微秒]`，无长帧则为 `[]`。旧批次和 RTSS 帧时环没有对应到每帧的时刻。切换源、环覆盖或无法确认归属时保留缺口。新字段随原硬件分区一同保留和清理。
