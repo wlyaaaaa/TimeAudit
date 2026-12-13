@@ -9,13 +9,13 @@ from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
-    from .game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, read_focus,
+    from .game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
                                    read_game_evidence, summarize_game_history)
     from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from .runtime_health import HEARTBEAT_FILE
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
-    from game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, read_focus,
+    from game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
                                    read_game_evidence, summarize_game_history)
     from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from runtime_health import HEARTBEAT_FILE
@@ -461,7 +461,7 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             row.update(low_fps=fps, low_fps_reason=None if fps is not None else "frame_histogram_coverage_gap")
 
 
-def measure_archive(rows, evidence, deadline):
+def measure_archive(rows, evidence, deadline, history):
     sessions = {str(i): row for i, row in enumerate(rows)}
     games = game_spans(evidence)
     start = min(a for a, *_ in games)
@@ -470,7 +470,8 @@ def measure_archive(rows, evidence, deadline):
     sql = ARCHIVE_SETUP + sql
     try:
         data, = query(sql, start, end, timeout=deadline-time.monotonic())
-    except ActivityQueryError:
+    except ActivityQueryError as error:
+        note_archive_timeout(history, error)
         for row in rows:
             row.update(avg_fps=None, low_fps=None, game_events=None, sample_count=0, bucket_seconds=GAME_WINDOW,
                        low_fps_measured=None, low_fps_covered_seconds=None,
@@ -715,7 +716,7 @@ def read_smooth_history(until=None, *, timeout=20):
     window = {"from":format_utc(start),"to":format_utc(until)}
     measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks)
     fill_archive_game_sessions(history, lower, deadline,
-                               measure=lambda rows, evidence: measure_archive(rows, evidence, deadline))
+                               measure=lambda rows, evidence: measure_archive(rows, evidence, deadline, history))
     # Keep the two legacy summaries small when a consumer reads just the latest game.
     for key in SESSION_KEYS:
         if row := history[key]:
