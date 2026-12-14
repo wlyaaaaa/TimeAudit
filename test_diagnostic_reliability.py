@@ -77,7 +77,9 @@ class ReliabilityTests(unittest.TestCase):
         cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "HardwareTelemetryWorker")
         method = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "collect_hardware_snapshot")
         ns = {"time": types.SimpleNamespace(monotonic=lambda: 123.), "psutil": types.SimpleNamespace(virtual_memory=lambda: types.SimpleNamespace(percent=50)), "datetime": datetime}
-        copied = ast.ClassDef(name="Probe", bases=[], keywords=[], body=[method], decorator_list=[])
+        helpers = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+                   and n.name in ("_foreground_game", "_normalize_presentmon_application")]
+        copied = ast.ClassDef(name="Probe", bases=[], keywords=[], body=[method, *helpers], decorator_list=[])
         exec(compile(ast.fix_missing_locations(ast.Module(body=[copied], type_ignores=[])), "sensors", "exec"), ns)
         obj = ns["Probe"]()
         keys = {n.slice.value for n in ast.walk(method) if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "cached_pdh_data" and isinstance(n.slice, ast.Constant)}
@@ -88,6 +90,7 @@ class ReliabilityTests(unittest.TestCase):
         for name in ("cached_wmi_temp", "cached_wmi_power", "cached_cpu_vcore", "cached_gpu_voltage", "cached_gpu_hotspot", "_render_gate_started_monotonic", "_presentmon_started_monotonic", "_presentmon_error"):
             setattr(obj, name, None)
         obj.last_ts = 122
+        obj._overlay_observation = None
         obj._rtss_mapping_available = False
         obj._read_foreground_pid = lambda: 0
         obj._get_commit_charge_gb = lambda: 12

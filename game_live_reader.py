@@ -7,13 +7,13 @@ from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
-    from .game_catalog import catalogs, classify
+    from .game_catalog import NON_GAME_STEMS, catalogs, classify
     from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
-    from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+    from .timeaudit_diagnostic_summary import FRAME_RATE_SQL, format_utc, parse_utc
 else:
-    from game_catalog import catalogs, classify
+    from game_catalog import NON_GAME_STEMS, catalogs, classify
     from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
-    from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
+    from timeaudit_diagnostic_summary import FRAME_RATE_SQL, format_utc, parse_utc
 
 ROOT = Path(__file__).resolve().parent
 FRESH = dt.timedelta(seconds=15)
@@ -21,7 +21,6 @@ DAY = dt.timedelta(days=1)
 SESSION_GAP = dt.timedelta(hours=1)
 LOCKED_OR_OFF = {"system_lockscreen", "system_displayoff", "system_sleep", "lockapp.exe"}
 AWAY = LOCKED_OR_OFF | {"system_idle"}
-ARCHIVE_QUERY_SECONDS = 6
 ARCHIVE_SETUP = r"\set QUIET 1" + "\nSET jit=off;\n"
 ARCHIVE_BUCKET_SECONDS = 3600
 _archive_cache = (None, ())
@@ -36,12 +35,19 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
     SELECT c.timestamp AS at, c.end_timestamp AS stop, c.os_pid AS pid, r.process_name AS name,
            r.executable_path AS path, r.parent_process FROM c LEFT JOIN public.dim_process_registry r USING(process_key)) f),
   'frame', (SELECT row_to_json(f) FROM (
-    SELECT h.timestamp AS at, h.current_fps AS fps, h.measurement_quality->'frame_source' AS source
+    SELECT h.timestamp AS at, {frame_rate} AS fps, h.measurement_quality->'frame_source' AS source,
+           h.measurement_quality ? 'game_displayed_fps' AS displayed
     FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.s AND h.timestamp <= b.e
-      AND jsonb_typeof(h.measurement_quality->'frame_source'->'pid') = 'number'
-      AND h.measurement_quality->'frame_source'->>'exe' <> '' AND ({valid_frame})
     ORDER BY h.timestamp DESC LIMIT 1) f));
-""".replace("{valid_frame}", VALID_FRAME_SQL)
+""".replace("{frame_rate}", FRAME_RATE_SQL)
+
+# The overlay classifies on a foreground change. Probe once per span, skipping its pending samples.
+DISPLAY_PROBE = """(SELECT h.measurement_quality ? 'game_displayed_fps'
+      AND h.measurement_quality->'frame_source'->>'foreground_match'='true'
+      AND lower(h.measurement_quality->'frame_source'->>'exe')={name} {pid}
+    FROM public.fact_system_hardware h WHERE h.timestamp>={span}.s AND h.timestamp<{span}.e
+      AND NOT coalesce(h.measurement_quality ? 'fps_identity_pending',false)
+    ORDER BY h.timestamp LIMIT 1)"""
 
 HISTORY_SQL = """
 WITH RECURSIVE b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
@@ -58,8 +64,9 @@ usage AS (
       AND a.start_time + a.duration_seconds * interval '1 second' > b.s {usage_filter}
 )
 SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s {focus_filter}
-UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
-"""
+UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process,{displayed}) FROM focus WHERE e>s;
+""".replace("{displayed}", DISPLAY_PROBE.format(span="focus", name="focus.name",
+    pid="AND h.measurement_quality->'frame_source'->>'pid'=focus.os_pid::text"))
 
 ARCHIVE_NAMES = """names(name) AS (
   (SELECT process_name FROM public.app_usage_logs ORDER BY process_name LIMIT 1)
@@ -72,16 +79,16 @@ ARCHIVE_ANCHORS_SQL = ARCHIVE_SETUP + "WITH RECURSIVE " + ARCHIVE_NAMES + """, b
   SELECT :'until_utc'::timestamptz AS e, greatest((SELECT min(start_time) FROM public.app_usage_logs),
          (SELECT min(timestamp) FROM public.fact_process_context WHERE is_foreground=1)) AS first_at
 ), anchors AS MATERIALIZED (
-  SELECT n.name,u.s,u.e FROM names n CROSS JOIN b CROSS JOIN LATERAL (
+  SELECT n.name,u.s,u.e,{displayed} AS displayed FROM names n CROSS JOIN b CROSS JOIN LATERAL (
     SELECT * FROM (
       SELECT a.start_time AS s,least(b.e,a.start_time+a.duration_seconds*interval '1 second') AS e
       FROM public.app_usage_logs a
       WHERE a.process_name=n.name AND a.start_time<b.e AND a.duration_seconds>0 OFFSET 0
     ) recorded ORDER BY s DESC LIMIT 12
-  ) u WHERE lower(n.name) = ANY(ARRAY(SELECT jsonb_array_elements_text('{hints}'::jsonb)))
+  ) u WHERE lower(n.name) <> ALL(ARRAY(SELECT jsonb_array_elements_text('{excluded}'::jsonb)))
 )
 SELECT DISTINCT jsonb_build_array(b.first_at,b.e,matched.process_name,matched.os_pid,
-                                  matched.executable_path,matched.parent_process)
+                                  matched.executable_path,matched.parent_process,a.displayed)
 FROM anchors a CROSS JOIN b CROSS JOIN LATERAL (
   SELECT r.process_name,c.os_pid,r.executable_path,r.parent_process FROM public.fact_process_context c
   JOIN public.dim_process_registry r USING(process_key)
@@ -89,8 +96,9 @@ FROM anchors a CROSS JOIN b CROSS JOIN LATERAL (
     AND c.timestamp>=a.s-interval '1 day' AND c.timestamp<a.e AND c.end_timestamp>a.s
     AND c.is_foreground=1 AND lower(r.process_name)=lower(a.name)
   ORDER BY c.timestamp DESC LIMIT 2
-) matched;
-"""
+) matched WHERE a.displayed OR lower(a.name) = ANY(ARRAY(SELECT jsonb_array_elements_text('{hints}'::jsonb)));
+""".replace("{displayed}", DISPLAY_PROBE.format(span="u", name="lower(n.name)", pid="")
+    ).replace("{excluded}", json.dumps(sorted(stem + ".exe" for stem in NON_GAME_STEMS)))
 
 
 def read_focus(until, *, later=dt.timedelta()):
@@ -126,12 +134,10 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
         focus_filter = "AND tstzrange(s,e) && (SELECT range_agg(tstzrange(s,e)) FROM focus WHERE e>s)"
     sql = HISTORY_SQL.format(registry=registry, registry_table=registry_table,
                              usage_filter=usage_filter, focus_filter=focus_filter, key_filter=key_filter)
-    if archive_names:
-        sql = ARCHIVE_SETUP + sql
-    rows = query(sql, after, until, timeout=timeout)
+    rows = query(ARCHIVE_SETUP + sql, after, until, timeout=timeout)
     usage, focus = defaultdict(list), defaultdict(list)
-    for s,e,name,pid,path,parent in rows:
-        spans = usage[name] if pid is None else focus[name,pid,path,parent]
+    for s,e,name,pid,path,parent,*display in rows:
+        spans = usage[name] if pid is None else focus[name,pid,path,parent,display == [True]]
         spans.append((parse_utc(s),parse_utc(e)))
     idle = usage["system_idle"]
     # AHK replaces the foreground executable with System_Hung while Windows reports
@@ -139,18 +145,19 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
     unnamed = merge(idle + usage["system_hung"])
     locked_or_off = merge(span for name in LOCKED_OR_OFF for span in usage[name])
     evidence, verdicts = [], {}
-    for (name,pid,path,parent),spans in focus.items():
+    for (name,pid,path,parent,displayed),spans in focus.items():
         if name in AWAY:
             continue
         joined = intersect(usage.get(name, ()), spans)
         unnamed_focus = intersect(unnamed, spans)
         if not joined and not unnamed_focus:
             continue
-        identity = path,parent
+        identity = path,parent,displayed
         if identity not in verdicts:
-            verdicts[identity] = classify(path,parent)
+            verdicts[identity] = classify(path,parent,displayed=displayed)
         kind,title = verdicts[identity]
         if kind == "game":
+            title = title or PureWindowsPath(path).name
             # Input idle can coexist with an observed game window. Lock and power states cannot.
             joined = [(a,b) for s,e in merge(joined + unnamed_focus)
                       for a,b in missing(intersect(locked_or_off, [(s,e)]),s,e)]
@@ -214,14 +221,16 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
     hints.update(name for name in windows if name.endswith(".exe"))
     hints.update(nvidia)
     values = json.dumps(sorted(hints), ensure_ascii=False).replace("'", "''")
+    # Share the existing deadline with the evidence and measurement queries.
     anchors = query(ARCHIVE_ANCHORS_SQL.replace("{hints}", values), until - DAY, until,
-                    timeout=min(ARCHIVE_QUERY_SECONDS, deadline-time.monotonic()))
+                    timeout=(deadline-time.monotonic()) / 2)
     # The indexed anchors identify executables, not the dates or number of sessions to return.
-    names = {name for _, _, name, _, path, parent in anchors if classify(path, parent)[0] == "game"}
+    names = {name for _, _, name, _, path, parent, displayed in anchors
+             if displayed or classify(path, parent)[0] == "game"}
     result = []
     if names and (lower := parse_utc(anchors[0][0])) < until:
         evidence = read_game_evidence(lower, until, archive_names=names,
-                                      timeout=min(ARCHIVE_QUERY_SECONDS, deadline-time.monotonic()))
+                                      timeout=(deadline-time.monotonic()) / 2)
         result = summarize_game_history(evidence, until, sessions_from=lower)["sessions"]
         if result:
             measured = measure and measure(result, evidence)
@@ -332,13 +341,22 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
         if name or active is not None:
             foreground = dict(at=format_utc(sampled), process_name=PureWindowsPath(name).name if name else None,
                               classification=category, game_name=title, active=active)
-    if (observation := current.get("frame")) and (source := observation["source"]):
-        frame = dict(at=observation["at"], fps=observation["fps"], process_name=PureWindowsPath(source["exe"]).name)
-        if (foreground and foreground["active"] is True and foreground["classification"] == "game"
-                and source.get("foreground_match") is True and source["pid"] == health.get("focus_pid")
+    # Inspect only the latest sample. A missing or warming display must not revive a previous frame.
+    if ((observation := current.get("frame")) and (source := observation["source"])
+            and source.get("exe") and type(source.get("pid")) is int):
+        displayed = observation.get("displayed") is True
+        frame = dict(at=observation["at"], fps=observation["fps"], process_name=PureWindowsPath(source["exe"]).name,
+                     fps_basis="displayed" if displayed else "mixed_estimate")
+        if (displayed and foreground and matches and same_name and not locked_or_off
+                and source.get("foreground_match") is True and source["pid"] == pid
                 and frame["process_name"].casefold() == foreground["process_name"].casefold()
                 and parse_utc(frame["at"]) >= max(since, parse_utc(focus["at"]))):
-            game_fps = frame["fps"]
+            if foreground["classification"] != "game":
+                kind,title = classify(focus.get("path"),focus.get("parent_process"),displayed=True)
+                if kind == "game":
+                    foreground.update(classification=kind,game_name=title,active=True)
+            if foreground["classification"] == "game" and foreground["active"] is True:
+                game_fps = frame["fps"]
     history = {"at": None, "played": None, "complete": False}
     if include_history:
         try:
@@ -347,7 +365,8 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
             pass
     if foreground and foreground["active"] is True and foreground["classification"] == "game":
         history = dict(history, played=True)
-    return dict(at=format_utc(until), foreground=foreground, frame=frame, game_fps=game_fps, history=history)
+    return dict(at=format_utc(until), foreground=foreground, frame=frame, game_fps=game_fps,
+                fps_basis="displayed", history=history)
 
 
 def read_live_game_status(until=None, *, timeout=5):
