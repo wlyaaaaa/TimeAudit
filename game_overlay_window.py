@@ -54,6 +54,10 @@ _SENSORS = {
 }
 
 
+def _beijing_clock():
+    return time.strftime("%H:%M:%S", time.gmtime(time.time() + 8 * 3600))
+
+
 def _read_sensors():
     """OverlayEditor owns the text. Read its Afterburner sources using the MAHM v2 SDK."""
     handle = _kernel.OpenFileMappingW(4, False, "MAHMSharedMemory")
@@ -88,7 +92,7 @@ def _read_sensors():
         if ct.string_at(view, 24) != header:
             return _BUSY
         if values:
-            values["clock"] = time.strftime("%H:%M:%S", time.localtime(stamp)), None
+            values["clock"] = _beijing_clock(), None
             return values
     finally:
         if view:
@@ -188,7 +192,7 @@ def _layout(text, api, fps, rgb):
             key = "api"
             result[key] = first, color
         elif re.fullmatch(r"\d{1,2}:\d\d:\d\d", first):
-            result["clock"] = first, color
+            result["clock"] = _beijing_clock(), color
             continue
         else:
             continue
