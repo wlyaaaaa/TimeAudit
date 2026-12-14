@@ -223,13 +223,12 @@ async def ensure_window_hang_probe_schema(pool):
 
 
 class ProcessActivityWorker:
-    def __init__(self):
+    def __init__(self, hardware=None):
         self.key_cache = {}      
         self.io_delta_cache = {} 
         self.path_elevation_cache = {} 
         self.minute_rollup_at = None
-        self.nvml_initialized = False
-        self.gpu_handle = None
+        self.hardware = hardware
         self.gpu_total_vram_gb = 0.0   # NVIDIA 独显整卡显存容量(GB)，每进程专用显存的物理上限
         self.num_cpus = psutil.cpu_count(logical=True) or 1   # 逻辑核数(9950X3D=32)，用于把每进程 CPU 归一化为整机占用%
 
@@ -266,7 +265,6 @@ class ProcessActivityWorker:
         self.public_network = PublicNetworkSampler()
         self.system_net_rates_kib = (None, None)
         
-        self._init_nvml()
         try_enable_debug_privilege()
         
         self.bg_thread = threading.Thread(target=self._run_background_telemetry, daemon=True)
@@ -295,20 +293,11 @@ class ProcessActivityWorker:
             self.collection_state_lock.release()
         return acquired
 
-    def _init_nvml(self):
-        with NVML_LOCK:
-            try:
-                pynvml.nvmlInit()
-                self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
-                self.nvml_initialized = True
-                try:
-                    # 整卡显存容量，用作每进程专用显存的物理上限。WDDM 下 PDH 的 Dedicated Usage 对
-                    # dwm 合成器等会聚合上报远超物理显存的虚高值(实测 dwm 达 68GB)，必须按此上限钳制。
-                    self.gpu_total_vram_gb = pynvml.nvmlDeviceGetMemoryInfo(self.gpu_handle).total / (1024 ** 3)
-                except Exception:
-                    pass
-            except:
-                self.nvml_initialized = False
+    @property
+    def gpu_handle(self):
+        # NVML is process-wide. A second init would keep a lost adapter alive
+        # across the hardware sampler's shutdown/reconnect. Borrow under NVML_LOCK.
+        return self.hardware.gpu_handle if self.hardware is not None else None
 
     @staticmethod
     def _pdh_add_counter(pdh, query, path):
@@ -544,11 +533,11 @@ class ProcessActivityWorker:
                         # 收紧到现实量级(实测整卡仅用 ~5.7GB，而 PDH 给 dwm 报 68GB)。
                         cap_gb = self.gpu_total_vram_gb
                         try:
-                            if self.nvml_initialized:
-                                with NVML_LOCK:
-                                    used_gb = pynvml.nvmlDeviceGetMemoryInfo(self.gpu_handle).used / (1024 ** 3)
-                                if used_gb > 0:
-                                    cap_gb = min(cap_gb, used_gb) if cap_gb > 0 else used_gb
+                            with NVML_LOCK:
+                                if self.gpu_handle is not None:
+                                    mem = pynvml.nvmlDeviceGetMemoryInfo(self.gpu_handle)
+                                    self.gpu_total_vram_gb = mem.total / (1024 ** 3)
+                                    cap_gb = min(mem.total, mem.used or mem.total) / (1024 ** 3)
                         except Exception:
                             pass
                         for name, val in self._read_pdh_pid_array(pdh, h_dedicated_mem):
@@ -577,11 +566,11 @@ class ProcessActivityWorker:
 
             temp_vram_map = {}
             temp_gpu_util_map = {}
-            if self.nvml_initialized:
+            with NVML_LOCK:
                 # 【核心修复】：WDDM 模式下 usedGpuMemory 恒为 None，原代码对 None 做除法
                 # 抛出 TypeError 后整轮采集被吞掉，导致显存/GPU 利用率永远为 0。
                 # 此处 NVML 仅作为兜底数据源（TCC/MIG 模式下才有值），并对两个接口分别做异常隔离。
-                with NVML_LOCK:
+                if self.gpu_handle is not None:
                     try:
                         for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
                             if nv_proc.usedGpuMemory is not None:
@@ -596,8 +585,6 @@ class ProcessActivityWorker:
                                 temp_gpu_util_map[sample.pid] = float(util)
                     except Exception:
                         pass
-            else:
-                self._init_nvml()
 
             # PDH (任务管理器同源) 数据优先覆盖 NVML —— GeForce WDDM 下唯一可靠的每进程 GPU 数据源
             temp_vram_map.update(temp_pdh_dedicated_gb)
@@ -697,8 +684,8 @@ class ProcessActivityWorker:
             local_gpu_util_map = dict(self.gpu_util_map_cache)
             system_send_rate, system_recv_rate = self.system_net_rates_kib
 
-        if not local_vram_map and self.nvml_initialized:
-            with NVML_LOCK:
+        with NVML_LOCK:
+            if not local_vram_map and self.gpu_handle is not None:
                 try:
                     for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
                         if nv_proc.usedGpuMemory is not None:
