@@ -17,6 +17,9 @@ nvidia-ml-py==13.610.43
 # PostgreSQL 异步高并发写入驱动（main.py 批量落库用）
 asyncpg==0.31.0
 
+# 游戏监控浮窗的抗锯齿文字、占用条和透明图层。
+Pillow==12.3.0
+
 # 说明：
 # - 本引擎其余底层调用（Win32 句柄、Wintrust 数字签名、PDH 性能计数器、NTDLL 进程快照）
 #   全部走 Python 自带的 ctypes，不需要 pywin32。

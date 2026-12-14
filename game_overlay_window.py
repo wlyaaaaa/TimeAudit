@@ -1,9 +1,12 @@
-"""Mirror Afterburner's active RTSS text on the fallback FPS thread only."""
+"""Draw the active RTSS design when the foreground game needs PresentMon."""
 import ctypes as ct
 from ctypes import wintypes as wt
+from functools import lru_cache
 import re
 import struct
 import time
+
+from PIL import Image, ImageDraw, ImageFont
 
 
 _kernel = ct.WinDLL("kernel32", use_last_error=True)
@@ -28,31 +31,73 @@ _bind(_user.ClientToScreen, _I, _H, _H)
 _bind(_user.CreateWindowExW, _H, _I, _S, _S, _I, _I, _I, _I, _I, _H, _H, _H, _H)
 _bind(_user.DestroyWindow, _I, _H)
 _bind(_user.ShowWindow, _I, _H, _I)
-_bind(_user.GetDC, _H, _H)
-_bind(_user.ReleaseDC, _I, _H, _H)
 _bind(_user.UpdateLayeredWindow, _I, _H, _H, _H, _H, _H, _H, _I, _H, _I)
 _bind(_user.PeekMessageW, _I, _H, _H, _I, _I, _I)
 _bind(_user.DispatchMessageW, ct.c_ssize_t, _H)
 _bind(_gdi.CreateCompatibleDC, _H, _H)
-_bind(_gdi.CreateCompatibleBitmap, _H, _H, _I, _I)
-_bind(_gdi.CreateFontW, _H, *([_I] * 13), _S)
+_bind(_gdi.CreateDIBSection, _H, _H, _H, _I, _H, _H, wt.DWORD)
 _bind(_gdi.DeleteDC, _I, _H)
 _bind(_gdi.SelectObject, _H, _H, _H)
 _bind(_gdi.DeleteObject, _I, _H)
-_bind(_gdi.SetBkMode, _I, _H, _I)
-_bind(_gdi.SetTextColor, _I, _H, _I)
-_bind(_gdi.SetBkColor, _I, _H, _I)
-_bind(_gdi.ExtTextOutW, _I, _H, _I, _I, _I, _H, _S, _I, _H)
-_bind(_gdi.TextOutW, _I, _H, _I, _I, _S, _I)
 
 _APIS = ("PM", "OGL", "DD", "D3D8", "D3D9", "D3D9Ex", "D3D10", "D3D11",
          "D3D12", "D3D12AFR", "Vulkan")
 _EX2 = 256 + 256 + 4096 + 262144  # RTSS_SHARED_MEMORY_OSD_ENTRY.szOSDEx2
 _BUSY = object()
+_SENSORS = {
+    b"GPU2 temperature": ("GPU", "°C"), b"GPU2 usage": ("GPU", "%"),
+    b"GPU2 core clock": ("GPU", "MHz"), b"GPU2 power": ("GPU", "W"),
+    b"GPU2 memory usage": ("MEM", "MB"), b"GPU2 memory clock": ("MEM", "MHz"),
+    b"CPU temperature": ("CPU", "°C"), b"CPU usage": ("CPU", "%"),
+    b"CPU clock": ("CPU", "MHz"), b"CPU power": ("CPU", "W"),
+    b"RAM usage": ("RAM", "MB"),
+}
+
+
+def _read_sensors():
+    """OverlayEditor owns the text. Read its Afterburner sources using the MAHM v2 SDK."""
+    handle = _kernel.OpenFileMappingW(4, False, "MAHMSharedMemory")
+    if not handle:
+        return None
+    view = None
+    try:
+        view = _kernel.MapViewOfFile(handle, 4, 0, 0, 32)
+        if not view:
+            return None
+        header = ct.string_at(view, 24)
+        sig, ver, base, count, stride, stamp = struct.unpack("<6I", header)
+        if (sig != 0x4D41484D or ver < 0x20000 or stride < 1324
+                or not count or abs(time.time() - stamp) > 4):
+            return None
+        _kernel.UnmapViewOfFile(view)
+        view = _kernel.MapViewOfFile(handle, 4, 0, 0, base + count * stride)
+        if not view:
+            return None
+        values = {}
+        for i in range(count):
+            entry = view + base + i * stride
+            key = _SENSORS.get(ct.string_at(entry, 260).partition(b"\0")[0])
+            if not key:
+                continue
+            value = ct.c_float.from_address(entry + 1300).value
+            if not -1e30 < value < 1e30:  # FLT_MAX marks unavailable readings.
+                continue
+            group, unit = key
+            values[group] = ("2" if group in ("GPU", "MEM") else "", None)
+            values[key] = (f"{value:.1f}" if unit == "W" else f"{value:.0f}", None)
+        if ct.string_at(view, 24) != header:
+            return _BUSY
+        if values:
+            values["clock"] = time.strftime("%H:%M:%S", time.localtime(stamp)), None
+            return values
+    finally:
+        if view:
+            _kernel.UnmapViewOfFile(view)
+        _kernel.CloseHandle(handle)
 
 
 def _read_osd(pid):
-    """Only open the existing section. A missing or cleared MSI slot means OSD off."""
+    """Follow the native layout's show/hide switch without claiming a second hotkey."""
     handle = _kernel.OpenFileMappingW(4, False, "RTSSSharedMemoryV2")
     if not handle:
         return None
@@ -85,143 +130,192 @@ def _read_osd(pid):
                 return None  # This process is already consuming the native overlay.
             settings = x, y, zoom or 4, rgb & 0xFFFFFF
             break
+        legacy = None
         for slot in range(slots, slots + n * stride, stride):
-            if ct.string_at(view + slot + 256, 15) != b"MSIAfterburner\0":
+            owner = ct.string_at(view + slot + 256, 32).partition(b"\0")[0]
+            if owner not in (b"RTSSOverlayEditor", b"MSIAfterburner"):
                 continue
             raw = ct.string_at(view + slot + _EX2, 32768).partition(b"\0")[0]
             if header != ct.string_at(view, 40):
                 return _BUSY
+            if owner == b"RTSSOverlayEditor":
+                if b"<FR>" not in raw or b"FPS" not in raw:
+                    return None
+                values = _read_sensors()
+                if values is _BUSY or not values:
+                    return values
+                return frame, values, api, (settings[0], settings[1], 4, settings[3])
             if raw.strip():
-                return frame, raw.decode("latin1"), api, settings
+                legacy = frame, raw.decode("latin1"), api, settings
+        return legacy
     finally:
         if view:
             _kernel.UnmapViewOfFile(view)
         _kernel.CloseHandle(handle)
 
 
-_GPU = ("67E4D3", "DEF8F3", "8BF7E6")  # label, reading, high load
-_CPU = ("B7ADFF", "EDEAFF", "C8BFFF")
-
-
-def _blend(start, end, t):
-    t = min(1, max(0, t))
-    return bytes(round(a + (b - a) * t) for a, b in zip(bytes.fromhex(start), bytes.fromhex(end))).hex()
-
-
-def _reading(group, value, unit):
-    if unit not in ("%", "°C") or not re.fullmatch(r"-?\d+(?:[.,]\d+)?", value):
-        return group[1]
-    n = float(value.replace(",", "."))
-    if unit == "%":
-        return _blend(group[1], group[2], n / 100)
-    # Temperature color stops are visual only. Afterburner's own alerts take priority.
-    if n <= 70:
-        return _blend(group[1], group[2], (n - 30) / 40)
-    if n <= 84:
-        return _blend(group[2], "FFC478", (n - 70) / 14)
-    return _blend("FFC478", "FF897F", (n - 84) / 12)
-
-
-def _palette(runs, styles):
-    for i, (x, y, scale, tag, text) in enumerate(runs):
-        if not i or runs[i - 1][1] != y:
-            group = None
-        value = text.strip()
-        label = re.fullmatch(r"(GPU|MEM|CPU|RAM)\d*", value)
-        if label:
-            group = _GPU if label[1] in ("GPU", "MEM") else _CPU
-        following = runs[i + 1] if i + 1 < len(runs) else None
-        unit = following[4].strip() if following and following[1] == y else ""
-        if tag in ("C3", "C250"):
-            color = styles[tag]
-        elif value in _APIS or value == "FPS" or unit == "FPS":
-            color = "FFDA94"
-        elif re.fullmatch(r"\d{1,2}:\d\d:\d\d", value):
-            color = "C2CCDF"
-        elif group:
-            if label or scale < 0:
-                color = group[0]
-            else:
-                color = "A3B4CC" if scale == 50 else _reading(group, value, unit)
-        else:
-            color = styles[tag]
-        yield x, y, scale, int.from_bytes(bytes.fromhex(color[-6:]), "little"), text
+_MINT, _BLUE = "#8DFAC7", "#A1B0FF"
+_WHITE, _UNIT = "#FAFAFE", "#DFE0EB"
+_WIDTH, _HEIGHT = 1310, 520  # Design coordinates, including the text outline.
 
 
 def _layout(text, api, fps, rgb):
-    """Afterburner text layout in half-character units, including the subscript GPU index."""
-    text = text.replace("<APP>", api).replace("<FR>", f"{fps:.0f}").replace("\r", "")
-    styles = {"C": f"{rgb:06X}", "S": "100", "A": "0"}
-    tag, scale, align = "C", 100, 0
-    x = y = end = width = 0
-    runs = []
-    for token in re.findall(r"<[^>]*>|[\n\t]|[^<\n\t]+", text):
-        if token == "\n":
-            x, y, end, align = 0, y + 1, 0, 0
-        elif token == "\t":
-            x = (x // 16 + 1) * 16
-        elif token.startswith("<"):
-            key, _, value = token[1:-1].partition("=")
-            if value:
-                styles[key] = value
-            elif key in styles:
-                if key.startswith("C"):
-                    tag = key
-                elif key.startswith("S"):
-                    scale = int(styles[key])
-                elif key.startswith("A"):
-                    x = max(x, end)
-                    align = int(styles[key])
+    """Read the MSI rows by unit. GPU and CPU do not use the same source order."""
+    if isinstance(text, dict):
+        return {**text, "api": (api, None), ("api", "FPS"): (f"{fps:.0f}", None)}
+    text = text.replace("<APP>", api).replace("<FR>", f"{fps:.0f}")
+    alerts = {k: "#" + v for k, v in re.findall(r"<(C3|C250)=([0-9A-Fa-f]{6})>", text)}
+    result = {}
+    alert = None
+    for line in text.split("\n"):
+        words = []
+        for tag, word in re.findall(r"<([^>]*)>|([^\s<]+)", line):
+            if tag.startswith("C") and "=" not in tag:
+                alert = alerts.get(tag)
+            elif word:
+                words.append((word, alert))
+        if not words:
+            continue
+        first, color = words.pop(0)
+        group = re.fullmatch(r"(GPU|MEM|CPU|RAM)(\d*)", first)
+        if group:
+            key, index = group.groups()
+            if len(words) % 2 and words[0][0].isdigit():
+                index = words.pop(0)[0]  # <S0>2<S> is a subscript, not a reading.
+            result[key] = index, color
+        elif first == api:
+            key = "api"
+            result[key] = first, color
+        elif re.fullmatch(r"\d{1,2}:\d\d:\d\d", first):
+            result["clock"] = first, color
+            continue
         else:
-            step = 1 if abs(scale) == 50 else 2
-            cells = len(token) * step
-            end = x + abs(align) * step
-            if align < 0:
-                x = max(x, end - cells)
-            if token.strip():
-                runs.append((x, y, scale, tag, token))
-            x += cells
-            width = max(width, x)
-    return list(_palette(runs, styles)), width, y + 1
+            continue
+        for (value, tint), (unit, unit_tint) in zip(words[::2], words[1::2]):
+            result[key, unit] = value, tint or unit_tint
+    return result
+
+
+@lru_cache(maxsize=32)
+def _font(bold, size):
+    return ImageFont.truetype("segoeuib.ttf" if bold else "tahoma.ttf", size)
+
+
+@lru_cache(maxsize=192)
+def _glyph(text, bold, size, color, weight, outline):
+    """Cache antialiased runs at their final scale, with a translucent dark keyline."""
+    font = _font(bold, size)
+    left, top, right, bottom = font.getbbox(text, anchor="ls")
+    pad = weight + outline + 2
+    width, height = right - left + 2 * pad, bottom - top + 2 * pad
+    patch = Image.new("RGBA", (width, height))
+    draw = ImageDraw.Draw(patch)
+    origin = pad - left, pad - top
+    draw.text(origin, text, color, font, anchor="ls", stroke_width=weight + outline,
+              stroke_fill=(0, 3, 14, 185))
+    if weight:
+        draw.text(origin, text, color, font, anchor="ls", stroke_width=weight)
+    patch = patch.resize(((width + 1) // 2, (height + 1) // 2), Image.Resampling.LANCZOS)
+    return patch, (left - pad) / 2, (top - pad) / 2, font.getlength(text) / 2
+
+
+def _render(layout, zoom=4, bounds=None):
+    """Return the transparent RGBA surface used by the desktop overlay."""
+    scale = 0.1625 * max(1, zoom)
+    if bounds:
+        scale = min(scale, bounds[0] / _WIDTH, bounds[1] / _HEIGHT)
+
+    def px(n):
+        return round(n * scale)
+
+    image = Image.new("RGBA", (max(1, px(_WIDTH)), max(1, px(_HEIGHT))))
+    draw = ImageDraw.Draw(image)
+    edge = max(1, px(4))
+
+    def put(text, x, y, size, color, bold=False, weight=0, right=False):
+        glyph, dx, dy, advance = _glyph(text, bold, max(1, px(size * 2)), color,
+                                         px(weight * 2), edge)
+        image.alpha_composite(glyph, (round(px(x) + dx - (advance if right else 0)),
+                                      round(px(y) + dy)))
+        return advance / scale
+
+    # The header expands for a four-digit frame rate or a longer graphics API.
+    if ("api", "FPS") in layout:
+        fps, alert = layout["api", "FPS"]
+        x = 15 + put(fps, 4, 109, 145, alert or _MINT, bold=True)
+        x += put("FPS", x, 90, 79, alert or _MINT, bold=True)
+        api, alert = layout["api"]
+        x = max(477, x + 62)
+        x += put(api, x, 90, 54, alert or _WHITE, weight=0.8)
+        x = max(705, x + 55)
+        if "clock" in layout:
+            draw.line((px(x), px(47), px(x), px(100)), _UNIT, max(1, px(2)))
+    else:
+        x = -52
+    if "clock" in layout:
+        clock, alert = layout["clock"]
+        put(clock, x + 58, 90, 54, alert or _WHITE, weight=0.8)
+
+    # The rule is solid at the left and fades out beyond the clock.
+    width = max(1, px(1297))
+    line = Image.new("RGBA", (width, max(1, px(2))), _WHITE)
+    fade = Image.frombytes("L", (width, 1), bytes(
+        round(232 - 194 * max(0, (i / width - 0.58) / 0.42)) for i in range(width)))
+    line.putalpha(fade.resize(line.size))
+    image.alpha_composite(line, (px(6), px(154)))
+
+    for row, key in enumerate(("GPU", "MEM", "CPU", "RAM")):
+        if key not in layout:
+            continue
+        index, alert = layout[key]
+        color, y = (_MINT if row < 2 else _BLUE), 248 + 88 * row
+        end = 4 + put(key, 4, y, 61, alert or color, bold=True)
+        if index:
+            put(index, end, y + 12, 45, alert or color, bold=True)
+
+        memory = key in ("MEM", "RAM")
+        columns = (("MB", 257), ("MHz", 525)) if memory else (
+            ("°C", 397), ("%", 646), ("MHz", 917), ("W", 1236))
+        for unit, x in columns:
+            if (key, unit) not in layout:
+                continue
+            value, alert = layout[key, unit]
+            advance = put(value, x, y, 62, alert or _WHITE, weight=1.4, right=not memory)
+            put(unit, x + (advance if memory else 0) + 10, y - 15, 40, alert or _UNIT)
+            if unit == "%" and re.fullmatch(r"\d+(?:[.,]\d+)?", value):
+                load = min(1, float(value.replace(",", ".")) / 100)
+                w, h = max(1, px(418)), max(1, px(30))
+                bar = Image.new("RGBA", (w, h))
+                brush = ImageDraw.Draw(bar)
+                brush.rounded_rectangle((0, 0, w - 1, h - 1), h // 2, (166, 171, 193, 74))
+                filled = round(load * w)
+                if filled:
+                    brush.rounded_rectangle((0, 0, filled - 1, h - 1), h // 2, alert or color)
+                bar = bar.resize(((w + 1) // 2, (h + 1) // 2), Image.Resampling.LANCZOS)
+                image.alpha_composite(bar, (px(515), px(y + 8)))
+    return image
 
 
 def _paint(hwnd, point, client, layout, zoom):
-    runs, columns, rows = layout
-    unit = max(1, min(zoom, (client.right - 6) // (3 * columns), (client.bottom - 6) // (11 * rows)))
-    size = wt.SIZE(columns * 3 * unit + 6, rows * 11 * unit + 6)
-    screen = _user.GetDC(None)
-    dc = _gdi.CreateCompatibleDC(screen)
-    bitmap = _gdi.CreateCompatibleBitmap(screen, size.cx, size.cy)
-    _user.ReleaseDC(None, screen)
-    fonts = {}
+    image = _render(layout, zoom, (client.right, client.bottom))
+    size = wt.SIZE(*image.size)
+    # UpdateLayeredWindow expects premultiplied BGRA in a top-down 32-bit DIB.
+    pixels = image.convert("RGBa").tobytes("raw", "BGRa")
+    header = struct.pack("<IiiHHIIiiII", 40, size.cx, -size.cy, 1, 32, 0, 0, 0, 0, 0, 0)
+    bits = _H()
+    dc = _gdi.CreateCompatibleDC(None)
+    bitmap = _gdi.CreateDIBSection(dc, header, 0, ct.byref(bits), None, 0)
     try:
-        if not bitmap or not dc or not _gdi.SelectObject(dc, bitmap):
+        if not dc or not bitmap or not _gdi.SelectObject(dc, bitmap):
             raise ct.WinError(ct.get_last_error())
-        key = 0x010101  # Leave the game visible around the glyphs and their black outline.
-        rect = wt.RECT(0, 0, size.cx, size.cy)
-        _gdi.SetBkColor(dc, key)
-        _gdi.ExtTextOutW(dc, 0, 0, 2, ct.byref(rect), None, 0, None)
-        _gdi.SetBkMode(dc, 1)
-        for col, row, scale, color, text in runs:
-            small = abs(scale) == 50
-            if small not in fonts:
-                width = (3 if small else 6) * unit
-                fonts[small] = _gdi.CreateFontW(-width * 3 // 2, width, 0, 0, 700, 0, 0, 0,
-                                                0, 0, 0, 4, 1, "Unispace")
-            _gdi.SelectObject(dc, fonts[small])
-            x, y = 3 + col * 3 * unit, 3 + (11 * row + (5 if scale < 0 else 0)) * unit
-            _gdi.SetTextColor(dc, 0)
-            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                _gdi.TextOutW(dc, x + dx, y + dy, text, len(text))
-            _gdi.SetTextColor(dc, color)
-            _gdi.TextOutW(dc, x, y, text, len(text))
+        ct.memmove(bits, pixels, len(pixels))
+        blend = bytes((0, 0, 255, 1))  # AC_SRC_OVER, AC_SRC_ALPHA
         if not _user.UpdateLayeredWindow(hwnd, None, ct.byref(point), ct.byref(size), dc,
-                                         ct.byref(wt.POINT()), key, None, 1):
+                                         ct.byref(wt.POINT()), 0, blend, 2):
             raise ct.WinError(ct.get_last_error())
     finally:
         _gdi.DeleteDC(dc)
-        for obj in [bitmap, *fonts.values()]:
-            _gdi.DeleteObject(obj)
+        _gdi.DeleteObject(bitmap)
 
 
 class GameOverlayWindow:
@@ -261,7 +355,7 @@ class GameOverlayWindow:
         if self._last == current:
             return
         layout = _layout(text, api, fps, rgb)
-        if not layout[0]:
+        if not layout:
             return self.hide()
         if not self._hwnd:
             # WS_EX_NOACTIVATE | LAYERED | TOOLWINDOW | TRANSPARENT | TOPMOST, WS_POPUP

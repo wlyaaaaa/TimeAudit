@@ -267,11 +267,11 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 ### 游戏左上角监控
 
-默认用 RTSS 显示，不排除游戏。前台游戏没有新鲜 RTSS 帧，但同一进程有 PresentMon 帧时，主采集器在游戏左上角补一层透明监控。帧率取自游戏，其余读数和显隐跟随 MSI Afterburner。沿用 `Ctrl+Shift+1` 显示、`Ctrl+Shift+2` 隐藏。切走、失去有效读数或 RTSS 恢复时撤下备用层。无需另开 DesktopOverlayHost 或第二个 PresentMon。
+所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏缺少新鲜 RTSS 帧、同一进程有 PresentMon 帧时，用透明浮窗补显示。切走、失去读数或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
-显卡和显存用薄荷青，CPU 和内存用浅紫，帧率用香槟金。备用浮窗的占用数字随负载加深组色，温度升高时逐渐偏向琥珀和珊瑚色。这是帮助扫读的变化，原有 Afterburner 报警颜色优先。原生监控使用同色系的固定配色。
+两路都按精修版排列。左上方是薄荷绿大号 FPS、图形接口和时钟。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。温度在前，两根动态占用条在同一列，随后是频率和功耗。原生布局和恢复文件在 [PCConfig](E:/PCConfig/tools/game-monitor/)，备用层依赖宿主 requirements.txt 中的 Pillow。
 
-排查时先核对前台进程、游戏识别结果和同一进程的帧来源，再查 RTSS 共享内存中 Afterburner 的监控文字。若两路都没有游戏帧、没有可用的监控文字，或只剩后台程序的帧，不能用旧值顶上。原生层有帧但被隐藏或遮住时不会强行补第二层。部分独占全屏游戏也可能遮住桌面浮窗。确认默认显示要看首次按键前的游戏画面，隐藏和重新显示各自看实际结果。操作前尊重本人当前游戏安排。
+排查时先核前台游戏的进程号、帧来源和新鲜度。检查 RTSSOverlayEditor 文字槽是否包含 <FR> 和 FPS，再看 MAHMSharedMemory 中 MSI Afterburner 的实时硬件读数。空白布局不显示，旧版 Afterburner 尚未切换时沿用其文字槽。两路都没有帧、原生层已在绘制、或主动隐藏时，不补第二层。部分独占全屏可能遮住桌面浮窗。验默认显示要看首次按键前的画面，另验隐藏和再显示。本人游戏中只读检查。
 
 ### 重启后硬件有读数，卡顿仍缺帧
 
