@@ -357,14 +357,23 @@ async def refresh_hours(conn, start, end):
         raise ValueError("cannot replace retired hours from absent raw rows")
     if end <= start:
         return
+    # The per-application window sorts by timestamp. A whole day spills a
+    # wide sort into temporary files alongside live telemetry writes. Keep
+    # each complete hour together and the caller's transaction unchanged.
+    await conn.execute("SET LOCAL work_mem = '64MB'")
     for kind in ("app", "system"):
         keys = ", process_name, executable_path" if kind == "app" else ""
         table = f"public.activity_{kind}_hour"
         await conn.execute(f"DELETE FROM {table} WHERE bucket_start >= $1 AND bucket_start < $2", start, end, timeout=MAINTENANCE_QUERY_TIMEOUT_SEC)
-        await conn.execute(f"""INSERT INTO {table}
+        insert = f"""INSERT INTO {table}
             SELECT date_trunc('hour', timestamp){keys}, {aggregate_columns()}
             FROM ({raw_source(kind == 'system', bounded_identities=True)}) raw
-            GROUP BY 1{keys}""", start, end, timeout=MAINTENANCE_QUERY_TIMEOUT_SEC)
+            GROUP BY 1{keys}"""
+        cursor = start
+        while cursor < end:
+            stop = cursor + dt.timedelta(hours=1) if kind == "app" else end
+            await conn.execute(insert, cursor, stop, timeout=MAINTENANCE_QUERY_TIMEOUT_SEC)
+            cursor = stop
         day_start = start.astimezone(CN).replace(hour=0)
         day_end = (end - dt.timedelta(microseconds=1)).astimezone(CN).replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1)
         day = f"public.activity_{kind}_day"

@@ -747,6 +747,11 @@ async def _run_collector():
     latest_cpu_usage = None
 
     async def _retention_when_cpu_available(pool):
+        # Let cold process registration finish before the two-day rollup
+        # competes with the first activity write for disk and WAL. Partition
+        # warmup has already run, and a failed lane cannot stall maintenance.
+        while "activity" not in progress and loop.time() - health_started_at < ACTIVITY_HEALTH_INITIAL_GRACE_SEC:
+            await asyncio.sleep(1)
         while latest_cpu_usage is not None and latest_cpu_usage >= 95:
             await asyncio.sleep(30)
         return await auto_retention_cleanup(pool)

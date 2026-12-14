@@ -736,6 +736,14 @@ class ProcessLifecycleWorker:
             return []
         return [row[0] for row in await conn.fetchmany(query, args)]
 
+    @classmethod
+    async def register_identities(cls, conn, identities):
+        # Both writers can discover the same processes at startup. Take
+        # conflicting registry rows in the same order within each batch.
+        ordered = sorted(identities, key=lambda row: tuple(v or "" for v in row[:5]) + row[5:])
+        ids = await cls._fetch_keys(conn, cls._REGISTER_PROCESS, ordered)
+        return dict(zip(ordered, ids, strict=True))
+
     async def _process_batch(self, pool, batch):
         # asyncpg also uses the acquire timeout for the shielded connection release.
         async with pool.acquire(timeout=CONNECTION_TIMEOUT_SEC) as conn:
@@ -780,8 +788,7 @@ class ProcessLifecycleWorker:
                     registrations[identity] = None
                 identities.append((key, identity))
 
-            ids = await self._fetch_keys(conn, self._REGISTER_PROCESS, list(registrations))
-            registered = dict(zip(registrations, ids, strict=True))
+            registered = await self.register_identities(conn, registrations)
             rows = []
             for event, (_, identity) in zip(batch, identities):
                 p_key = registered.get(identity, identity)
