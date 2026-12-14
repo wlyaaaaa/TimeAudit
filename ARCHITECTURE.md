@@ -30,6 +30,8 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 
 每轮的 CPU 总占用和公网收发速率随同硬件样本发布。CPU 总占用取 Windows `\Processor Information(_Total)\% Processor Utility`，由计数器按处理器频率折算，超过 100% 按 100% 显示。预热、采样中断和计数器不可用时留空。公网速率按物理网卡的公网 IP 流量计，排除本地流量及虚拟网卡重复计数，有线和 Wi-Fi 同时出网则合计。旧历史仍是采集当时的口径。
 
+硬件采集器统一连接和释放 NVIDIA 的 NVML 接口。进程采集在同一把锁内借用当前句柄，显示器重新枚举、显卡读数失效后会跟随硬件采集换用新句柄。主接口缺测时，已有的 LibreHardwareMonitor 采样可逐项补入 5 秒内的核心频率、显存频率、温度和负载。板卡功耗只用对应的瓦数读数，不用百分比或芯片功耗代替。
+
 同一轮读数写入 TrafficMonitor 的既有 `Local\TimeAudit.LiveMetrics.v2` 和供本机系统服务只读的 `Global\TimeAudit.LiveMetrics.v1`，由现有提权采集器每秒更新。后者为 120 字节小端结构 `<I4xQ13d`。顺序号为奇数表示正在写，读前读后必须是同一偶数。第二项是发布时的 Windows `GetTickCount64` 毫秒值，其后依次是公网发送/接收 B/s、CPU 占用 %、物理内存占用 %、CPU MHz/封装 W、GPU 核心 MHz/板卡 W/显存 MHz、CPU 封装 ℃、GPU 核心 ℃、探测 RTT ms、原样本的 Unix 秒。NaN 表示对应字段缺测。发布未完成、发布时钟无效或样本超过 3.5 秒时，消费者不认作当前值。
 
 - `context_worker.py`：窗口身份、标题、模式和聚焦时长，写 `fact_process_context`。前台切换按原采样时刻先写现有 `PendingTelemetry`，数据库恢复后顺序补写，数据库提交成功才清除本机副本。

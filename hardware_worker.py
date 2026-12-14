@@ -215,6 +215,7 @@ class HardwareTelemetryWorker:
         self.cached_lhm_gpu_usage = None    # LHM: Load/GPU Core，NVML 失效时的门控回退
         self.cached_lhm_gpu_core_temp = None
         self.cached_lhm_gpu_board_power = None
+        self.cached_lhm_clocks = {}
         self.stop_event = threading.Event()
         
         self.pdh_lock = threading.Lock()
@@ -281,12 +282,17 @@ class HardwareTelemetryWorker:
         with NVML_LOCK:
             try:
                 pynvml.nvmlInit()
-                self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                try:
+                    self.gpu_handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+                except Exception:
+                    pynvml.nvmlShutdown()
+                    raise
                 self.nvml_initialized = True
                 print("[🛸 硬件探针] NVIDIA NVML 驱动内核初始化成功。")
             except Exception as e:
                 print(f"[⚠️ 硬件探针] 显卡驱动初始化暂歇性失败: {e}")
                 self.nvml_initialized = False
+                self.gpu_handle = None
 
     def _init_pdh_cppc_engine(self):
         try:
@@ -1419,7 +1425,11 @@ class HardwareTelemetryWorker:
             if "nvidia" not in key:
                 continue
             value = cls._lhm_num(raw_value)
-            if key.endswith("/load/gpu core"):
+            if key.endswith(("/clocks/gpu core", "/clocks/gpu memory")) and str(raw_value).endswith(" MHz"):
+                clock = cls._valid_gpu_metric(value, 0.0, 100_000.0)
+                if clock is not None:
+                    result["gpu_core_clock" if key.endswith("core") else "gpu_mem_clock"] = int(clock)
+            elif key.endswith("/load/gpu core"):
                 result["gpu_usage"] = cls._valid_gpu_metric(value, 0.0, 100.0)
             elif key.endswith("/temperatures/gpu core"):
                 result["gpu_core_temp"] = cls._valid_gpu_metric(value, 0.0, 120.0)
@@ -1543,6 +1553,7 @@ class HardwareTelemetryWorker:
                         self.cached_lhm_gpu_usage = lhm_gpu_metrics["gpu_usage"]
                         self.cached_lhm_gpu_core_temp = lhm_gpu_metrics["gpu_core_temp"]
                         self.cached_lhm_gpu_board_power = lhm_gpu_metrics["gpu_board_power"]
+                        self.cached_lhm_clocks = {k: v for k, v in lhm_gpu_metrics.items() if k.endswith("_clock")}
 
                 for _ in range(10):
                     if self.stop_event.is_set():
@@ -1711,6 +1722,7 @@ class HardwareTelemetryWorker:
                     "gpu_usage": self.cached_lhm_gpu_usage,
                     "gpu_core_temp": self.cached_lhm_gpu_core_temp,
                     "gpu_board_power": self.cached_lhm_gpu_board_power,
+                    **self.cached_lhm_clocks,
                 }
 
             lhm_at = getattr(self, "_lhm_sample_monotonic", None)
@@ -2147,3 +2159,4 @@ class HardwareTelemetryWorker:
                 except Exception:
                     pass
                 self.nvml_initialized = False
+                self.gpu_handle = None

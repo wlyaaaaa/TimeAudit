@@ -1,6 +1,6 @@
 # 在 TrafficMonitor 悬浮窗显示 TimeAudit
 
-x64 TrafficMonitor 1.86 插件，从同一 Windows 登录会话的 TimeAudit 读取 12 项实时数据。某项缺测时显示 `--`。
+x64 TrafficMonitor 1.86 插件，从同一 Windows 登录会话的 TimeAudit 读取 12 项实时数据。某项缺测时显示 `--`。第三行依次是显卡核心频率、板卡功耗、显存频率。若这三项长期缺测而温度正常，先核实 [TimeAudit 的显卡采集](../ARCHITECTURE.md) 和共享内存里的对应字段。
 
 在本目录构建。`$llvm` 指向 LLVM 的 `bin` 目录，`$mingw` 指向 MinGW-w64 的 `x86_64-w64-mingw32` 目录。MinGW-w64 只提供 Windows 头文件和导入库，编译使用 MSVC 的 C++ ABI。
 

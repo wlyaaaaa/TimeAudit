@@ -719,7 +719,7 @@ async def _run_collector():
     started_at = datetime.datetime.now(datetime.timezone.utc)
     tracker = WindowStateTracker()
     hardware_worker = HardwareTelemetryWorker()
-    activity_worker = ProcessActivityWorker()
+    activity_worker = ProcessActivityWorker(hardware_worker)
     lifecycle_worker = ProcessLifecycleWorker(
         global_pid_key_map, PendingTelemetry(pending_telemetry.root / "lifecycle"),
     )
