@@ -139,7 +139,7 @@ async def run():
         print(f"    GPU 核心温度: {c['gpu_temp_min']:.1f} ~ {c['gpu_temp_max']:.1f}°C  越界={c['gt_oob']}")
         print(f"    GPU 热点温度: {c['hs_min']:.1f} ~ {c['hs_max']:.1f}°C  传感器零值={c['gt_zero']}/{c['hs_zero']}")
         print(f"    RAM 使用率: {c['ram_min']:.1f} ~ {c['ram_max']:.1f}%  越界={c['ram_oob']}")
-        print(f"    FPS:        {c['fps_min']:.1f} ~ {c['fps_max']:.1f}  负数={c['fps_neg']}")
+        print(f"    current_fps 原值（供末帧核对）: {c['fps_min']:.1f} ~ {c['fps_max']:.1f}  负数={c['fps_neg']}")
         print(f"    帧时间:     {c['ft_min']:.2f} ~ {c['ft_max']:.2f}ms  负数={c['ft_neg']}")
         print(f"    CPU 功耗:   {c['cpu_pw_min']:.1f} ~ {c['cpu_pw_max']:.1f}W  负数={c['cpu_pw_neg']}")
         print(f"    GPU 功耗:   {c['gpu_pw_min']:.1f} ~ {c['gpu_pw_max']:.1f}W  负数={c['gpu_pw_neg']}")
@@ -194,7 +194,7 @@ async def run():
                 COUNT(*) as total
             FROM public.fact_system_hardware
         """)
-        print(f"\n  [2d] FPS 零值分析 (关键!):")
+        print(f"\n  [2d] 原始帧字段零值分析:")
         print(f"    current_fps = 0: {fps_zero['fps_zero']}/{fps_zero['total']} ({fps_zero['fps_zero']/fps_zero['total']*100:.1f}%)")
         print(f"    average_fps = 0: {fps_zero['avg_zero']}/{fps_zero['total']} ({fps_zero['avg_zero']/fps_zero['total']*100:.1f}%)")
         print(f"    one_percent_low = 0: {fps_zero['low_zero']}/{fps_zero['total']} ({fps_zero['low_zero']/fps_zero['total']*100:.1f}%)")
@@ -219,7 +219,7 @@ async def run():
         print(f"    GPU热点-核心>30°C(异常): {phys['hotspot_gap_huge']} {'⚠️' if phys['hotspot_gap_huge'] > 0 else '✅'}")
         print(f"    CPU空闲但功耗>100W(异常): {phys['idle_high_power']} {'⚠️' if phys['idle_high_power'] > 0 else '✅'}")
         print(f"    GPU空闲但功耗>100W(异常): {phys['gpu_idle_high_power']} {'⚠️' if phys['gpu_idle_high_power'] > 0 else '✅'}")
-        print(f"    FPS与帧时间严重不一致: {phys['fps_ft_mismatch']} {'⚠️' if phys['fps_ft_mismatch'] > 0 else '✅'}")
+        print(f"    current_fps 原值与末帧耗时严重不一致: {phys['fps_ft_mismatch']} {'⚠️' if phys['fps_ft_mismatch'] > 0 else '✅'}")
         print(f"    CPU Vcore > 1.6V(危险): {phys['vcore_danger']} {'❌' if phys['vcore_danger'] > 0 else '✅'}")
         print(f"    GPU Vcore > 1.2V(危险): {phys['gvcore_danger']} {'⚠️' if phys['gvcore_danger'] > 0 else '✅'}")
     

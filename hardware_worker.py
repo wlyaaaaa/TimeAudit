@@ -160,7 +160,7 @@ class HardwareTelemetryWorker:
     RTSS_FRAME_FRESH_MILLISECONDS = 2000
     RTSS_PRESENTMON_SUPPRESS_SECONDS = 3.0
     RTSS_DESKTOP_RENDERERS = frozenset({"wallpaper32.exe", "wallpaper64.exe"})
-    _overlay_probe = _overlay_key = None
+    _overlay_probe = _overlay_key = _overlay_observation = None
 
     def __init__(self):
         self._last_render_ts = 0.0   # 最近一次检测到活跃渲染的 monotonic 时刻
@@ -645,15 +645,15 @@ class HardwareTelemetryWorker:
                     frame_time_jitter = abs(last_value - previous_value) / 1000.0
 
         period = (time1 - time0) & 0xFFFFFFFF
-        average_fps = 1000.0 * frames / period if frames and period else None
-        if average_fps is None and len(entry) >= 5028:
+        average_frames = frames if frames >= 2 and period else 0
+        average_fps = 1000.0 * frames / period if average_frames else None
+        if average_fps is None and len(frame_times_us) >= 2:
+            average_frames = len(frame_times_us)
             buffer_fps_tenths = cls._rtss_u32(entry, 5024)
             if 5 <= buffer_fps_tenths <= 100_000:
                 average_fps = buffer_fps_tenths / 10.0
-        if average_fps is None and frame_times_us:
-            average_fps = 1_000_000.0 / (
-                sum(frame_times_us) / len(frame_times_us)
-            )
+            else:
+                average_fps = 1_000_000.0 * average_frames / sum(frame_times_us)
 
         one_percent_low_fps = None
         if len(entry) >= 9180:
@@ -671,6 +671,7 @@ class HardwareTelemetryWorker:
         return {
             "current_fps": current_fps,
             "average_fps": average_fps,
+            "fps_average_frames": average_frames,
             "one_percent_low_fps": one_percent_low_fps,
             "frametime_ms": frame_time_us / 1000.0,
             "frametime_jitter": frame_time_jitter,
@@ -1871,6 +1872,22 @@ class HardwareTelemetryWorker:
             return reject(reason)
         return histogram(start, wall, "rtss", bins)
 
+    def _foreground_game(self, quality, now):
+        """Copy the overlay thread's decision and reading atomically, without doing catalog I/O."""
+        pid, app = self.active_foreground_pid, self.active_foreground_app
+        self._overlay_probe = (now, pid, app)
+        if not pid or not app:
+            return False
+        key = pid, self._normalize_presentmon_application(app)
+        observation = self._overlay_observation
+        if not observation or observation[0] != key:
+            quality["fps_identity_pending"] = True
+            return False
+        _, game, fps, expiry = observation
+        if game:
+            quality["game_displayed_fps"] = fps if time.perf_counter() <= expiry else None
+        return game
+
     def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):
         self.active_foreground_app = foreground_app_name if foreground_app_name else ""
         self.active_foreground_pid = (
@@ -1992,11 +2009,15 @@ class HardwareTelemetryWorker:
         system_dpc_latency = self.dpc_checker.get_latency_us()
 
         current_fps = average_fps = one_percent_low_fps = frametime_ms = frametime_jitter = None
+        game = self._foreground_game(measurement_quality, now_ts)
         rtss_fps = self._read_rtss_fps_snapshot(self.active_foreground_pid)
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
+        if game and frame_source and (not frame_source['foreground_match']
+                or self._normalize_presentmon_application(frame_source['exe'])
+                != self._normalize_presentmon_application(self.active_foreground_app)):
+            rtss_fps = frame_source = None
         frametimes = []
         native = bool(frame_source and frame_source['foreground_match'])
-        self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app)
         if native:
             with self._fps_state_lock:
                 self._rtss_frame_seen_monotonic = now_ts
@@ -2014,17 +2035,21 @@ class HardwareTelemetryWorker:
 
             current_fps = 1000.0 / ft
             one_percent_low_fps = 1000.0 / sorted_ft[low_99_idx]
-            average_fps = 1000.0 / (sum(frametimes) / len(frametimes))
+            if len(frametimes) >= 2:
+                average_fps = 1000.0 / (sum(frametimes) / len(frametimes))
             frametime_ms = ft
             frametime_jitter = abs(frametimes[-1] - frametimes[-2]) if len(frametimes) > 1 else 0.0
-            frame_source = dict(pid=self.active_foreground_pid,
-                exe=self.active_foreground_app.replace('\\', '/').rsplit('/', 1)[-1], foreground_match=True)
         elif rtss_fps:
             current_fps = rtss_fps["current_fps"]
             average_fps = rtss_fps["average_fps"]
             one_percent_low_fps = rtss_fps["one_percent_low_fps"]
             frametime_ms = rtss_fps["frametime_ms"]
             frametime_jitter = rtss_fps["frametime_jitter"]
+        if frametimes or (game and not frame_source):
+            frame_source = dict(pid=self.active_foreground_pid,
+                exe=self.active_foreground_app.replace('\\', '/').rsplit('/', 1)[-1], foreground_match=True)
+        measurement_quality['fps_average_frames'] = (
+            len(frametimes) if frametimes else (rtss_fps or {}).get("fps_average_frames", 0))
         measurement_quality['frame_source'] = frame_source
         game_histogram = self._game_frame_histogram(frame_source, rtss_fps, bool(frametimes), measurement_quality)
         if game_histogram is not None:
@@ -2035,15 +2060,15 @@ class HardwareTelemetryWorker:
             presentmon_started = self._presentmon_started_monotonic
             presentmon_error = self._presentmon_error
             rtss_mapping_available = self._rtss_mapping_available
-        game = getattr(self, "_overlay_key", None)
+        presentmon_frame = bool(frametimes) or (not rtss_fps and measurement_quality.get("game_displayed_fps") is not None)
         fps_capture_status, fps_capture_detail = self._resolve_fps_capture_state(
             rtss_mapping_available=rtss_mapping_available,
             rtss_has_frame=bool(rtss_fps and not frametimes),
             source_available=(
                 gpu_metrics_source in {"nvml", "lhm"} and gpu_usage is not None
             ),
-            render_active=self._render_active() or bool(game and game[0] == self.active_foreground_pid),
-            presentmon_has_frame=bool(frametimes),
+            render_active=self._render_active() or game,
+            presentmon_has_frame=presentmon_frame,
             started_monotonic=(
                 presentmon_started
                 if presentmon_started is not None
@@ -2052,7 +2077,7 @@ class HardwareTelemetryWorker:
             now_monotonic=now_ts,
             error_detail=presentmon_error,
         )
-        if fps_capture_status == "active" and frametimes:
+        if fps_capture_status == "active" and presentmon_frame:
             fps_capture_detail = (
                 "presentmon_foreground_frame"
             )

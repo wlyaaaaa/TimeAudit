@@ -32,7 +32,7 @@ FRESHNESS_SECONDS = 60
 QUERY_TIMEOUT_SECONDS = 14
 MAX_OUTPUT_BYTES = 1_048_576
 CONTAINER_NAME = "audit-postgres"
-AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
+AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_estimated_samples fps_rejected_samples fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
 
 STATE_NAMES = {
     "System_CollectionGap": "collection_gap", "System_Sleep": "sleep",
@@ -64,6 +64,9 @@ def format_utc(value: dt.datetime) -> str:
     )
 
 
+FRAME_RATE_SQL = """public.frame_rate(h.measurement_quality, h.average_fps, h.fps_capture_status,
+                    h.current_fps, h.frametime_jitter)"""
+
 VALID_FRAME_SQL = """CASE WHEN h.current_fps BETWEEN 0.5 AND 1000 THEN
       ((h.fps_capture_detail = 'rtss_shared_memory_frame'
           AND h.measurement_quality->>'fps_current_semantics' = 'latest_frame_reciprocal')
@@ -92,9 +95,13 @@ hardware AS (
     h.gpu_hotspot_temp, h.gpu_board_power, h.system_ram_usage_pct,
     h.disk_max_latency_ms, h.network_ping_ms, h.is_packet_loss,
     h.fps_capture_status, h.measurement_quality, h.collector_instance_id,
-    {valid_frame} AS valid_frame
+    {rate} AS rate,
+    ({valid_frame}) OR (h.fps_capture_status='active' AND h.fps_capture_detail IN
+       ('rtss_shared_memory_frame','presentmon_foreground_frame') AND h.frametime_ms BETWEEN 0.1 AND 2000
+       AND abs(h.frametime_ms-1000.0/nullif(h.current_fps,0))<0.001) AS valid_frame
   FROM public.fact_system_hardware h, bounds b
   WHERE h."timestamp" > b.t_from AND h."timestamp" <= b.t_to
+  OFFSET 0
 ),
 hardware_gaps AS (
   SELECT
@@ -151,10 +158,12 @@ hardware_summary AS (
     MAX(network_ping_ms)::bigint AS network_ping_max_ms,
     COUNT(*) FILTER (WHERE is_packet_loss = 1)::bigint AS packet_loss_samples,
 
-    COUNT(*) FILTER (WHERE current_fps > 0)::bigint AS fps_positive_sample_count,
-    COUNT(*) FILTER (WHERE valid_frame)::bigint AS fps_sample_count,
-    ROUND(AVG(current_fps) FILTER (WHERE valid_frame)::numeric, 3) AS fps_avg,
-    ROUND(MIN(current_fps) FILTER (WHERE valid_frame)::numeric, 3) AS fps_min,
+    COUNT(*) FILTER (WHERE current_fps > 0 OR rate > 0)::bigint AS fps_positive_sample_count,
+    COUNT(rate) AS fps_sample_count,
+    COUNT(rate) FILTER (WHERE measurement_quality->>'game_displayed_fps' IS NULL) AS fps_estimated_samples,
+    COUNT(*) FILTER (WHERE current_fps>0 AND rate IS NULL) AS fps_rejected_samples,
+    ROUND(AVG(rate)::numeric, 3) AS fps_avg,
+    ROUND(MIN(rate)::numeric, 3) AS fps_min,
     ROUND(AVG(one_percent_low_fps) FILTER (
       WHERE valid_frame AND one_percent_low_fps BETWEEN 0.1 AND 1000
     )::numeric, 3) AS fps_one_percent_low_avg,
@@ -315,7 +324,7 @@ FROM (
   CROSS JOIN coverage_summary c
   CROSS JOIN bounds b
 ) summary_row;
-""".replace("{valid_frame}", VALID_FRAME_SQL).replace("{activity_states}", ACTIVITY_STATE_SQL).strip()
+""".replace("{valid_frame}", VALID_FRAME_SQL).replace("{rate}", FRAME_RATE_SQL).replace("{activity_states}", ACTIVITY_STATE_SQL).strip()
 
 
 def query_aggregate(
@@ -458,7 +467,8 @@ def build_summary(
 
     fps_positive_samples = _int(aggregate.get("fps_positive_sample_count"))
     fps_samples = _int(aggregate.get("fps_sample_count"))
-    fps_rejected_samples = max(0, fps_positive_samples - fps_samples)
+    fps_rejected_samples = _int(aggregate["fps_rejected_samples"])
+    estimated = _int(aggregate["fps_estimated_samples"])
     recorded = _int(aggregate.get("recorded_coverage_seconds"))
     overlap = _int(aggregate.get("cross_state_overlap_seconds"))
     return {
@@ -535,6 +545,8 @@ def build_summary(
             "positive_frame_samples": fps_positive_samples,
             "valid_frame_samples": fps_samples,
             "rejected_positive_samples": fps_rejected_samples,
+            "fps_estimated_samples": estimated,
+            "fps_basis": ("mixed_estimate" if estimated else "displayed") if fps_samples else None,
             "fps_average": _float(aggregate.get("fps_avg")),
             "fps_minimum": _float(aggregate.get("fps_min")),
             "one_percent_low_fps_average": _float(aggregate.get("fps_one_percent_low_avg")),
@@ -564,7 +576,7 @@ def build_summary(
             "causality": "correlation_only",
             "data_gap_meaning": "sleep_power_off_or_collection_gap",
             "scheduler_jitter_meaning": "not_kernel_dpc_latency",
-            "fps_validity": "source_aware_latest_frame_or_legacy_rtss_window",
+            "fps_validity": "displayed_or_estimated_batch_or_multiframe_window",
         },
         "privacy": {
             "raw_samples_included": False,

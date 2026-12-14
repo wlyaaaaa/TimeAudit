@@ -13,7 +13,39 @@ CREATE TABLE IF NOT EXISTS public.hardware_frame_minute (
     lo real, ft real
 ) WITH (fillfactor=80);
 
--- Same sample acceptance as PCConfig addmc8x panel 2. Missing fields stay missing.
+-- Keep the older rolling-window series separate from the batch estimate.
+CREATE OR REPLACE FUNCTION public.frame_window(q jsonb, av real, state text, raw_fps real, jitter real)
+RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN state='active' AND av>0
+         AND NOT coalesce(q ?| ARRAY['game_displayed_fps','fps_identity_pending'],false)
+         AND (CASE WHEN q ? 'fps_average_frames' THEN (q->>'fps_average_frames')::int>=2
+                   ELSE jitter>0 AND raw_fps>0 AND av<>raw_fps END) THEN av::double precision END
+$$;
+
+-- An explicit null means a foreground game with no measured display rate.
+-- Only old data and non-game sources may use batch or multi-frame estimates.
+CREATE OR REPLACE FUNCTION public.frame_rate(q jsonb, av real, state text,
+    raw_fps real DEFAULT NULL, jitter real DEFAULT NULL)
+RETURNS double precision LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
+DECLARE
+    batch jsonb;
+    duration double precision;
+BEGIN
+    IF q ? 'fps_identity_pending' THEN RETURN NULL; END IF;
+    IF q ? 'game_displayed_fps' THEN
+        RETURN (q->>'game_displayed_fps')::double precision;
+    END IF;
+    IF state IS DISTINCT FROM 'active' THEN RETURN NULL; END IF;
+    batch := q->'game_frame_histogram';
+    IF batch->>'source' IN ('rtss','presentmon') AND (batch->>'frame_count')::bigint >= 0 THEN
+        duration := extract(epoch FROM (batch->>'end')::timestamptz - (batch->>'start')::timestamptz);
+        IF duration BETWEEN 0.5 AND 2 THEN RETURN (batch->>'frame_count')::bigint / duration; END IF;
+        RETURN NULL;
+    END IF;
+    RETURN public.frame_window(q,av,state,raw_fps,jitter);
+END $$;
+
+-- Preserve independent frame-time checks, even when the display sample is missing.
 CREATE OR REPLACE FUNCTION public.frame_valid(current_fps real, average_fps real,
     frametime_ms real, fps_capture_status text, fps_capture_detail text, measurement_quality jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
@@ -28,25 +60,44 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
         ELSE false END
 $$;
 
+-- Invalidate pre-migration minutes only once. A retry resumes unfinished slots.
+ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS fps_estimated boolean;
+ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS rate_sum double precision NOT NULL DEFAULT 0;
+ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS rate_count int NOT NULL DEFAULT 0;
+ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS window_sum double precision;
+ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS window_count int NOT NULL DEFAULT 0;
+ALTER TABLE public.hardware_frame_minute ALTER COLUMN window_sum SET DEFAULT 0;
+ALTER TABLE public.hardware_frame_minute ALTER COLUMN fps_estimated SET DEFAULT false;
+
 -- A conflict on the hardware timestamp does not fire an AFTER INSERT trigger.
 CREATE OR REPLACE FUNCTION public.frame_add_sample() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     slot timestamptz := date_trunc('minute', NEW.timestamp);
     ok boolean;
     has_avg boolean;
+    rate double precision;
+    estimated boolean;
+    win double precision;
 BEGIN
     IF slot < date_trunc('minute', statement_timestamp()) - interval '8 days' THEN RETURN NULL; END IF;
     ok := public.frame_valid(NEW.current_fps, NEW.average_fps, NEW.frametime_ms,
                             NEW.fps_capture_status, NEW.fps_capture_detail, NEW.measurement_quality);
     has_avg := ok AND NEW.average_fps BETWEEN 0.5 AND 1000;
+    rate := public.frame_rate(NEW.measurement_quality, NEW.average_fps, NEW.fps_capture_status,
+                              NEW.current_fps, NEW.frametime_jitter);
+    win := public.frame_window(NEW.measurement_quality, NEW.average_fps, NEW.fps_capture_status,
+                              NEW.current_fps, NEW.frametime_jitter);
+    estimated := win IS NOT NULL OR (rate IS NOT NULL AND NEW.measurement_quality->>'game_displayed_fps' IS NULL);
     INSERT INTO public.hardware_frame_minute AS t
-        (m, samples, cur_sum, cur_count, av_sum, av_count, lo, ft)
+        (m, samples, cur_sum, cur_count, av_sum, av_count, lo, ft, fps_estimated, rate_sum, rate_count, window_sum, window_count)
     VALUES (slot, 1, CASE WHEN ok THEN NEW.current_fps ELSE 0 END, CASE WHEN ok THEN 1 ELSE 0 END,
             CASE WHEN has_avg THEN NEW.average_fps ELSE 0 END, CASE WHEN has_avg THEN 1 ELSE 0 END,
             CASE WHEN ok AND NEW.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN NEW.one_percent_low_fps END,
-            CASE WHEN ok THEN NEW.frametime_ms END)
+            CASE WHEN ok THEN NEW.frametime_ms END, estimated, coalesce(rate,0), (rate IS NOT NULL)::int, coalesce(win,0), (win IS NOT NULL)::int)
     ON CONFLICT (m) DO UPDATE SET
-        samples = t.samples + 1,
+        samples = t.samples + 1, fps_estimated = CASE WHEN t.fps_estimated IS NOT NULL THEN t.fps_estimated OR excluded.fps_estimated END,
+        window_sum = t.window_sum + excluded.window_sum, window_count = t.window_count + excluded.window_count,
+        rate_sum = t.rate_sum + excluded.rate_sum, rate_count = t.rate_count + excluded.rate_count,
         cur_sum = t.cur_sum + excluded.cur_sum, cur_count = t.cur_count + excluded.cur_count,
         av_sum = t.av_sum + excluded.av_sum, av_count = t.av_count + excluded.av_count,
         lo = least(t.lo, excluded.lo), ft = greatest(t.ft, excluded.ft);
@@ -61,12 +112,16 @@ BEGIN
 END $$;
 
 -- Inclusive bounds, including a sample precisely on the requested upper minute.
-CREATE OR REPLACE FUNCTION public.frame_raw(first_at timestamptz, last_at timestamptz)
+CREATE OR REPLACE FUNCTION public.frame_raw_stats(first_at timestamptz, last_at timestamptz)
 RETURNS TABLE(m timestamptz, samples int, cur_sum double precision, cur_count int,
-              av_sum double precision, av_count int, lo real, ft real)
+              av_sum double precision, av_count int, lo real, ft real, fps_estimated boolean, rate_sum double precision, rate_count int,
+              window_sum double precision, window_count int)
 LANGUAGE sql STABLE AS $$
     WITH r AS MATERIALIZED (
         SELECT timestamp, current_fps, average_fps, one_percent_low_fps, frametime_ms,
+               public.frame_window(measurement_quality, average_fps, fps_capture_status, current_fps, frametime_jitter) AS win,
+               public.frame_rate(measurement_quality, average_fps, fps_capture_status, current_fps, frametime_jitter) AS rate,
+               measurement_quality->>'game_displayed_fps' IS NULL AS estimated,
                public.frame_valid(current_fps, average_fps, frametime_ms,
                                   fps_capture_status, fps_capture_detail, measurement_quality) AS ok
         FROM public.fact_system_hardware WHERE timestamp BETWEEN first_at AND last_at
@@ -76,8 +131,47 @@ LANGUAGE sql STABLE AS $$
            sum(average_fps::float8) FILTER (WHERE ok AND average_fps BETWEEN 0.5 AND 1000),
            count(*) FILTER (WHERE ok AND average_fps BETWEEN 0.5 AND 1000)::int,
            min(one_percent_low_fps) FILTER (WHERE ok AND one_percent_low_fps BETWEEN 0.1 AND 1000),
-           max(frametime_ms) FILTER (WHERE ok)
+           max(frametime_ms) FILTER (WHERE ok), bool_or(win IS NOT NULL OR (rate IS NOT NULL AND estimated)),
+           sum(rate), count(rate)::int, sum(win), count(win)::int
     FROM r GROUP BY 1
+$$;
+
+CREATE OR REPLACE FUNCTION public.frame_raw(first_at timestamptz, last_at timestamptz)
+RETURNS TABLE(m timestamptz, samples int, cur_sum double precision, cur_count int,
+              av_sum double precision, av_count int, lo real, ft real)
+LANGUAGE sql STABLE AS $$
+    SELECT m, samples, cur_sum, cur_count, av_sum, av_count, lo, ft
+    FROM public.frame_raw_stats(first_at,last_at)
+$$;
+
+CREATE OR REPLACE FUNCTION public.frame_minutes(first_at timestamptz, last_at timestamptz, with_basis boolean)
+RETURNS TABLE(m timestamptz, cur double precision, av double precision, lo real, ft real, fps_estimated boolean)
+LANGUAGE sql STABLE AS $$
+    WITH slots AS MATERIALIZED (
+        SELECT g.slot, t.cur_sum, t.cur_count, t.av_sum, t.av_count, t.rate_sum, t.rate_count, t.window_sum, t.window_count, t.lo, t.ft, t.fps_estimated,
+               t.ready IS TRUE AND (NOT with_basis OR t.window_sum IS NOT NULL) AND g.slot > date_trunc('minute', first_at)
+                   AND g.slot < date_trunc('minute', last_at) AS use_summary
+        FROM generate_series(date_trunc('minute',first_at), date_trunc('minute',last_at),
+                             interval '1 minute') g(slot)
+        LEFT JOIN public.hardware_frame_minute t ON t.m = g.slot
+    )
+    SELECT s.slot, CASE WHEN with_basis THEN s.rate_sum / nullif(s.rate_count,0) ELSE s.cur_sum / nullif(s.cur_count,0) END,
+           CASE WHEN with_basis THEN s.window_sum / nullif(s.window_count,0) ELSE s.av_sum / nullif(s.av_count,0) END, s.lo, s.ft, with_basis AND s.fps_estimated
+    FROM slots s WHERE use_summary
+    UNION ALL
+    -- Missing slots (including downtime) and both partial edges need the original bounds.
+    SELECT s.slot, CASE WHEN with_basis THEN r.rate_sum / nullif(r.rate_count,0) ELSE r.cur_sum / nullif(r.cur_count,0) END,
+           CASE WHEN with_basis THEN r.window_sum / nullif(r.window_count,0) ELSE r.av_sum / nullif(r.av_count,0) END, r.lo, r.ft, with_basis AND coalesce(r.fps_estimated,false)
+    FROM slots s LEFT JOIN LATERAL public.frame_raw_stats(greatest(s.slot,first_at),
+         least(s.slot + interval '1 minute' - interval '1 microsecond',last_at)) r ON true
+    WHERE NOT use_summary
+$$;
+
+-- The legacy viewer labels cur as a single-frame reciprocal. Do not put a rate there.
+CREATE OR REPLACE FUNCTION public.frame_minutes(first_at timestamptz, last_at timestamptz)
+RETURNS TABLE(m timestamptz, cur double precision, av double precision, lo real, ft real)
+LANGUAGE sql STABLE AS $$
+    SELECT m, cur, av, lo, ft FROM public.frame_minutes(first_at,last_at,false)
 $$;
 
 -- Reserve the history before attaching. Include the next minute for clock rollover.
@@ -99,45 +193,27 @@ COMMIT;
 CREATE OR REPLACE FUNCTION pg_temp.fill_frame_minutes(a timestamptz, b timestamptz)
 RETURNS void LANGUAGE sql AS $$
     WITH pending AS MATERIALIZED (
-        SELECT m, samples FROM public.hardware_frame_minute WHERE NOT ready AND m >= a AND m < b
-    ), raw AS MATERIALIZED (SELECT * FROM public.frame_raw(a,b - interval '1 microsecond'))
+        SELECT m, samples FROM public.hardware_frame_minute WHERE (NOT ready OR window_sum IS NULL) AND m >= a AND m < b
+    ), raw AS MATERIALIZED (SELECT * FROM public.frame_raw_stats(a,b - interval '1 microsecond'))
     UPDATE public.hardware_frame_minute t SET
-        ready = true, samples = coalesce(r.samples,0),
+        window_sum=coalesce(r.window_sum,0), window_count=coalesce(r.window_count,0),
+        rate_sum=coalesce(r.rate_sum,0), rate_count=coalesce(r.rate_count,0),
+        ready = true, samples = coalesce(r.samples,0), fps_estimated = coalesce(r.fps_estimated,false),
         cur_sum = coalesce(r.cur_sum,0), cur_count = coalesce(r.cur_count,0),
         av_sum = coalesce(r.av_sum,0), av_count = coalesce(r.av_count,0), lo = r.lo, ft = r.ft
     FROM pending p LEFT JOIN raw r ON p.m = r.m
-    WHERE t.m = p.m AND NOT t.ready AND t.samples = p.samples
+    WHERE t.m = p.m AND (NOT t.ready OR t.window_sum IS NULL) AND t.samples = p.samples
 $$;
 
 -- Each batch commits separately. On interruption, rerun to resume unfinished minutes.
 SELECT format('SELECT pg_temp.fill_frame_minutes(%L,%L)', a, a + interval '30 minutes')
 FROM (SELECT DISTINCT date_bin('30 minutes',m,'2000-01-01'::timestamptz) AS a
-      FROM public.hardware_frame_minute WHERE NOT ready) batches ORDER BY a DESC
+      FROM public.hardware_frame_minute WHERE (NOT ready OR window_sum IS NULL)) batches ORDER BY a DESC
 \gexec
 SELECT format('SELECT pg_temp.fill_frame_minutes(%L,%L)', m, m + interval '1 minute')
-FROM public.hardware_frame_minute WHERE NOT ready
+FROM public.hardware_frame_minute WHERE (NOT ready OR window_sum IS NULL)
 \gexec
 
-CREATE OR REPLACE FUNCTION public.frame_minutes(first_at timestamptz, last_at timestamptz)
-RETURNS TABLE(m timestamptz, cur double precision, av double precision, lo real, ft real)
-LANGUAGE sql STABLE AS $$
-    WITH slots AS MATERIALIZED (
-        SELECT g.slot, t.cur_sum, t.cur_count, t.av_sum, t.av_count, t.lo, t.ft,
-               t.ready IS TRUE AND g.slot > date_trunc('minute', first_at)
-                   AND g.slot < date_trunc('minute', last_at) AS use_summary
-        FROM generate_series(date_trunc('minute',first_at), date_trunc('minute',last_at),
-                             interval '1 minute') g(slot)
-        LEFT JOIN public.hardware_frame_minute t ON t.m = g.slot
-    )
-    SELECT s.slot, s.cur_sum / nullif(s.cur_count,0), s.av_sum / nullif(s.av_count,0), s.lo, s.ft
-    FROM slots s WHERE use_summary
-    UNION ALL
-    -- Missing slots (including downtime) and both partial edges need the original bounds.
-    SELECT s.slot, r.cur_sum / nullif(r.cur_count,0), r.av_sum / nullif(r.av_count,0), r.lo, r.ft
-    FROM slots s LEFT JOIN LATERAL public.frame_raw(greatest(s.slot,first_at),
-         least(s.slot + interval '1 minute' - interval '1 microsecond',last_at)) r ON true
-    WHERE NOT use_summary
-$$;
-SELECT count(*) AS minutes, count(*) FILTER (WHERE NOT ready) AS pending,
+SELECT count(*) AS minutes, count(*) FILTER (WHERE (NOT ready OR window_sum IS NULL)) AS pending,
        pg_total_relation_size('public.hardware_frame_minute') AS bytes
 FROM public.hardware_frame_minute;

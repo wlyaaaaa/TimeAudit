@@ -16,9 +16,7 @@ DISPLAY_FRESH_SECONDS = 2.5
 
 
 def is_game(pid, app):
-    if app in {"explorer", "dwm", "applicationframehost", "shellexperiencehost",
-               "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "msedgewebview2",
-               "steam", "steamwebhelper", "wallpaper32", "wallpaper64", "discord", "codex"}:
+    if app in game_catalog.NON_GAME_STEMS:
         return False
     try:
         path = Path(psutil.Process(pid).exe())
@@ -50,11 +48,11 @@ def is_game(pid, app):
 
 
 def recent_fps(samples, since):
-    """Count distinct display times on the busiest chain in the last measured second."""
+    """Count distinct display times on the busiest chain and return the reading's expiry."""
     now = time.perf_counter()
     latest = max((at for at, _ in samples if since <= at <= now), default=None)
     if latest is None or now - latest > DISPLAY_FRESH_SECONDS:
-        return None
+        return None, now
     start = latest - 1
     by_chain = defaultdict(set)
     ready = set()
@@ -64,7 +62,8 @@ def recent_fps(samples, since):
         elif start < at <= latest:
             by_chain[chain].add(at)
     active = max(by_chain, key=lambda chain: len(by_chain[chain]))
-    return len(by_chain[active]) if active in ready else None
+    fps = len(by_chain[active]) if active in ready else None
+    return fps, min(latest + DISPLAY_FRESH_SECONDS, now + 0.5)
 
 
 def publish(shared, pid, fps):
@@ -82,9 +81,18 @@ def run(worker):
                 probe = worker._overlay_probe
                 key = None
                 if probe and time.monotonic() - probe[0] < 2 and probe[1] and probe[2]:
-                    if probe[1] == worker._read_foreground_pid():
-                        key = probe[1], worker._normalize_presentmon_application(probe[2])
+                    pid = worker._read_foreground_pid()
+                    if pid == probe[1]:
+                        key = pid, worker._normalize_presentmon_application(probe[2])
+                    elif pid:
+                        # Start classifying on a switch, without waiting for the next 1 Hz sample.
+                        try:
+                            key = target if target and pid == target[0] else (
+                                pid, worker._normalize_presentmon_application(psutil.Process(pid).name()))
+                        except psutil.Error:
+                            pass
                 if key != target:
+                    worker._overlay_observation = None
                     if worker._overlay_key:
                         publish(shared, 0, None)
                     worker._overlay_key = target = None
@@ -99,22 +107,24 @@ def run(worker):
                         window = GameOverlayWindow()
                     target = key
                 if not worker._overlay_key:
+                    worker._overlay_observation = (key, False, None, None)
                     continue
                 with worker.lock:
                     samples = list(worker._overlay_frames)
-                fps = recent_fps(samples, since)
+                fps, expiry = recent_fps(samples, since)
                 publish(shared, key[0], fps)
+                worker._overlay_observation = (key, True, fps, expiry)
                 window.update(key[0], fps)
             except Exception:
                 logging.exception("游戏浮窗更新失败")
                 publish(shared, 0, None)
-                worker._overlay_key = target = None
+                worker._overlay_observation = worker._overlay_key = target = None
                 if window:
                     window.close()
                     window = None
                 worker.stop_event.wait(5)
     finally:
-        worker._overlay_key = None
+        worker._overlay_observation = worker._overlay_key = None
         publish(shared, 0, None)
         shared.close()
         if window:

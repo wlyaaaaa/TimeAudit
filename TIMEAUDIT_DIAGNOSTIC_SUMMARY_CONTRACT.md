@@ -27,10 +27,13 @@ Successful output is `timeaudit.diagnostic-summary.v1` and includes:
 - requested window, sample coverage, freshness, boundary gaps and the largest
   internal-or-boundary gap;
 - aggregate CPU/GPU, memory, disk and network ranges;
-- FPS/1% Low/frame-time statistics only for positive, physically plausible
-  new-source samples whose FPS and frame time agree within a 35%/3ms tolerance. Legacy RTSS rows lacking measurement provenance use their explicitly separate window-FPS compatibility, including
-  internally consistent severe low-FPS stalls; rejected positive samples are
-  counted separately instead of being treated as gameplay;
+- FPS average and minimum from `public.frame_rate` in [frame_minutes.sql](frame_minutes.sql).
+  `fps_basis=displayed` uses distinct display times during the latest measured second.
+  `mixed_estimate` includes one or more batch or multi-frame window estimates
+  (`fps_estimated_samples`). Missing game display observations stay null.
+  `valid_frame_samples` counts usable rates, including confirmed zero.
+  Frame-time spikes and rolling 1% Low use independent raw timing checks. A
+  reciprocal can corroborate a frame duration but never supplies a rate.
 - unioned active, idle, display-off, lock, sleep, foreground-hung, capture-unknown
   and collection-gap durations, plus uncovered and cross-state-overlap seconds;
 - bounded threshold-occurrence signals and explicit interpretation limits;

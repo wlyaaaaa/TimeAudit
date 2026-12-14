@@ -16,6 +16,9 @@ NON_GAME = "non_game", None
 SIDE_ROLE = re.compile(r"launcher|battleye|anti.?cheat|start_protected_game|"
                        r"crash(?:report|handler)|uninstall|updater")
 EMULATORS = {"dolphin.exe", "retroarch.exe"}
+NON_GAME_STEMS = {"explorer", "dwm", "applicationframehost", "shellexperiencehost",
+                  "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "msedgewebview2",
+                  "steam", "steamwebhelper", "wallpaper32", "wallpaper64", "discord", "codex"}
 # These exact installation identities have a known front-end role.
 APP_PATHS = (
     "Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe",
@@ -232,18 +235,19 @@ def catalogs(_minute):
             load_catalog(nvidia_catalog, root / "NVIDIA Corporation/NVIDIA App/NvBackend/ApplicationOntology/data/fingerprint.db"))
 
 
-def classify(executable, parent_process=None):
+def classify(executable, parent_process=None, *, displayed=False):
     path = PureWindowsPath(executable or "")
     if os.name != "nt" or not path.is_absolute() or path.suffix.casefold() != ".exe":
         return UNKNOWN
     minute = time.monotonic() // 60
     apps, steam, windows, nvidia = catalogs(minute)
-    if path in apps:
+    if path in apps or (displayed and (path.stem.casefold() in NON_GAME_STEMS or SIDE_ROLE.search(path.name.casefold()))):
         return NON_GAME
     if "windowsapps" in (part.casefold() for part in path.parts):
         return package_identity(path, minute)
+    observed = ("game", None) if displayed else UNKNOWN
     if path.name.casefold() in EMULATORS:
-        return UNKNOWN
+        return observed
     directory = "\\" + str(path.parent).casefold() + "\\"
     windows_match = any(all(f"\\{part}\\" in directory for part in required)
                         for required in windows.get(path.name.casefold(), ()))
@@ -265,7 +269,7 @@ def classify(executable, parent_process=None):
                                                  for entry, side in direct.items()))
         if render or path in direct or launched_by_game or (windows_match and normalized(title) == normalized(path.stem)):
             return "game", title
-        return UNKNOWN
+        return ("game", title) if displayed else UNKNOWN
     if windows_match and not SIDE_ROLE.search(path.name.casefold()):
         parts = {normalized(part) for part in path.parent.parts}
         matched = {(name, creative) for exe, name, identity, _, creative in profiles
@@ -274,5 +278,5 @@ def classify(executable, parent_process=None):
         if len(matched) == 1:
             name, creative = next(iter(matched))
             return NON_GAME if creative else ("game", name)
-        return UNKNOWN
-    return NON_GAME
+        return observed
+    return observed if displayed and not any(row[-1] for row in profiles) else NON_GAME
