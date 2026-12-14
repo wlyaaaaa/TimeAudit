@@ -750,10 +750,14 @@ async def _run_collector():
         # Let cold process registration finish before the two-day rollup
         # competes with the first activity write for disk and WAL. Partition
         # warmup has already run, and a failed lane cannot stall maintenance.
-        while "activity" not in progress and loop.time() - health_started_at < ACTIVITY_HEALTH_INITIAL_GRACE_SEC:
-            await asyncio.sleep(1)
+        try:
+            async with asyncio.timeout_at(health_started_at + ACTIVITY_HEALTH_INITIAL_GRACE_SEC):
+                await activity_worker.first_activity_commit.wait()
+        except TimeoutError:
+            pass
         while latest_cpu_usage is not None and latest_cpu_usage >= 95:
             await asyncio.sleep(30)
+        print(f"[{datetime.datetime.now():%X} 维护] 开始汇总进程活动")
         return await auto_retention_cleanup(pool)
 
     def _handle_sleep_resume(pre_sleep_wall, observed_wall):
@@ -791,6 +795,7 @@ async def _run_collector():
         maintenance_resume_reset_pending = True
         health_started_at = loop.time()
         progress.clear()
+        activity_worker.first_activity_commit.clear()
         activity_resume_reset_pending = True
         try:
             tracker.mark_sleep_boundary(pre_sleep_dt)
