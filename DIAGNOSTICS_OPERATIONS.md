@@ -267,7 +267,9 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 ### 游戏左上角监控
 
-所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏缺少新鲜 RTSS 帧、同一进程有 PresentMon 帧时，用透明浮窗补显示。切走、失去读数或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
+所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏缺少新鲜 RTSS 帧时用透明浮窗补显示。切走、隐藏监控或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
+
+两路的 FPS 都取主机最近测得的一秒内不同的游戏显示时刻。插帧照计，丢弃的帧不计，同一时刻只算一次。没有合格读数时显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
 
 两路都按精修版排列。左上方是薄荷绿大号 FPS、图形接口和时钟。备用浮窗的时钟从 UTC 加 8 小时显示为 HH:mm:ss，切换系统时区不影响读数。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。显卡和 CPU 的温度在前，占用条在百分比下方，随后是频率和功耗。显存和内存的占用条在 MB 数字下方，按本机 NVIDIA 总显存 32607 MiB 和 Windows 可见内存 63092 MiB 计算。硬件变动时一起更新 [PCConfig 的原生布局](E:/PCConfig/tools/game-monitor/GameMonitor.ovl) 和 game_overlay_window.py 的 `_CAPACITY_MB`。备用层依赖宿主 requirements.txt 中的 Pillow。
 
@@ -277,7 +279,7 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 Windows 重启后，主采集器可能已经恢复入库，RTSS 共享内存却还没有动态壁纸或前台程序的有效帧。Wallpaper Engine 的高优先级服务可以在登录前启动，壁纸渲染进程在用户登录后由服务启动，可能早于同一会话的 RTSS 及其 64 位挂钩加载器。排查时对照三个进程的启动时刻和 Windows 会话，再查壁纸的 RTSS 配置与实际加载模块。现有 RTSS 登录任务需要交互会话。把它改成开机时以 SYSTEM 运行，会留在隔离的会话 0，TimeAudit 在用户会话内使用的 RTSS 共享内存仍得不到壁纸帧。
 
-用 `timeaudit_health.py` 查 `components.database`，再用 `timeaudit_diagnostic_summary.py --after-utc … --until-utc …` 对比同一时段的活动秒数、硬件行数和有效帧数。长窗超时可按小时查。前台进程缺少新鲜 RTSS 帧时，已识别的前台游戏即使 GPU 负载低也可启动现有 PresentMon。其他程序沿用 GPU 渲染门槛及其后的短暂保活期。`gated_idle` 只说明采集门控，`waiting_frames` 表示等不到前台帧。
+用 `timeaudit_health.py` 查 `components.database`，再用 `timeaudit_diagnostic_summary.py --after-utc … --until-utc …` 对比同一时段的活动秒数、硬件行数和有效帧数。长窗超时可按小时查。已识别的前台游戏在 RTSS 正常或 GPU 负载低时也运行现有 PresentMon，为两路监控提供显示时刻。历史硬件记录仍优先用 RTSS。其他程序沿用 GPU 渲染门槛及其后的短暂保活期。`gated_idle` 只说明采集门控，`waiting_frames` 表示等不到前台帧。
 
 确认壁纸暂停且前台无画面更新的时段没有帧可测。发现壁纸仍有 GPU 活动而没有挂钩时，检查 RTSS 共享内存的壁纸条目，并将这段列为疑似漏采。无法确定有没有出帧的时段保留未知；重启主采集器不能补回已缺的帧。
 

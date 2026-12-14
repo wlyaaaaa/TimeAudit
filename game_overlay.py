@@ -1,7 +1,10 @@
 """Consume the collector's foreground frames without waiting on its sampling thread."""
 from collections import defaultdict
+import ctypes
 import logging
+import mmap
 from pathlib import Path
+import struct
 import time
 
 import psutil
@@ -45,21 +48,32 @@ def is_game(pid, app):
 
 
 def recent_fps(samples, since):
-    """PresentMon batches CSV delivery. Average the busiest chain's latest measured second."""
+    """Count distinct display times on the busiest chain in the last measured second."""
     now = time.perf_counter()
-    latest = max((at for at, _, _ in samples if since <= at <= now), default=None)
+    latest = max((at for at, _ in samples if since <= at <= now), default=None)
     if latest is None or now - latest > 2.5:
         return None
-    by_chain = defaultdict(list)
-    for at, chain, ms in samples:
-        if at >= since and 0 <= latest - at < 1.0:
-            by_chain[chain].append(ms)
-    active = max(by_chain.values(), key=len, default=[])
-    return 1000 * len(active) / sum(active) if len(active) >= 2 else None
+    start = latest - 1
+    by_chain = defaultdict(set)
+    ready = set()
+    for at, chain in samples:
+        if since <= at <= start:
+            ready.add(chain)
+        elif start < at <= latest:
+            by_chain[chain].add(at)
+    active = max(by_chain, key=lambda chain: len(by_chain[chain]))
+    return len(by_chain[active]) if active in ready else None
+
+
+def publish(shared, pid, fps):
+    """The native RTSS clock plugin checks both foreground PID and tick age."""
+    tick = ctypes.windll.kernel32.GetTickCount() & 0xffffffff
+    shared[:] = struct.pack("<IId", pid, tick, fps if fps is not None else -1)
 
 
 def run(worker):
     window = target = None
+    shared = mmap.mmap(-1, 16, tagname="TimeAuditGameDisplayedFPS")
     try:
         while not worker.stop_event.wait(0.1 if worker._overlay_key else 0.5):
             try:
@@ -69,6 +83,8 @@ def run(worker):
                     if probe[1] == worker._read_foreground_pid():
                         key = probe[1], worker._normalize_presentmon_application(probe[2])
                 if key != target:
+                    if worker._overlay_key:
+                        publish(shared, 0, None)
                     worker._overlay_key = target = None
                     if window:
                         window.close()
@@ -84,7 +100,8 @@ def run(worker):
                 with worker.lock:
                     samples = list(worker._overlay_frames)
                 fps = recent_fps(samples, since)
-                if fps and worker._overlay_probe and worker._read_foreground_pid() == key[0]:
+                publish(shared, key[0], fps)
+                if not probe[3] and worker._read_foreground_pid() == key[0]:
                     if window is None:
                         window = GameOverlayWindow()
                     window.update(key[0], fps)
@@ -99,5 +116,7 @@ def run(worker):
                 worker.stop_event.wait(5)
     finally:
         worker._overlay_key = None
+        publish(shared, 0, None)
+        shared.close()
         if window:
             window.close()

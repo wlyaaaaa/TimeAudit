@@ -198,7 +198,7 @@ class HardwareTelemetryWorker:
         self.lock = threading.Lock()
         self._rtss_frame_boundary = None
         self._presentmon_frames = None
-        self._overlay_frames = deque(maxlen=1024)
+        self._overlay_frames = deque(maxlen=4096)
         
         self.wmi_lock = threading.Lock()
         self._lhm_sample_monotonic = None
@@ -449,9 +449,11 @@ class HardwareTelemetryWorker:
         if not game and not rendering:
             return False
         foreground = self._read_foreground_pid()
+        if game and game[0] == foreground:
+            return True  # Even with RTSS, the game overlay needs actual display times.
         if rtss_recent and frame_pid and frame_pid == foreground:
             return False
-        return rendering or bool(game and game[0] == foreground)
+        return rendering
 
     @classmethod
     def _map_fps_capture_state(
@@ -901,6 +903,25 @@ class HardwareTelemetryWorker:
             <= cls.PRESENTMON_FRAME_TIME_MAX_MS
         )
 
+    def _record_display_time(self, key, parts, columns):
+        """Collect actual display instants separately from the Present history."""
+        try:
+            if "dropped" in columns and parts[columns["dropped"]] != "0":
+                return
+            chain = parts[columns["swapchainaddress"]]
+            delay = float(parts[columns["msuntildisplayed"]])
+            tick = int(parts[columns.get("timeinqpc", columns.get("qpctime"))])
+            if not chain or not math.isfinite(delay) or delay < 0:
+                return
+            # The same display time can be reported for several presents. Sum in QPC ticks.
+            frequency = self._presentmon_qpc_frequency
+            shown = tick + round(delay * frequency / 1000)
+        except (IndexError, KeyError, TypeError, ValueError, OverflowError):
+            return  # Includes NA for a frame that was never displayed.
+        with self.lock:
+            if self._overlay_key == key:
+                self._overlay_frames.append((shown / frequency, chain))
+
     def _record_presentmon_sample(
         self,
         parts,
@@ -935,6 +956,10 @@ class HardwareTelemetryWorker:
             if not application or process_id is None:
                 return False
 
+            key = (process_id, application)
+            if self._overlay_key == key:
+                self._record_display_time(key, parts, header_map)
+
             raw_frame_time = str(parts[ft_idx]).strip()
             if raw_frame_time.upper() == "NA":
                 return False
@@ -944,19 +969,14 @@ class HardwareTelemetryWorker:
                 if observed_monotonic is None
                 else float(observed_monotonic)
             )
-            key = (process_id, application)
             with self.lock:
                 frames = self._presentmon_frames
-                recording = frames and frames.key == key and ft_idx == header_map.get("msbetweenpresents")
-                if recording or self._overlay_key == key:
+                if frames and frames.key == key and ft_idx == header_map.get("msbetweenpresents"):
                     qpc_idx = header_map.get("timeinqpc", header_map.get("qpctime", len(parts)))
                     chain_idx = header_map.get("swapchainaddress", len(parts))
                     if max(qpc_idx, chain_idx) < len(parts) and parts[qpc_idx].isdecimal():
                         at = int(parts[qpc_idx]) / self._presentmon_qpc_frequency
-                        if recording:
-                            frames.add(parts[chain_idx], at, frame_time)
-                        if self._overlay_key == key and self._valid_presentmon_frame_time(frame_time):
-                            self._overlay_frames.append((at, parts[chain_idx], frame_time))
+                        frames.add(parts[chain_idx], at, frame_time)
                 if not self._valid_presentmon_frame_time(frame_time):
                     return False
                 window = self.app_windows[key]
@@ -1243,6 +1263,7 @@ class HardwareTelemetryWorker:
                     self._mark_presentmon_started()
                     with self.lock:
                         self._presentmon_frames = None
+                        self._overlay_frames.clear()
                 except Exception as e:
                     if not launch_handed_off:
                         self._finish_presentmon_claim()
@@ -1974,14 +1995,14 @@ class HardwareTelemetryWorker:
         rtss_fps = self._read_rtss_fps_snapshot(self.active_foreground_pid)
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
         frametimes = []
-        if frame_source and frame_source['foreground_match']:
-            self._overlay_probe = None
+        native = bool(frame_source and frame_source['foreground_match'])
+        self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app, native)
+        if native:
             with self._fps_state_lock:
                 self._rtss_frame_seen_monotonic = now_ts
                 self._rtss_frame_seen_pid = frame_source['pid']
                 self._presentmon_error = None
         else:
-            self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app)
             frametimes = self._select_presentmon_window(
                 self.active_foreground_app,
                 self.active_foreground_pid,
