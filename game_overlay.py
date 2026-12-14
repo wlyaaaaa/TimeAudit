@@ -12,6 +12,8 @@ import psutil
 import game_catalog
 from game_overlay_window import GameOverlayWindow
 
+DISPLAY_FRESH_SECONDS = 2.5
+
 
 def is_game(pid, app):
     if app in {"explorer", "dwm", "applicationframehost", "shellexperiencehost",
@@ -51,7 +53,7 @@ def recent_fps(samples, since):
     """Count distinct display times on the busiest chain in the last measured second."""
     now = time.perf_counter()
     latest = max((at for at, _ in samples if since <= at <= now), default=None)
-    if latest is None or now - latest > 2.5:
+    if latest is None or now - latest > DISPLAY_FRESH_SECONDS:
         return None
     start = latest - 1
     by_chain = defaultdict(set)
@@ -73,6 +75,7 @@ def publish(shared, pid, fps):
 
 def run(worker):
     window = target = None
+    native_seen = {}
     shared = mmap.mmap(-1, 16, tagname="TimeAuditGameDisplayedFPS")
     try:
         while not worker.stop_event.wait(0.1 if worker._overlay_key else 0.5):
@@ -90,6 +93,8 @@ def run(worker):
                         window.close()
                         window = None
                     if key and is_game(*key):
+                        game = psutil.Process(key[0])
+                        native_seen = {p: at for p, at in native_seen.items() if p.is_running()}
                         since = time.perf_counter()
                         with worker.lock:
                             worker._overlay_frames.clear()
@@ -101,7 +106,14 @@ def run(worker):
                     samples = list(worker._overlay_frames)
                 fps = recent_fps(samples, since)
                 publish(shared, key[0], fps)
-                if not probe[3] and worker._read_foreground_pid() == key[0]:
+                # A frozen game still contains the last native overlay. Only a later
+                # display can replace it. Keep this evidence across focus changes.
+                now = time.perf_counter()
+                if probe[3]:
+                    native_seen[game] = now
+                after = max(since, native_seen.get(game, 0), now - DISPLAY_FRESH_SECONDS)
+                cover = game not in native_seen or (not probe[3] and any(after < at <= now for at, _ in samples))
+                if cover and worker._read_foreground_pid() == key[0]:
                     if window is None:
                         window = GameOverlayWindow()
                     window.update(key[0], fps)

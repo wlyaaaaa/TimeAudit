@@ -267,7 +267,7 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 ### 游戏左上角监控
 
-所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏缺少新鲜 RTSS 帧时用透明浮窗补显示。切走、隐藏监控或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
+所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏从未收到原生 RTSS 帧时，透明浮窗照常补显示。同一进程曾有原生帧，只有确认原生失联后游戏还在显示新帧，备用浮窗才接手。游戏卡住时保留原画面，切走再切回也不会叠上第二层。切走、隐藏监控或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
 两路的 FPS 都取主机最近测得的一秒内不同的游戏显示时刻。插帧照计，丢弃的帧不计，同一时刻只算一次。没有合格读数时显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
 
