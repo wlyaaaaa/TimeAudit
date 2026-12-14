@@ -156,7 +156,8 @@ def _read_osd(pid):
 
 _MINT, _BLUE = "#8DFAC7", "#A1B0FF"
 _WHITE, _UNIT = "#FAFAFE", "#DFE0EB"
-_WIDTH, _HEIGHT = 1310, 520  # Design coordinates, including the text outline.
+_WIDTH, _HEIGHT = 1310, 540  # Design coordinates, including the bottom RAM bar.
+_CAPACITY_MB = {"MEM": 32607, "RAM": 63092}  # Match GameMonitor.ovl on this PC.
 
 
 def _layout(text, api, fps, rgb):
@@ -282,8 +283,9 @@ def _render(layout, zoom=4, bounds=None):
             value, alert = layout[key, unit]
             advance = put(value, x, y, 62, alert or _WHITE, weight=1.4, right=not memory)
             put(unit, x + (advance if memory else 0) + 10, y - 15, 40, alert or _UNIT)
-            if unit == "%" and re.fullmatch(r"\d+(?:[.,]\d+)?", value):
-                load = min(1, float(value.replace(",", ".")) / 100)
+            if unit in ("%", "MB") and re.fullmatch(r"\d+(?:[.,]\d+)?", value):
+                total = _CAPACITY_MB[key] if memory else 100
+                load = min(1, float(value.replace(",", ".")) / total)
                 w, h = max(1, px(418)), max(1, px(30))
                 bar = Image.new("RGBA", (w, h))
                 brush = ImageDraw.Draw(bar)
@@ -292,7 +294,7 @@ def _render(layout, zoom=4, bounds=None):
                 if filled:
                     brush.rounded_rectangle((0, 0, filled - 1, h - 1), h // 2, alert or color)
                 bar = bar.resize(((w + 1) // 2, (h + 1) // 2), Image.Resampling.LANCZOS)
-                image.alpha_composite(bar, (px(515), px(y + 8)))
+                image.alpha_composite(bar, (px(x if memory else 515), px(y + 8)))
     return image
 
 
