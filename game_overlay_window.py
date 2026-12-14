@@ -99,11 +99,60 @@ def _read_osd(pid):
         _kernel.CloseHandle(handle)
 
 
+_GPU = ("67E4D3", "DEF8F3", "8BF7E6")  # label, reading, high load
+_CPU = ("B7ADFF", "EDEAFF", "C8BFFF")
+
+
+def _blend(start, end, t):
+    t = min(1, max(0, t))
+    return bytes(round(a + (b - a) * t) for a, b in zip(bytes.fromhex(start), bytes.fromhex(end))).hex()
+
+
+def _reading(group, value, unit):
+    if unit not in ("%", "°C") or not re.fullmatch(r"-?\d+(?:[.,]\d+)?", value):
+        return group[1]
+    n = float(value.replace(",", "."))
+    if unit == "%":
+        return _blend(group[1], group[2], n / 100)
+    # Temperature color stops are visual only. Afterburner's own alerts take priority.
+    if n <= 70:
+        return _blend(group[1], group[2], (n - 30) / 40)
+    if n <= 84:
+        return _blend(group[2], "FFC478", (n - 70) / 14)
+    return _blend("FFC478", "FF897F", (n - 84) / 12)
+
+
+def _palette(runs, styles):
+    for i, (x, y, scale, tag, text) in enumerate(runs):
+        if not i or runs[i - 1][1] != y:
+            group = None
+        value = text.strip()
+        label = re.fullmatch(r"(GPU|MEM|CPU|RAM)\d*", value)
+        if label:
+            group = _GPU if label[1] in ("GPU", "MEM") else _CPU
+        following = runs[i + 1] if i + 1 < len(runs) else None
+        unit = following[4].strip() if following and following[1] == y else ""
+        if tag in ("C3", "C250"):
+            color = styles[tag]
+        elif value in _APIS or value == "FPS" or unit == "FPS":
+            color = "FFDA94"
+        elif re.fullmatch(r"\d{1,2}:\d\d:\d\d", value):
+            color = "C2CCDF"
+        elif group:
+            if label or scale < 0:
+                color = group[0]
+            else:
+                color = "A3B4CC" if scale == 50 else _reading(group, value, unit)
+        else:
+            color = styles[tag]
+        yield x, y, scale, int.from_bytes(bytes.fromhex(color[-6:]), "little"), text
+
+
 def _layout(text, api, fps, rgb):
     """Afterburner text layout in half-character units, including the subscript GPU index."""
     text = text.replace("<APP>", api).replace("<FR>", f"{fps:.0f}").replace("\r", "")
     styles = {"C": f"{rgb:06X}", "S": "100", "A": "0"}
-    color, scale, align = styles["C"], 100, 0
+    tag, scale, align = "C", 100, 0
     x = y = end = width = 0
     runs = []
     for token in re.findall(r"<[^>]*>|[\n\t]|[^<\n\t]+", text):
@@ -117,7 +166,7 @@ def _layout(text, api, fps, rgb):
                 styles[key] = value
             elif key in styles:
                 if key.startswith("C"):
-                    color = styles[key]
+                    tag = key
                 elif key.startswith("S"):
                     scale = int(styles[key])
                 elif key.startswith("A"):
@@ -130,10 +179,10 @@ def _layout(text, api, fps, rgb):
             if align < 0:
                 x = max(x, end - cells)
             if token.strip():
-                runs.append((x, y, scale, int.from_bytes(bytes.fromhex(color[-6:]), "little"), token))
+                runs.append((x, y, scale, tag, token))
             x += cells
             width = max(width, x)
-    return runs, width, y + 1
+    return list(_palette(runs, styles)), width, y + 1
 
 
 def _paint(hwnd, point, client, layout, zoom):
