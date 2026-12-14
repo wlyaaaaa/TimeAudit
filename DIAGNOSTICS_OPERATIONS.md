@@ -267,13 +267,13 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 ### 游戏左上角监控
 
-所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏从未收到原生 RTSS 帧时，透明浮窗照常补显示。同一进程曾有原生帧，只有确认原生失联后游戏还在显示新帧，备用浮窗才接手。游戏卡住时保留原画面，切走再切回也不会叠上第二层。切走、隐藏监控或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
+所有游戏共用主采集器的透明浮窗。RTSS 继续采集，Global 的 [OSD] EnableOSD=0 关闭游戏内绘制。Ctrl+Shift+1 显示、Ctrl+Shift+2 隐藏，仍由 RTSS HotkeyHandler 切换 GameMonitor.ovl 和空白布局。TimeAudit 只读显示状态，不注册第二组快捷键。原生帧正常或缺失都走同一个浮窗，切走或主动隐藏时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
-两路的 FPS 都取主机最近测得的一秒内不同的游戏显示时刻。插帧照计，丢弃的帧不计，同一时刻只算一次。没有合格读数时显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
+FPS 取主机最近测得的一秒内不同的游戏显示时刻。插帧照计，丢弃的帧不计，同一时刻只算一次。没有合格读数时显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
 
-两路都按精修版排列。左上方是薄荷绿大号 FPS、图形接口和时钟。备用浮窗的时钟从 UTC 加 8 小时显示为 HH:mm:ss，切换系统时区不影响读数。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。显卡和 CPU 的温度在前，占用条在百分比下方，随后是频率和功耗。显存和内存的占用条在 MB 数字下方，按本机 NVIDIA 总显存 32607 MiB 和 Windows 可见内存 63092 MiB 计算。硬件变动时一起更新 [PCConfig 的原生布局](E:/PCConfig/tools/game-monitor/GameMonitor.ovl) 和 game_overlay_window.py 的 `_CAPACITY_MB`。备用层依赖宿主 requirements.txt 中的 Pillow。
+精修版浮窗左上方是薄荷绿大号 FPS、图形接口和时钟。时钟从 UTC 加 8 小时显示为 HH:mm:ss，切换系统时区不影响读数。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。显卡和 CPU 的温度在前，占用条在百分比下方，随后是频率和功耗。显存和内存的占用条在 MB 数字下方，按本机 NVIDIA 总显存 32607 MiB 和 Windows 可见内存 63092 MiB 计算。硬件变动时更新 game_overlay_window.py 的 `_CAPACITY_MB`。浮窗依赖宿主 requirements.txt 中的 Pillow。
 
-排查时先核前台游戏的进程号、帧来源和新鲜度。检查 RTSSOverlayEditor 文字槽是否包含 <FR> 和 FPS，再看 MAHMSharedMemory 中 MSI Afterburner 的实时硬件读数。空白布局不显示，旧版 Afterburner 尚未切换时沿用其文字槽。两路都没有帧、原生层已在绘制、或主动隐藏时，不补第二层。部分独占全屏可能遮住桌面浮窗。验默认显示要看首次按键前的画面，另验隐藏和再显示。本人游戏中只读检查。
+排查时先核前台游戏的进程号、帧来源和新鲜度。检查 RTSSOverlayEditor 文字槽是否包含 FPS，再看 MAHMSharedMemory 中 MSI Afterburner 的实时硬件读数。空白布局不显示。部分独占全屏可能遮住桌面浮窗。OBS 只抓游戏时可能录不到浮窗，需要录入监控时使用显示器采集。验默认显示要看首次按键前的画面，另验隐藏和再显示。本人游戏中只读检查。
 
 ### 重启后硬件有读数，卡顿仍缺帧
 

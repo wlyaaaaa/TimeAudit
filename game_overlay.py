@@ -75,7 +75,6 @@ def publish(shared, pid, fps):
 
 def run(worker):
     window = target = None
-    native_seen = {}
     shared = mmap.mmap(-1, 16, tagname="TimeAuditGameDisplayedFPS")
     try:
         while not worker.stop_event.wait(0.1 if worker._overlay_key else 0.5):
@@ -93,12 +92,11 @@ def run(worker):
                         window.close()
                         window = None
                     if key and is_game(*key):
-                        game = psutil.Process(key[0])
-                        native_seen = {p: at for p, at in native_seen.items() if p.is_running()}
                         since = time.perf_counter()
                         with worker.lock:
                             worker._overlay_frames.clear()
                             worker._overlay_key = key
+                        window = GameOverlayWindow()
                     target = key
                 if not worker._overlay_key:
                     continue
@@ -106,21 +104,10 @@ def run(worker):
                     samples = list(worker._overlay_frames)
                 fps = recent_fps(samples, since)
                 publish(shared, key[0], fps)
-                # A frozen game still contains the last native overlay. Only a later
-                # display can replace it. Keep this evidence across focus changes.
-                now = time.perf_counter()
-                if probe[3]:
-                    native_seen[game] = now
-                after = max(since, native_seen.get(game, 0), now - DISPLAY_FRESH_SECONDS)
-                cover = game not in native_seen or (not probe[3] and any(after < at <= now for at, _ in samples))
-                if cover and worker._read_foreground_pid() == key[0]:
-                    if window is None:
-                        window = GameOverlayWindow()
-                    window.update(key[0], fps)
-                elif window:
-                    window.hide()
+                window.update(key[0], fps)
             except Exception:
-                logging.exception("游戏备用浮窗更新失败")
+                logging.exception("游戏浮窗更新失败")
+                publish(shared, 0, None)
                 worker._overlay_key = target = None
                 if window:
                     window.close()

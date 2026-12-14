@@ -276,7 +276,7 @@ class HardwareTelemetryWorker:
             from game_overlay import run
             run(self)
         except Exception:
-            logging.exception("游戏备用浮窗停止，采集继续")
+            logging.exception("游戏浮窗停止，采集继续")
 
     def _init_nvml(self):
         with NVML_LOCK:
@@ -1996,7 +1996,7 @@ class HardwareTelemetryWorker:
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
         frametimes = []
         native = bool(frame_source and frame_source['foreground_match'])
-        self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app, native)
+        self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app)
         if native:
             with self._fps_state_lock:
                 self._rtss_frame_seen_monotonic = now_ts

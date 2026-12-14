@@ -1,4 +1,4 @@
-"""Draw the active RTSS design when the foreground game needs PresentMon."""
+"""Draw the foreground game's monitor in desktop color space."""
 import ctypes as ct
 from ctypes import wintypes as wt
 from functools import lru_cache
@@ -59,7 +59,7 @@ def _beijing_clock():
 
 
 def _read_sensors():
-    """OverlayEditor owns the text. Read its Afterburner sources using the MAHM v2 SDK."""
+    """Read Afterburner sensors using the MAHM v2 SDK."""
     handle = _kernel.OpenFileMappingW(4, False, "MAHMSharedMemory")
     if not handle:
         return None
@@ -129,9 +129,7 @@ def _read_osd(pid):
             code = struct.unpack_from("<H", data, entry + 264)[0]
             if code < len(_APIS):
                 api = _APIS[code]
-            x, y, zoom, rgb, drawn = struct.unpack_from("<iiIII", data, entry + 316)
-            if drawn and ((frame - drawn) & 0xFFFFFFFF) <= 1:
-                return None  # This process is already consuming the native overlay.
+            x, y, zoom, rgb = struct.unpack_from("<iiII", data, entry + 316)
             settings = x, y, zoom or 4, rgb & 0xFFFFFF
             break
         legacy = None
@@ -358,7 +356,8 @@ class GameOverlayWindow:
         _, text, api, (dx, dy, zoom, rgb) = source
         point.x += max(0, dx)
         point.y += max(0, dy)
-        current = (game, point.x, point.y, client.right, client.bottom, source, fps)
+        # RTSS increments its frame counter even if all visible values are unchanged.
+        current = (game, point.x, point.y, client.right, client.bottom, source[1:], fps)
         if self._last == current:
             return
         layout = _layout(text, api, fps, rgb)
