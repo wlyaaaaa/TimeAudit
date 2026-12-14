@@ -45,18 +45,19 @@ def command_line_targets_script(
 
 def write_telemetry_heartbeat(
     path: os.PathLike[str] | str = HEARTBEAT_FILE,
+    *, sample_at=None,
 ) -> bool:
-    """Atomically record the last successful telemetry database batch."""
-    timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    return _write_health_file(path, timestamp + "\n")
+    """Record the committed sample time, even if the disk stalls."""
+    observed = sample_at or datetime.datetime.now(datetime.timezone.utc)
+    return _write_health_file(path, observed.isoformat() + "\n", observed)
 
 
-def write_lifecycle_health(reason, path=LIFECYCLE_HEALTH_FILE):
+def write_lifecycle_health(reason, path=LIFECYCLE_HEALTH_FILE, observed=None):
     return _write_health_file(path, json.dumps({
         "schema": LIFECYCLE_HEALTH_SCHEMA,
         "state": "degraded" if reason else "healthy",
         "reason": reason,
-    }))
+    }), observed)
 
 
 def write_telemetry_result(stage, reason, backfill, log=HEARTBEAT_FILE.parent, *, failed=None):
@@ -68,12 +69,16 @@ def write_telemetry_result(stage, reason, backfill, log=HEARTBEAT_FILE.parent, *
     return result
 
 
-def _write_health_file(path, content):
+def _write_health_file(path, content, observed=None):
     target = Path(path)
     temporary = target.with_name(f"{target.name}.{os.getpid()}.tmp")
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         temporary.write_text(content, encoding="ascii")
+        if observed is not None:
+            # The watchdog uses LastWriteTimeUtc; readers also use the body.
+            timestamp = observed.timestamp()
+            os.utime(temporary, (timestamp, timestamp))
         os.replace(temporary, target)
         return True
     except OSError:
