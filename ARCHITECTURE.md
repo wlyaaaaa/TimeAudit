@@ -108,7 +108,7 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 - 同一帧源计算新增帧时，计数增量大于环容量记 `rtss_advance_out_of_range`，计数和游标不符记 `rtss_cursor_mismatch`。新增值中有零记 `rtss_zero_duration`，非零但不足 100 微秒记 `rtss_duration_below_100us`。这些是拒收条件，不能据此反推缺失的帧。
 - `presentmon_` 后的 `baseline` 表示新建或切换帧源，`clock_unavailable`、`clock_skew`、`time_out_of_range` 分别表示缺计时频率、时钟间隔不符、批次末帧超出取数时段。交换链缺失或切换记 `chain_missing`、`chain_changed`，帧耗时不合格记 `invalid_duration`，帧时间接不上记 `discontinuous`。
 
-`smooth_history_reader.read_game_efficiency` 按北京时间日窗读取游戏能效。只计完整落在已确认游戏前台区间、PID 和 exe 与该游戏一致的合格逐帧批次。用同一硬件记录的 CPU 封装和 GPU 板卡功率估算该批次电量，再用帧数除以估算能量。返回硬件、帧、双功率、匹配游戏帧各自的样本数及游戏证据缺段和实际配对时长；另给前台与用机记录未能对上的时长，缺同次功率时带上已识别的游戏名。游戏证据、逐帧记录或同次功率缺失时不补算。回查旧游戏局时，最低 1% 缺少原始帧时间与帧历史查询失败分别给出原因。
+`smooth_history_reader.read_game_efficiency` 按北京时间日窗读取游戏能效。只计完整落在已确认游戏前台区间、PID 和 exe 与该游戏一致的合格逐帧批次。批次来自 RTSS 或 PresentMon，帧数为正、时长不超过两秒，采样时刻也在该前台时段内。用同一硬件记录的 CPU 封装和 GPU 板卡功率估算该批次电量，再用总帧数除以这些批次的总估算能量。末帧瞬时读数只影响瞬时样本数，不决定批次能否配对。`game_efficiency_basis=paired_positive_batches` 标明这个口径。返回硬件、帧、双功率、匹配游戏帧各自的样本数及游戏证据缺段和实际配对时长；另给前台与用机记录未能对上的时长，缺同次功率时带上已识别的游戏名。游戏证据、逐帧记录或同次功率缺失时不补算。回查旧游戏局时，最低 1% 缺少原始帧时间与帧历史查询失败分别给出原因。
 
 每个桶是 `[下界微秒, 帧数]`，宽 100 微秒，含下界。合并各批次的同桶计数后，`smooth_history_reader.py` 取局内按帧数加权的第 99 百分位耗时再换算 `low_fps`。只纳入完整落在同一已识别游戏前台区间内的批次，逐段判断覆盖，每段两端各允许最多 2 秒采样误差。前台内部有缺口或只有一个未覆盖该段的孤立批次，整场最低 1% 留空。
 
