@@ -269,6 +269,8 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 默认用 RTSS 显示，不排除游戏。前台游戏没有新鲜 RTSS 帧，但同一进程有 PresentMon 帧时，主采集器在游戏左上角补一层透明监控。帧率取自游戏，其余读数和显隐跟随 MSI Afterburner。沿用 `Ctrl+Shift+1` 显示、`Ctrl+Shift+2` 隐藏。切走、失去有效读数或 RTSS 恢复时撤下备用层。无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
+显卡和显存用薄荷青，CPU 和内存用浅紫，帧率用香槟金。备用浮窗的占用数字随负载加深组色，温度升高时逐渐偏向琥珀和珊瑚色。这是帮助扫读的变化，原有 Afterburner 报警颜色优先。原生监控使用同色系的固定配色。
+
 排查时先核对前台进程、游戏识别结果和同一进程的帧来源，再查 RTSS 共享内存中 Afterburner 的监控文字。若两路都没有游戏帧、没有可用的监控文字，或只剩后台程序的帧，不能用旧值顶上。原生层有帧但被隐藏或遮住时不会强行补第二层。部分独占全屏游戏也可能遮住桌面浮窗。确认默认显示要看首次按键前的游戏画面，隐藏和重新显示各自看实际结果。操作前尊重本人当前游戏安排。
 
 ### 重启后硬件有读数，卡顿仍缺帧
