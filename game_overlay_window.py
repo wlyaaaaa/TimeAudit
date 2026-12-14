@@ -143,7 +143,7 @@ def _read_osd(pid):
             if header != ct.string_at(view, 40):
                 return _BUSY
             if owner == b"RTSSOverlayEditor":
-                if b"<FR>" not in raw or b"FPS" not in raw:
+                if b"FPS" not in raw:
                     return None
                 values = _read_sensors()
                 if values is _BUSY or not values:
@@ -166,9 +166,10 @@ _CAPACITY_MB = {"MEM": 32607, "RAM": 63092}  # Match GameMonitor.ovl on this PC.
 
 def _layout(text, api, fps, rgb):
     """Read the MSI rows by unit. GPU and CPU do not use the same source order."""
+    reading = "--" if fps is None else str(fps)
     if isinstance(text, dict):
-        return {**text, "api": (api, None), ("api", "FPS"): (f"{fps:.0f}", None)}
-    text = text.replace("<APP>", api).replace("<FR>", f"{fps:.0f}")
+        return {**text, "api": (api, None), ("api", "FPS"): (reading, None)}
+    text = text.replace("<APP>", api).replace("<FR>", reading)
     alerts = {k: "#" + v for k, v in re.findall(r"<(C3|C250)=([0-9A-Fa-f]{6})>", text)}
     result = {}
     alert = None
@@ -197,7 +198,7 @@ def _layout(text, api, fps, rgb):
         else:
             continue
         for (value, tint), (unit, unit_tint) in zip(words[::2], words[1::2]):
-            result[key, unit] = value, tint or unit_tint
+            result[key, unit] = reading if (key, unit) == ("api", "FPS") else value, tint or unit_tint
     return result
 
 
@@ -337,7 +338,7 @@ class GameOverlayWindow:
         while self._hwnd and _user.PeekMessageW(ct.byref(msg), self._hwnd, 0, 0, 1):
             _user.DispatchMessageW(ct.byref(msg))
 
-    def update(self, pid: int, fps: float):
+    def update(self, pid: int, fps: int | None):
         self._pump()
         game = _user.GetForegroundWindow()
         actual, client, point = wt.DWORD(), wt.RECT(), wt.POINT()
@@ -357,7 +358,7 @@ class GameOverlayWindow:
         _, text, api, (dx, dy, zoom, rgb) = source
         point.x += max(0, dx)
         point.y += max(0, dy)
-        current = (game, point.x, point.y, client.right, client.bottom, source, round(fps))
+        current = (game, point.x, point.y, client.right, client.bottom, source, fps)
         if self._last == current:
             return
         layout = _layout(text, api, fps, rgb)

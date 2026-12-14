@@ -24,7 +24,7 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 
 主采集器的硬件、帧率和前台心跳以 1 秒调度，全进程资源扫描以 3 秒调度且同时只运行一次；慢扫描未结束时跳过下一次慢扫描，不堵快通道。较慢传感器可能复用最近有效缓存。
 
-游戏监控由 RTSS OverlayEditor 原生绘制，TimeAudit 只读显示状态。备用浮窗随主采集器加载。hardware_worker.py 复用现有 PresentMon 的逐帧输出，game_overlay.py 单独识别前台游戏，按进程和交换链取最近一秒的游戏帧率。game_overlay_window.py 只读 Afterburner 的 MAHM 传感器，再用 Pillow 和 Windows 分层窗口显示。原生恢复后撤下，备用层均值不回写硬件记录或替代历史帧率。详见 [游戏左上角监控](DIAGNOSTICS_OPERATIONS.md#游戏左上角监控)。
+游戏监控由 RTSS OverlayEditor 原生绘制，TimeAudit 只读显示状态。备用浮窗随主采集器加载。game_overlay.py 识别前台游戏。hardware_worker.py 复用现有 PresentMon，即使 RTSS 正常也保留这个游戏的显示观测。按同一 PID 和程序名，将提交 QPC 加 MsUntilDisplayed 转成的计数器刻度得到显示时刻，排除未显示和明确丢弃的帧。以最近一次显示为终点，取左开右闭一秒内显示时刻最多的交换链，按时刻去重计数。未观测满一秒或最近显示距今超过 2.5 秒时留空。浮窗线程每 100 毫秒将同一读数写到会话共享内存 TimeAuditGameDisplayedFPS，供原生插件取用。16 字节小端 <IId 依次为前台游戏 PID、GetTickCount 毫秒低 32 位和 FPS，-1 表示缺读数，切走清空 PID。game_overlay_window.py 只读 Afterburner 的 MAHM 传感器，再用 Pillow 和 Windows 分层窗口显示。原生恢复后撤下，两层共用的显示帧率不回写硬件记录或替代历史帧率。详见 [游戏左上角监控](DIAGNOSTICS_OPERATIONS.md#游戏左上角监控)。
 
 硬件、进程活动和切窗共用原待写队列。采集器按入队顺序占位，将暂存文件的写入、读取和删除交给已有工作线程，只有事件循环改队列。每路等自己的临时文件写完、刷盘并换名，后项即使先写成，写库也不能越过队首。正常直写最多保留四份未确认样本，第五份到来、数据库断连或正常停机时，未确认样本转存到本机。写库时已经开始转存的，提交后还要等该份转存结束才清除。硬件自身写盘慢仍会跳拍，已漏的拍不补造。
 
@@ -144,7 +144,7 @@ PCConfig 通过 `smooth_history_reader.read_smooth_history()` 一次读取滚动
 
 - 运行环境由 `setup_runtime.ps1` 准备，入口使用项目 `.venv\Scripts\pythonw.exe`。保持引擎单实例，不从全局 Python 混入其他工具依赖。
 - `telemetry_watchdog.ps1` 依据精确进程/容器身份和新鲜心跳有界恢复；先给唤醒留宽限，停止旧实例后才替换。任务定义归 PCConfig 的 `Install-TimeAuditRuntimeWatchdog.ps1`，日志在 `telemetry_watchdog.log`。
-- LibreHardwareMonitor 是独立运行任务，硬件 worker 仅读其本机 HTTP 接口。一次轮询失败保留最后一次成功采样和源时刻，仍用既有 5 秒时效判断；无成功采样或已到期即留空。下一次成功读回缺字段时，该字段留空。守护重启已登记的传感器任务时先等旧 Windows 实例退出；受理启动后仍以传感器端点重新可读为准。旧实例迟迟未退出、启动未受理、端点未恢复分别记入原守护日志；PresentMon 回退由项目管理；RTSS 共享内存只读且不由本项目启停。RTSS 映射存在却无唯一新鲜帧源时是空闲，不能因此启动回退程序。
+- LibreHardwareMonitor 是独立运行任务，硬件 worker 仅读其本机 HTTP 接口。一次轮询失败保留最后一次成功采样和源时刻，仍用既有 5 秒时效判断；无成功采样或已到期即留空。下一次成功读回缺字段时，该字段留空。守护重启已登记的传感器任务时先等旧 Windows 实例退出；受理启动后仍以传感器端点重新可读为准。旧实例迟迟未退出、启动未受理、端点未恢复分别记入原守护日志；PresentMon 回退由项目管理；RTSS 共享内存只读且不由本项目启停。单有 RTSS 映射不触发 PresentMon。已识别的前台游戏独立于 GPU 渲染门槛和 RTSS 新鲜度启动同一份 PresentMon。
 - `net_connections()` 在可重启的无状态子进程里运行，避免原生崩溃带走主采集器；`log/python_fatal.log` 保留不含业务正文的栈，主进程启动时写北京时间和 PID，超过 5 MiB 则换新活动文件，旧记录按时间和 PID 保留。诊断只结合对应启动标记之后、进程退出前的记录；Windows 已处理异常也可能被记录，不能仅凭 fatal 标题判断崩溃。保留文件不自动删除，总占用未设上限。启动时闭合未结束前台会话，按墙上时间预建分区。
 - 逐进程明细 `fact_process_activity` 保留 60 天，另存长期小时/北京时间日汇总；资源看板通过混合查询继续读取历史统计。首次部署先回填、更新看板，再启用清理，见 [PROCESS_ACTIVITY_RETENTION.md](PROCESS_ACTIVITY_RETENTION.md)。
 - 其他事实表仍使用 `RETENTION_DAYS=1200`；该常量设为 0 只关闭这些表的清理。activity 的启用开关独立，按真实分区上界退役整周，不用旧容量估算承诺磁盘永远够用。
