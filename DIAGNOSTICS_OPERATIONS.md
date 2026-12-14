@@ -269,7 +269,7 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 所有游戏默认使用 RTSS 的 GameMonitor.ovl。Ctrl+Shift+1 显示，Ctrl+Shift+2 隐藏。RTSS HotkeyHandler 切换正常和空白布局，TimeAudit 只读同一个显示状态，不再注册快捷键。前台游戏缺少新鲜 RTSS 帧、同一进程有 PresentMon 帧时，用透明浮窗补显示。切走、失去读数或原生层恢复时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
-两路都按精修版排列。左上方是薄荷绿大号 FPS、图形接口和时钟。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。温度在前，两根动态占用条在同一列，随后是频率和功耗。原生布局和恢复文件在 [PCConfig](E:/PCConfig/tools/game-monitor/)，备用层依赖宿主 requirements.txt 中的 Pillow。
+两路都按精修版排列。左上方是薄荷绿大号 FPS、图形接口和时钟。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。显卡和 CPU 的温度在前，占用条在百分比下方，随后是频率和功耗。显存和内存的占用条在 MB 数字下方，按本机 NVIDIA 总显存 32607 MiB 和 Windows 可见内存 63092 MiB 计算。硬件变动时一起更新 [PCConfig 的原生布局](E:/PCConfig/tools/game-monitor/GameMonitor.ovl) 和 game_overlay_window.py 的 `_CAPACITY_MB`。备用层依赖宿主 requirements.txt 中的 Pillow。
 
 排查时先核前台游戏的进程号、帧来源和新鲜度。检查 RTSSOverlayEditor 文字槽是否包含 <FR> 和 FPS，再看 MAHMSharedMemory 中 MSI Afterburner 的实时硬件读数。空白布局不显示，旧版 Afterburner 尚未切换时沿用其文字槽。两路都没有帧、原生层已在绘制、或主动隐藏时，不补第二层。部分独占全屏可能遮住桌面浮窗。验默认显示要看首次按键前的画面，另验隐藏和再显示。本人游戏中只读检查。
 
