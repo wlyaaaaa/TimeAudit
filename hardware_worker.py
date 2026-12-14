@@ -20,7 +20,7 @@ from ctypes import wintypes  # 【修复】网络探针线程使用 wintypes.HAN
                             # ICMP 初始化必抛 NameError → has_icmp=False → 永远退化为 TCP connect 测延迟。
 import os
 import struct
-from collections import defaultdict
+from collections import defaultdict, deque
 import psutil
 import pynvml
 import atexit
@@ -160,6 +160,7 @@ class HardwareTelemetryWorker:
     RTSS_FRAME_FRESH_MILLISECONDS = 2000
     RTSS_PRESENTMON_SUPPRESS_SECONDS = 3.0
     RTSS_DESKTOP_RENDERERS = frozenset({"wallpaper32.exe", "wallpaper64.exe"})
+    _overlay_probe = _overlay_key = None
 
     def __init__(self):
         self._last_render_ts = 0.0   # 最近一次检测到活跃渲染的 monotonic 时刻
@@ -197,6 +198,7 @@ class HardwareTelemetryWorker:
         self.lock = threading.Lock()
         self._rtss_frame_boundary = None
         self._presentmon_frames = None
+        self._overlay_frames = deque(maxlen=1024)
         
         self.wmi_lock = threading.Lock()
         self._lhm_sample_monotonic = None
@@ -251,6 +253,8 @@ class HardwareTelemetryWorker:
         self._init_pdh_cppc_engine()
         self._start_native_socket_network_stream()
         self._start_presentmon_listener()
+        self.overlay_thread = threading.Thread(target=self._run_game_overlay, daemon=True)
+        self.overlay_thread.start()
 
         # 只负责准备外部硬件监视器文件；运行中的 LHM 由独立计划任务/外部
         # telemetry watchdog 统一拥有，避免本进程与计划任务各拉起一个 NVML
@@ -265,6 +269,13 @@ class HardwareTelemetryWorker:
         self.pdh_thread.start()
 
         atexit.register(self.terminate)
+
+    def _run_game_overlay(self):
+        try:
+            from game_overlay import run
+            run(self)
+        except Exception:
+            logging.exception("游戏备用浮窗停止，采集继续")
 
     def _init_nvml(self):
         with NVML_LOCK:
@@ -427,7 +438,14 @@ class HardwareTelemetryWorker:
                 < self.RTSS_PRESENTMON_SUPPRESS_SECONDS
             )
         # Background frames or frames from the previous foreground window do not replace PresentMon.
-        return self._render_active() and not (rtss_recent and frame_pid and frame_pid == self._read_foreground_pid())
+        game = self._overlay_key
+        rendering = self._render_active()
+        if not game and not rendering:
+            return False
+        foreground = self._read_foreground_pid()
+        if rtss_recent and frame_pid and frame_pid == foreground:
+            return False
+        return rendering or bool(game and game[0] == foreground)
 
     @classmethod
     def _map_fps_capture_state(
@@ -923,11 +941,16 @@ class HardwareTelemetryWorker:
             key = (process_id, application)
             with self.lock:
                 frames = self._presentmon_frames
-                if frames and frames.key == key and ft_idx == header_map.get("msbetweenpresents"):
+                recording = frames and frames.key == key and ft_idx == header_map.get("msbetweenpresents")
+                if recording or self._overlay_key == key:
                     qpc_idx = header_map.get("timeinqpc", header_map.get("qpctime", len(parts)))
                     chain_idx = header_map.get("swapchainaddress", len(parts))
                     if max(qpc_idx, chain_idx) < len(parts) and parts[qpc_idx].isdecimal():
-                        frames.add(parts[chain_idx], int(parts[qpc_idx]) / self._presentmon_qpc_frequency, frame_time)
+                        at = int(parts[qpc_idx]) / self._presentmon_qpc_frequency
+                        if recording:
+                            frames.add(parts[chain_idx], at, frame_time)
+                        if self._overlay_key == key and self._valid_presentmon_frame_time(frame_time):
+                            self._overlay_frames.append((at, parts[chain_idx], frame_time))
                 if not self._valid_presentmon_frame_time(frame_time):
                     return False
                 window = self.app_windows[key]
@@ -1241,9 +1264,15 @@ class HardwareTelemetryWorker:
                 header_map = {}
                 ft_idx = None
                 app_col_name = "application"
+                gate_check = time.monotonic() + 1
 
                 while not self.stop_event.is_set():
                     try:
+                        # Continuous CSV output can otherwise prevent the idle check indefinitely.
+                        if time.monotonic() >= gate_check:
+                            if not self._presentmon_needed():
+                                break
+                            gate_check = time.monotonic() + 1
                         line = q.get(timeout=1.0)
                         raw_line = ansi_escape.sub('', line).replace('\ufeff', '').strip()
                         if not raw_line: 
@@ -1934,11 +1963,13 @@ class HardwareTelemetryWorker:
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
         frametimes = []
         if frame_source and frame_source['foreground_match']:
+            self._overlay_probe = None
             with self._fps_state_lock:
                 self._rtss_frame_seen_monotonic = now_ts
                 self._rtss_frame_seen_pid = frame_source['pid']
                 self._presentmon_error = None
         else:
+            self._overlay_probe = (now_ts, self.active_foreground_pid, self.active_foreground_app)
             frametimes = self._select_presentmon_window(
                 self.active_foreground_app,
                 self.active_foreground_pid,
@@ -1971,13 +2002,14 @@ class HardwareTelemetryWorker:
             presentmon_started = self._presentmon_started_monotonic
             presentmon_error = self._presentmon_error
             rtss_mapping_available = self._rtss_mapping_available
+        game = getattr(self, "_overlay_key", None)
         fps_capture_status, fps_capture_detail = self._resolve_fps_capture_state(
             rtss_mapping_available=rtss_mapping_available,
             rtss_has_frame=bool(rtss_fps and not frametimes),
             source_available=(
                 gpu_metrics_source in {"nvml", "lhm"} and gpu_usage is not None
             ),
-            render_active=self._render_active(),
+            render_active=self._render_active() or bool(game and game[0] == self.active_foreground_pid),
             presentmon_has_frame=bool(frametimes),
             started_monotonic=(
                 presentmon_started
@@ -2083,6 +2115,8 @@ class HardwareTelemetryWorker:
         with self._presentmon_process_condition:
             self.stop_event.set()
         self.dpc_checker.stop()
+        if getattr(self, "overlay_thread", None):
+            self.overlay_thread.join(timeout=1.0)
         if hasattr(self, 'presentmon_thread') and self.presentmon_thread:
             try:
                 self.presentmon_thread.join(timeout=2.0)
