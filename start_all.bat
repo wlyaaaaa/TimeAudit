@@ -17,7 +17,7 @@ if not exist "%PYTHONW%" (
     echo [-] TimeAudit isolated runtime is missing. Run setup_runtime.ps1 first.
     set "ENGINE_EXIT=1"
 ) else (
-    pwsh -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%PROJECT_DIR%\Start-ElevatedEngine.ps1"
+    start "" /normal "%PYTHONW%" "%PROJECT_DIR%\main.py"
     set "ENGINE_EXIT=!errorlevel!"
 )
 
