@@ -228,6 +228,7 @@ class ProcessActivityWorker:
         self.io_delta_cache = {} 
         self.path_elevation_cache = {} 
         self.minute_rollup_at = None
+        self.first_activity_commit = asyncio.Event()
         self.hardware = hardware
         self.gpu_total_vram_gb = 0.0   # NVIDIA 独显整卡显存容量(GB)，每进程专用显存的物理上限
         self.num_cpus = psutil.cpu_count(logical=True) or 1   # 逻辑核数(9950X3D=32)，用于把每进程 CPU 归一化为整机占用%
@@ -892,6 +893,7 @@ class ProcessActivityWorker:
         async with pool.acquire() as conn:
             # Queued samples predate registration. Reuse only the same instance
             # and recorded identity, never a later observation of that PID.
+            started = time.monotonic()
             unresolved = []
             registrations = set()
             for p in active_processes:
@@ -911,8 +913,10 @@ class ProcessActivityWorker:
                 if args not in self.key_cache:
                     registrations.add(args)
 
+            prepared = time.monotonic()
             if registrations:
                 self.key_cache.update(await ProcessLifecycleWorker.register_identities(conn, registrations))
+            registered = time.monotonic()
             for p, instance, identity, args in unresolved:
                 p_key = self.key_cache[args]
                 if p_key:
@@ -960,6 +964,11 @@ class ProcessActivityWorker:
                     """, datetime.datetime.fromtimestamp(slot, tz), now,
                         datetime.datetime.fromtimestamp(finished_at, tz), reason)
 
+            if batch_args and not self.first_activity_commit.is_set():
+                print(f"[{datetime.datetime.now():%X} 首批活动] {len(batch_args)} 条，"
+                      f"身份准备 {prepared-started:.3f}s，登记 {registered-prepared:.3f}s，"
+                      f"写入 {time.monotonic()-registered:.3f}s")
+                self.first_activity_commit.set()
             minute = minute_floor(now)
             if batch_args and minute != self.minute_rollup_at:
                 self.minute_rollup_at = minute
