@@ -320,13 +320,13 @@ WITH games AS (
            least(dt, extract(epoch FROM timestamp-:'after_utc'::timestamptz))/3600000.0 END AS energy_kwh
   FROM hardware h WHERE h.timestamp >= :'after_utc'::timestamptz
 ), game_samples AS (
-  SELECT DISTINCT ON (h.timestamp) h.timestamp, h.cpu_package_power+h.gpu_board_power AS watts, x.frame_count,
+  SELECT DISTINCT ON (h.timestamp) h.timestamp, h.instant, h.cpu_package_power+h.gpu_board_power AS watts, x.frame_count,
          x.start, x."end", extract(epoch FROM x."end"-x.start) AS duration
   FROM games g CROSS JOIN LATERAL (
-    SELECT h.timestamp, h.cpu_package_power, h.gpu_board_power, h.measurement_quality
+    SELECT h.timestamp, h.cpu_package_power, h.gpu_board_power, h.measurement_quality, ({valid}) AS instant
     FROM public.fact_system_hardware h
     WHERE h.timestamp >= :'after_utc'::timestamptz AND h.timestamp <= :'until_utc'::timestamptz
-      AND h.timestamp>=g.s AND h.timestamp<g.e AND ({match}) AND ({valid}) OFFSET 0
+      AND h.timestamp>=g.s AND h.timestamp<g.e AND ({match}) OFFSET 0
   ) h
   LEFT JOIN LATERAL jsonb_to_record(
       nullif(h.measurement_quality->'game_frame_histogram', 'null'::jsonb))
@@ -345,7 +345,7 @@ SELECT jsonb_build_object(
   'frame_samples', count(*) FILTER (WHERE frame),
   'capture_idle_samples', count(*) FILTER (WHERE fps_capture_status='gated_idle'),
   'frame_power_samples', count(*) FILTER (WHERE frame AND cpu_package_power+gpu_board_power>0),
-  'game_frame_samples', (SELECT count(*) FROM game_samples),
+  'game_frame_samples', (SELECT count(*) FROM game_samples WHERE instant),
   'game_frame_batches', (SELECT count(frame_count) FROM game_samples),
   'paired_samples', (SELECT count(*) FROM pairs),
   'paired_seconds', (SELECT sum(duration) FROM pairs),
@@ -422,6 +422,10 @@ def read_game_efficiency(after, until):
         ("game_frame_samples", "no_attributed_game_frames"), ("game_frame_batches", "no_game_frame_counts"),
         ("paired_samples", "no_paired_game_power"),
     )
+    # A complete batch stands on its own even if the last instantaneous frame was filtered out.
+    facts["game_efficiency_basis"] = "paired_positive_batches"
+    if facts["game_frame_batches"]:
+        required = (("paired_samples", "no_paired_game_power"),)
     facts["reason"] = next((reason for field, reason in required if not facts[field]), None)
     if facts["reason"] in {"no_same_sample_power", "no_paired_game_power"}:
         facts["game_names"] = sorted({title for _,_,title,_,_ in games if title})
