@@ -11,12 +11,6 @@ set DB_WAIT_SECONDS=120
 if not defined TIMEAUDIT_DB_HOST_PORT set "TIMEAUDIT_DB_HOST_PORT=45432"
 set "PATH=%PATH%;C:\Program Files\Docker\Docker\resources\bin;C:\Program Files\Git\cmd"
 
-echo [*] 检查 AHK 守护进程...
-:: Existing healthy activity capture must survive dependency recovery. The
-:: watchdog separately owns recovery of a present but unhealthy AHK instance.
-powershell -NoProfile -NonInteractive -Command "$target=Join-Path $env:PROJECT_DIR 'TimeAudit.ahk'; $pattern='(?i)(?:^|\s|\x22)'+[regex]::Escape($target)+'(?:\x22|\s|$)'; if (Get-CimInstance Win32_Process -Filter \"Name='AutoHotkey64.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $pattern }) { exit 0 }; exit 1" >nul 2>nul
-if %errorlevel% neq 0 start "" "%PROJECT_DIR%\TimeAudit.ahk"
-
 cd /d "%PROJECT_DIR%"
 echo [*] 独立启动本机遥测采集器...
 if not exist "%PYTHONW%" (
@@ -26,6 +20,12 @@ if not exist "%PYTHONW%" (
     pwsh -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "%PROJECT_DIR%\Start-ElevatedEngine.ps1"
     set "ENGINE_EXIT=!errorlevel!"
 )
+
+echo [*] 检查 AHK 守护进程...
+:: Existing healthy activity capture must survive dependency recovery. The
+:: watchdog separately owns recovery of a present but unhealthy AHK instance.
+powershell -NoProfile -NonInteractive -Command "$target=Join-Path $env:PROJECT_DIR 'TimeAudit.ahk'; $pattern='(?i)(?:^|\s|\x22)'+[regex]::Escape($target)+'(?:\x22|\s|$)'; if (Get-CimInstance Win32_Process -Filter \"Name='AutoHotkey64.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $pattern }) { exit 0 }; exit 1" >nul 2>nul
+if %errorlevel% neq 0 start "" "%PROJECT_DIR%\TimeAudit.ahk"
 
 echo [*] 启动 Docker Desktop 并等待 Linux engine 就绪...
 :: Launching Docker Desktop.exe again while it runs brings its window to the
