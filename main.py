@@ -658,20 +658,21 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
                     await pending.acknowledge()
                     if last_connection_error is not None:
-                        write_telemetry_result(*last_connection_error, failed=last_failure)
+                        await asyncio.to_thread(write_telemetry_result, *last_connection_error, failed=last_failure)
                         print("[数据库] 已恢复写入，按时间补回本机待写样本。")
                         last_connection_error = last_failure = None
                     age = time.time() - sample_at.timestamp()
                     if 0 <= age <= fresh_for[kind]:
-                        progress[kind] = loop.time()
+                        progress[kind] = sample_at if kind == "hardware" else loop.time()
                     elif age > fresh_for[kind] and loop.time() >= next_backfill_heartbeat:
-                        write_telemetry_heartbeat(BACKFILL_HEARTBEAT_FILE)
+                        await asyncio.to_thread(write_telemetry_heartbeat, BACKFILL_HEARTBEAT_FILE,
+                                                sample_at=datetime.datetime.now(datetime.timezone.utc))
                         next_backfill_heartbeat = loop.time() + 10.0
             except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, RuntimeError, asyncio.TimeoutError) as exc:
                 reason = type(exc).__name__
                 failure = (stage, reason, backfill)
                 if failure != last_connection_error:
-                    last_failure = write_telemetry_result(*failure)
+                    last_failure = await asyncio.to_thread(write_telemetry_result, *failure)
                     print(f"[数据库] 待补写暂缓 ({reason})，本机继续采集。")
                 last_connection_error = failure
             finally:
@@ -739,6 +740,7 @@ async def _run_collector():
     activity_resume_reset_pending = False
     health_started_at = loop.time()
     last_heartbeat_sample = None
+    heartbeat_write = lifecycle_write = None
     activity_health_warning_active = False
     context_health_warning_active = False
     lifecycle_report_due_at = 0.0
@@ -991,9 +993,20 @@ async def _run_collector():
                     if previous is not None:
                         previous.result()
                 lifecycle_issue = lifecycle_worker.health_issue(health_now)
-                if health_now >= lifecycle_report_due_at or lifecycle_issue != lifecycle_last_reported_issue:
-                    if write_lifecycle_health(lifecycle_issue):
-                        lifecycle_last_reported_issue = lifecycle_issue
+                # Each file has one in-flight replacement. While it is slow,
+                # sample normally, then publish only the newest observation.
+                if lifecycle_write is not None and lifecycle_write.done():
+                    if not lifecycle_write.result():
+                        lifecycle_report_due_at = 0.0
+                    lifecycle_write = None
+                if lifecycle_write is None and (
+                    health_now >= lifecycle_report_due_at or lifecycle_issue != lifecycle_last_reported_issue
+                ):
+                    lifecycle_write = loop.run_in_executor(
+                        None, lambda issue=lifecycle_issue, at=sample_timestamp:
+                            write_lifecycle_health(issue, observed=at)
+                    )
+                    lifecycle_last_reported_issue = lifecycle_issue
                     lifecycle_report_due_at = health_now + 10.0
                 context_health_warning_active = _update_health_warning(
                     "上下文车道",
@@ -1006,8 +1019,13 @@ async def _run_collector():
                     activity_health_warning_active,
                 )
                 latest_commit = progress.get("hardware")
+                if heartbeat_write is not None and heartbeat_write.done():
+                    if not heartbeat_write.result():
+                        last_heartbeat_sample = None
+                    heartbeat_write = None
                 if (
                     not resume_detected_this_slot
+                    and heartbeat_write is None
                     and _should_refresh_telemetry_heartbeat(
                         latest_commit is not None and latest_commit != last_heartbeat_sample,
                         context_lease_healthy,
@@ -1015,8 +1033,10 @@ async def _run_collector():
                         lifecycle_issue is None,
                     )
                 ):
-                    if write_telemetry_heartbeat():
-                        last_heartbeat_sample = latest_commit
+                    heartbeat_write = loop.run_in_executor(
+                        None, lambda at=latest_commit: write_telemetry_heartbeat(sample_at=at)
+                    )
+                    last_heartbeat_sample = latest_commit
 
                 if activity_error is not None:
                     print(f"⚠️ 本机进程采样异常: {type(activity_error).__name__}")
@@ -1054,6 +1074,8 @@ async def _run_collector():
         await pending_telemetry.defer()
         if backlog_task is not None:
             await asyncio.gather(backlog_task, return_exceptions=True)
+        await asyncio.gather(*(job for job in (heartbeat_write, lifecycle_write) if job is not None),
+                             return_exceptions=True)
         if live_metrics is not None:
             live_metrics.close()
         activity_worker.terminate()
