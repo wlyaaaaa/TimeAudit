@@ -16,7 +16,7 @@ import threading
 import time
 import asyncpg
 
-from lifecycle_worker import check_process_elevation, check_file_signature
+from lifecycle_worker import ProcessLifecycleWorker, check_process_elevation, check_file_signature
 from hardware_worker import NVML_LOCK
 from process_activity_retention import advance_minutes, minute_floor
 from psutil_native_guard import IsolatedConnectionSampler
@@ -608,7 +608,7 @@ class ProcessActivityWorker:
                 pass
             self.bg_thread = None
 
-    async def get_or_register_cached(self, conn, proc_info):
+    async def _registry_identity(self, conn, proc_info):
         exe_path = proc_info["exe"]
         # A queued observation may outlive its PID. Only unrecorded callers
         # can consult Windows for the process's current privilege.
@@ -630,7 +630,7 @@ class ProcessActivityWorker:
 
         signature_status = await asyncio.to_thread(check_file_signature, exe_path)
         
-        cache_tuple = (
+        return (
             proc_info["name"], 
             exe_path, 
             proc_info["parent_name"], 
@@ -639,34 +639,6 @@ class ProcessActivityWorker:
             is_elevated,
             signature_status
         )
-        if cache_tuple in self.key_cache: 
-            return self.key_cache[cache_tuple]
-        
-        query = """
-            INSERT INTO public.dim_process_registry 
-            (process_name, executable_path, parent_process, command_line, service_name, is_elevated, signature_status)
-            VALUES ($1, $2, $3, $4, $5, $6, $7)
-            ON CONFLICT (
-                process_name, md5(executable_path), COALESCE(parent_process, ''::character varying), 
-                md5(COALESCE(command_line, ''::text)), COALESCE(service_name, ''::character varying), 
-                is_elevated, signature_status
-            )
-            DO UPDATE SET process_name = EXCLUDED.process_name
-            RETURNING process_key;
-        """
-        p_key = await conn.fetchval(
-            query, 
-            proc_info["name"], 
-            exe_path, 
-            proc_info["parent_name"], 
-            proc_info["cmdline"], 
-            proc_info["service_name"],
-            is_elevated,
-            signature_status
-        )
-        if p_key: 
-            self.key_cache[cache_tuple] = p_key
-        return p_key
 
     def collect_active_processes(self, hang_slot=None):
         with self.collection_state_lock:
@@ -920,6 +892,8 @@ class ProcessActivityWorker:
         async with pool.acquire() as conn:
             # Queued samples predate registration. Reuse only the same instance
             # and recorded identity, never a later observation of that PID.
+            unresolved = []
+            registrations = set()
             for p in active_processes:
                 if p.get("process_key") is not None:
                     continue
@@ -932,7 +906,15 @@ class ProcessActivityWorker:
                         and cached[1] <= now and cached[2] == identity):
                     p["process_key"] = cached[0]
                     continue
-                p_key = await self.get_or_register_cached(conn, p)
+                args = await self._registry_identity(conn, p)
+                unresolved.append((p, instance, identity, args))
+                if args not in self.key_cache:
+                    registrations.add(args)
+
+            if registrations:
+                self.key_cache.update(await ProcessLifecycleWorker.register_identities(conn, registrations))
+            for p, instance, identity, args in unresolved:
+                p_key = self.key_cache[args]
                 if p_key:
                     p["process_key"] = p_key
                     self.pid_key_cache[instance] = (p_key, now, identity)
