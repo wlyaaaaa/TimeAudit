@@ -69,7 +69,14 @@ while ($wait.Elapsed.TotalMinutes -lt 7) {
         }
         $renderer = @(Get-Process -Name $wallpaper.BaseName -ErrorAction SilentlyContinue |
             Where-Object { $_.SessionId -eq $session -and $_.Path -eq $wallpaper.FullName })
-        if ($renderer.Count -eq 0) { continue }
+        if ($renderer.Count -eq 0) {
+            $service = Get-Service -Name 'Wallpaper Engine Service' -ErrorAction SilentlyContinue
+            if ($service.StartType -eq 'Manual' -and $service.Status -eq 'Stopped') {
+                Write-Verbose 'RTSS ready. Wallpaper Engine is stopped with manual startup.'
+                return
+            }
+            continue
+        }
         if ($renderer.Count -gt 1) { throw 'Expected one running Wallpaper Engine renderer in this session.' }
         # An attached renderer may be paused. Do not require a fresh frame to leave it alone.
         for ($i = 0; $i -lt $count; $i++) {
