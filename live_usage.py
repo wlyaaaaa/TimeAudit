@@ -85,7 +85,17 @@ $crashes = @(if (@($rows | Where-Object { $_.bugcheck -gt 0 }).Count) {
     } finally { if ($stream) { $stream.Dispose() } }
   }
 })
-ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained; crashes=$crashes}
+$log='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'
+$logins=@()
+try {
+  $first=(Get-WinEvent -LogName $log -Oldest -MaxEvents 1).TimeCreated
+  $boots=@($rows | Where-Object { $_.id -eq 12 -and [datetimeoffset]$_.at -ge $first })
+  if ($boots.Count) {
+    $logins=@(Get-WinEvent -FilterHashtable @{LogName=$log; Id=21; StartTime=($boots.at | Sort-Object | Select-Object -First 1)} |
+      Where-Object { $_.Properties[2].Value -in '本地','LOCAL' } | ForEach-Object { $_.TimeCreated.ToUniversalTime().ToString('o') })
+  }
+} catch { $logins=@() }
+ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained; crashes=$crashes; logins=$logins}
 """.replace('START', utc(start)).replace('END', utc(end))
     result = subprocess.run(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
                             check=True, capture_output=True, encoding="utf-8", timeout=15,
@@ -182,7 +192,17 @@ def read_power(start, end, read=_windows_power_events):
                     window_from=start.timestamp(), window_to=end.timestamp())
     left, right = coverage["window_from"], coverage["window_to"]
     restarts = set(markers) | {b for _, b in spans}
-    return dict(spans=[(max(a, left), min(b, right)) for a, b in spans if a < right and b > left],
+    pre_login = []
+    pending_boot = None
+    logins = [(datetime.fromisoformat(at), 21) for at in data.get("logins", ())]
+    for at, identity in sorted(events + logins):
+        if identity == 12:
+            pending_boot = at.timestamp()
+        elif identity in (13, 21):
+            if identity == 21 and pending_boot is not None and max(left, pending_boot) < min(right, at.timestamp()):
+                pre_login.append((max(left, pending_boot), min(right, at.timestamp())))
+            pending_boot = None
+    return dict(pre_login_spans=pre_login, spans=[(max(a, left), min(b, right)) for a, b in spans if a < right and b > left],
                 crash_spans=[(max(a, left), min(b, right)) for a, b in crash_spans if a < right and b > left],
                 markers=[t for t in markers if left <= t <= right],
                 restart_points=sorted(t for t in restarts if left <= t <= right),

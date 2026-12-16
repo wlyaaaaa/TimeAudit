@@ -12,20 +12,51 @@ if __name__ == "__main__" and sys.platform == "win32":
         invocation = "& " + ps_quote(sys.executable) + " " + " ".join(ps_quote(v) for v in [Path(__file__).resolve(), *sys.argv[1:]])
         command += ps_quote(invocation) + "; exit $LASTEXITCODE"
         raise SystemExit(subprocess.call(["pwsh.exe", "-NoProfile", "-NonInteractive", "-Command", command], creationflags=subprocess.CREATE_NO_WINDOW))
+# Collect actual Windows counters while database and sensor imports are still loading.
+import datetime
+import threading
+import time
+from collections import deque
+
+_startup_samples = deque()
+
+
+def _sample_startup(seconds=600):
+    kernel = ctypes.windll.kernel32
+    idle, system, user = (ctypes.c_ulonglong() for _ in range(3))
+    memory = (ctypes.c_ulonglong * 8)()  # MEMORYSTATUSEX: length/load, total and available physical bytes.
+    memory[0] = ctypes.sizeof(memory)
+    previous = None
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        at = datetime.datetime.now(datetime.timezone.utc)
+        cpu = ram = None
+        if kernel.GetSystemTimes(ctypes.byref(idle), ctypes.byref(system), ctypes.byref(user)):
+            total = system.value + user.value
+            if previous and total > previous[0]:
+                cpu = max(0., min(100., 100 * (1 - (idle.value - previous[1]) / (total - previous[0]))))
+            previous = total, idle.value
+        if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)) and memory[1]:
+            ram = round(100 * (1 - memory[2] / memory[1]), 1)
+        if cpu is not None or ram is not None:
+            _startup_samples.append((at, cpu, ram))
+        time.sleep(1)
+
+
+if __name__ == "__main__" and sys.platform == "win32" and "--multiprocessing-fork" not in sys.argv:
+    threading.Thread(target=_sample_startup, daemon=True, name="startup-counters").start()
+
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning)
 
 import asyncio
-import datetime
 import faulthandler
 import multiprocessing
 import sys
 import os
-import time
 import asyncpg
 import psutil
 import ctypes
-import threading
 import re
 from db_config import local_dsn
 
@@ -690,6 +721,15 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
             await asyncio.gather(initial_registration, return_exceptions=True)
 
 
+def _startup_gap_samples(before, after):
+    # Exclude either full observation's slot. Never interpolate a missed tick.
+    while _startup_samples and _startup_samples[0][0] <= after:
+        at, cpu, ram = _startup_samples.popleft()
+        if (before is None or (at-before).total_seconds() >= .75) and (after-at).total_seconds() >= .75:
+            yield at, dict(cpu_total_usage=cpu, system_ram_usage_pct=ram,
+                           measurement_quality={"source": "windows_startup_counters"})
+
+
 async def _run_collector():
     try:
         psutil.Process().nice(psutil.NORMAL_PRIORITY_CLASS)
@@ -739,6 +779,7 @@ async def _run_collector():
     activity_task = None
     activity_resume_reset_pending = False
     health_started_at = loop.time()
+    last_hardware_at = None
     last_heartbeat_sample = None
     heartbeat_write = lifecycle_write = None
     activity_health_warning_active = False
@@ -955,6 +996,10 @@ async def _run_collector():
                             live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp())
                 latest_cpu_usage = hw_data.get("cpu_total_usage")
                 if not detected_after_hardware:
+                    for observed, partial in _startup_gap_samples(last_hardware_at, sample_timestamp):
+                        hardware_worker.stamp_sample(partial)
+                        await pending_telemetry.record("hardware", observed, partial)
+                    last_hardware_at = sample_timestamp
                     hardware_worker.stamp_sample(hw_data)
                     await pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:

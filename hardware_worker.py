@@ -2131,6 +2131,16 @@ class HardwareTelemetryWorker:
         if timestamp is None:
             timestamp = datetime.datetime.now(datetime.timezone.utc)
             
+        if (data.get("measurement_quality") or {}).get("source") == "windows_startup_counters":
+            async with pool.acquire() as conn:
+                await conn.execute("""INSERT INTO public.fact_system_hardware
+                    ("timestamp",cpu_total_usage,system_ram_usage_pct,measurement_quality,
+                     collector_instance_id,collector_sample_seq,fps_capture_status,fps_capture_detail)
+                    VALUES ($1,$2,$3,$4,$5,$6,'source_unavailable','startup_counters')
+                    ON CONFLICT ("timestamp") DO NOTHING""",
+                    timestamp, data["cpu_total_usage"], data["system_ram_usage_pct"],
+                    json.dumps(data["measurement_quality"]), data["collector_instance_id"], data["collector_sample_seq"])
+            return
         ccd0_load = data.get("cpu_ccd0_usage", 0.0)
         ccd1_load = data.get("cpu_ccd1_usage", 0.0)
         fps_capture_status = data.get("fps_capture_status", "source_unavailable")
