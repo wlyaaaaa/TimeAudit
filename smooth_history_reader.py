@@ -71,7 +71,7 @@ WITH b AS NOT MATERIALIZED (
   FROM game_frame_records WHERE timestamp>=s AND timestamp<e AND (valid_point OR rate IS NOT NULL) GROUP BY 1,2
 ), game_batches AS (
   SELECT g.seq,x.start,x."end",x.source,
-         x.stutter_count=0 AND x.bins<>'[]'::jsonb AND x."end"<=g.e AS frames_without_stutter,
+         x.stutter_count=0 AND x.bins<>'[]'::jsonb AND x.start>=g.s AND x."end"<=g.e AS frames_without_stutter,
          CASE WHEN jsonb_typeof(x.long_frames)='array' THEN x.long_frames END AS long_frames,
          CASE WHEN x.stutter_count=0 THEN 0 ELSE (
       SELECT max((bin->>0)::bigint)/1000.0 FROM jsonb_array_elements(x.bins) AS f(bin)
@@ -80,7 +80,7 @@ WITH b AS NOT MATERIALIZED (
     AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb,long_frames jsonb)
   WHERE g.timestamp < g.e+interval '{edge} seconds' AND x.start<x."end" AND x.start<g.e AND x."end">g.s
     AND x.source IN ('rtss','presentmon') AND x.stutter_count>=0 AND jsonb_typeof(x.bins)='array'
-    AND ((x.source='presentmon' AND jsonb_typeof(x.long_frames)='array')
+    AND (x.stutter_count=0 OR (x.source='presentmon' AND jsonb_typeof(x.long_frames)='array')
          OR (x.start>=g.s AND x."end"<=g.e))
 ), histograms AS MATERIALIZED (
   SELECT DISTINCT g.low_key,g.seq,x.start AS s,x."end" AS e,x.source,x.bins,
@@ -142,7 +142,7 @@ GAME_FIELDS = """
   'game_batches',(SELECT json_agg(json_build_array(seq,extract(epoch FROM start),extract(epoch FROM "end"),peak_ms,source,long_frames)
                                  ORDER BY seq,start) FROM game_batches WHERE peak_ms IS NOT NULL)"""
 
-# Either producer supplies recording evidence. Identity confirmation still uses their intersection.
+# Either producer supplies recording evidence. Preserve native window bounds for confirmed identities.
 RECORDING = """
 (WITH bounds AS (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
 segments AS (
@@ -287,6 +287,10 @@ SELECT jsonb_build_object(
   'hung',(SELECT json_agg(json_build_array(extract(epoch FROM timestamp),process_key,os_pid,process_name)
                        ORDER BY timestamp,process_key,os_pid) FROM hung),
   'sampled',(SELECT json_agg(json_build_array(extract(epoch FROM s),at,complete,gaps)) FROM sampled),
+  'focus_windows',(SELECT json_agg(json_build_array(c.os_pid,extract(epoch FROM greatest(c.timestamp,b.s)),
+                     extract(epoch FROM least(c.end_timestamp,b.e))))
+    FROM public.fact_process_context c,b WHERE c.timestamp>=b.s-interval '1 day' AND c.timestamp<b.e
+      AND c.end_timestamp>greatest(c.timestamp,b.s) AND c.is_foreground=1),
   'recorded',{recorded},'open_foreground',{open_foreground});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{rate}", FRAME_RATE_SQL).replace("{basis}", RATE_BASIS).replace("{hardware_step}",str(HARDWARE_STEP)).replace(
     "{hang_step}", str(HANG_STEP)).replace("{game_fields}", GAME_FIELDS).replace(
@@ -494,7 +498,7 @@ def frame_series(readings, spans):
     return points
 
 
-def measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks):
+def measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks, isolated):
     lows = data.get("session_lows") or {}
     measured_lows = data.get("measured_lows") or {}
     # Only a batch with actual frames can establish a measured zero.
@@ -508,6 +512,8 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             previous[1], previous[2] = stop, max(previous[2], ms)
         else:
             groups.append([max(start, at), stop, ms])
+    for seq, start, end, ms in isolated:
+        measured_events.setdefault(seq, []).append([start, end, ms])
     batches = defaultdict(list)
     readings = defaultdict(dict)
     bases = defaultdict(set)
@@ -524,7 +530,7 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
     for key, row in sessions.items():
         sources = bases[key]
         counted = None if "displayed" in sources else batches.get(key)
-        row.update(session_performance(row, games, samples, events, coverage, counted, measured_events))
+        row.update(session_performance(row, games, samples, events, coverage, counted, measured_events, isolated))
         if row["fps_source"] == "frames":
             sources.add("batch_estimate")
         if sources:
@@ -558,9 +564,10 @@ def measure_archive(rows, evidence, deadline, history):
                        game_events_reason="frame_history_read_failed")
         return False
     windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
-    samples, coverage, peaks, batch_peaks, _ = game_frame_evidence(windows, data.get("game_batches") or (), data["games"] or ())
+    samples, coverage, peaks, batch_peaks, _, isolated = game_frame_evidence(windows, data.get("game_batches") or (), data["games"] or ())
     events = Counter(seq for seq, at in peaks if (seq, at-GAME_WINDOW) not in peaks)
-    measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks)
+    events.update(seq for seq, *_ in isolated)
+    measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks, isolated)
     return True
 
 
@@ -577,7 +584,7 @@ def remember_low_fps_date(history):
 
 
 def session_performance(session, games, samples_by_seq, events_by_seq, coverage_by_seq=None, batches=None,
-                        measured_events=None):
+                        measured_events=None, isolated=()):
     if session is None:
         return None
     result = dict(session, avg_fps=None, low_fps=None, game_events=None,
@@ -610,14 +617,15 @@ def session_performance(session, games, samples_by_seq, events_by_seq, coverage_
                 result["fps_points"].append([max(a, at), buckets.get(at)])
             cursor = b
     result["fps_reason"] = None if result["fps_source"] else "no_frame_samples"
-    if not records and not covered:
+    measured_spans = merge(covered + [(a,b) for seq,a,b,_ in isolated if seq in sequences])
+    if not records and not measured_spans:
         return dict(result, low_fps_reason="no_frame_samples", game_events_reason="no_frame_samples")
     result["low_fps_reason"] = "raw_frame_times_unavailable"
-    if covered and measured_events is not None:
+    if measured_spans and measured_events is not None:
         if any(seq in measured_events for seq in sequences):
             result["game_event_spans"] = sorted(span for seq in sequences for span in measured_events.get(seq, ()))
             result["game_events_measured"] = len(result["game_event_spans"])
-        result["game_events_covered_seconds"] = sum(round(b*1e6) - round(a*1e6) for a,b in covered) / 1e6
+        result["game_events_covered_seconds"] = sum(round(b*1e6) - round(a*1e6) for a,b in measured_spans) / 1e6
     complete = covered == [tuple(span) for span in session.get("active_spans", [(start, end)])]
     result.update(game_events=sum(events_by_seq[seq] for seq in sequences) if complete else None,
                   game_events_reason=None if complete else "frame_coverage_gap")
@@ -629,7 +637,23 @@ def frame_covered(spans, start, end):
     return i >= 0 and end <= spans[i][1]
 
 
+def confirmed_desktop_windows(evidence, windows):
+    # AHK samples every two seconds. Its intersection identifies the process,
+    # but the native trace records the full window, including the switch edges.
+    desktop = defaultdict(list)
+    for start, end, pid, _, kind, _ in evidence:
+        if pid and kind == "non_game":
+            desktop[pid].append((start.timestamp(), end.timestamp()))
+    by_pid = {pid: merge(spans) for pid, spans in desktop.items()}
+    for pid, start, end in windows:
+        spans = by_pid.get(pid, ())
+        i = bisect_right(spans, (start, float("inf")))
+        if (i and spans[i-1][1] > start) or (i < len(spans) and spans[i][0] < end):
+            yield start, end
+
+
 def game_frame_evidence(game_windows, batches, frame_rows):
+    crossing, isolated = [], []
     batch_peaks, observed_peaks = {}, {}
     samples, receipts, untimed = defaultdict(list), defaultdict(list), defaultdict(list)
 
@@ -647,10 +671,10 @@ def game_frame_evidence(game_windows, batches, frame_rows):
             continue
         cell = start // GAME_WINDOW * GAME_WINDOW
         if ms >= MICRO and end >= cell + GAME_WINDOW:
-            reason = "rtss_frame_timing_unavailable" if source == "rtss" else "legacy_frame_timing_unavailable"
-            untimed[reason].append((start,end))
+            crossing.append((seq, cell, start, end, ms, source))
             continue
-        receipts[seq].append((start,end))
+        # A batch with no long frames proves the same for its foreground portion.
+        receipts[seq].append((max(s,start), min(e,end)))
         if ms >= MICRO:
             add_peak(batch_peaks, seq, cell, ms, end)
 
@@ -662,13 +686,33 @@ def game_frame_evidence(game_windows, batches, frame_rows):
         if ms is not None and ms >= MICRO:
             add_peak(observed_peaks, seq, at, ms, parse_utc(observed_at).timestamp())
 
+    candidates = Counter()
+    for seq, cell, start, end, ms, source in crossing:
+        right = end // GAME_WINDOW * GAME_WINDOW
+        if right == cell + GAME_WINDOW and (seq,cell) in batch_peaks and (seq,right) in batch_peaks:
+            # Both cells already belong to one event. No frame timestamp is needed.
+            receipts[seq].append((start,end))
+            add_peak(batch_peaks, seq, right, ms, end)
+            continue
+        reason = "rtss_frame_timing_unavailable" if source == "rtss" else "legacy_frame_timing_unavailable"
+        untimed[reason].append((start,end))
+        candidates[seq,cell] += 1
+        candidates[seq,right] += 1
+
     coverage = {seq: merge(spans) for seq, spans in receipts.items()}
     peaks = batch_peaks.copy()
     for (seq, at), (ms, last) in observed_peaks.items():
         s,e = game_windows[seq]
         if not frame_covered(coverage.get(seq, ()), max(s,at), min(e,at+GAME_WINDOW)):
             add_peak(peaks, seq, at, ms, last)
-    return samples, coverage, peaks, batch_peaks, untimed
+    for seq, cell, start, end, ms, source in crossing:
+        # A single batch spanning two adjacent cells proves one group, without
+        # proving which cell fired. Neither neighbour may be another candidate.
+        nearby = [(seq,cell+i*GAME_WINDOW) for i in (-1,0,1,2)]
+        if (end < cell + 2*GAME_WINDOW and not any(key in peaks for key in nearby)
+                and [candidates[key] for key in nearby] == [0,1,1,0]):
+            isolated.append((seq,start,end,ms))
+    return samples, coverage, peaks, batch_peaks, untimed, isolated
 
 
 def explain_game_gaps(uncovered, reasons, start, end):
@@ -712,7 +756,7 @@ def read_smooth_history(until=None, *, timeout=20):
     events, active = [], {}
     frame_rows = data["games"] or []
     game_windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
-    samples_by_seq, coverage_by_seq, peaks, batch_peaks, untimed = game_frame_evidence(
+    samples_by_seq, coverage_by_seq, peaks, batch_peaks, untimed, isolated = game_frame_evidence(
         game_windows, data.get("game_batches") or (), frame_rows)
     events_by_seq = Counter()
     measured = [span for spans in coverage_by_seq.values() for span in spans]
@@ -731,6 +775,13 @@ def read_smooth_history(until=None, *, timeout=20):
             events.append(prior)
             events_by_seq[seq] += 1
         active[seq] = prior
+
+    batch_events = []
+    for seq, start, end, ms in isolated:
+        _,_,title,_,exe = games[seq]
+        events_by_seq[seq] += 1
+        batch_events.append(dict(id=f"game:{start}:{exe}",kind="game",start=start,end=end,game_name=title,
+                                 process_name=exe,max_frame_ms=ms,last_observed=end))
 
     active = {}
     for at, key, pid, name in data["hung"] or []:
@@ -754,14 +805,21 @@ def read_smooth_history(until=None, *, timeout=20):
     unknown = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind == "unknown")
     recorded = merge((s.timestamp(),e.timestamp()) for s,e,_,_,_,_ in evidence)
     identified = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind != "unknown")
+    desktop = confirmed_desktop_windows(evidence, data.get("focus_windows") or ())
+    known = merge(known + intersect(desktop, missing(recorded, lower.timestamp(), until.timestamp())))
     recording = data["recorded"] or []
     pending = recording_tail(until)
     open_span = open_recording_span(data.get("open_foreground"), until)
     sampled = {a: (at, complete, gaps) for a, at, complete, gaps in data["sampled"] or []}
 
+    def events_in(a, b):
+        # A crossing batch cannot be attributed to either side of a cutoff.
+        return ([x for x in events if a <= x["start"] < b]
+                + [x for x in batch_events if a <= x["start"] and x["end"] < b])
+
     def counts(start, end, *, include_gaps=False):
         a,b = start.timestamp(),end.timestamp()
-        seen = [event for event in events if a <= event["start"] < b]
+        seen = events_in(a,b)
         observed = sum(event["kind"] == "game" for event in seen)
         hangs = sum(event["kind"] == "hang" for event in seen)
         clip = lambda spans: [(max(a,s), min(b,e)) for s,e in spans if a < e and b > s]
@@ -797,7 +855,7 @@ def read_smooth_history(until=None, *, timeout=20):
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
-    measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks)
+    measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks, isolated)
     fill_archive_game_sessions(history, lower, deadline, recent=evidence,
                                measure=lambda rows, evidence: measure_archive(rows, evidence, deadline, history))
     # Keep the two legacy summaries small when a consumer reads just the latest game.
@@ -807,12 +865,13 @@ def read_smooth_history(until=None, *, timeout=20):
                 k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
     history["low_fps_since"] = remember_low_fps_date(history)
     summary = counts(start,until,include_gaps=True)
-    frames_through = max([parse_utc(row[3]).timestamp() for row in frame_rows] + [b for _, b in measured], default=0)
+    frames_through = max([parse_utc(row[3]).timestamp() for row in frame_rows] + [b for _, b in measured]
+                         + [event["end"] for event in batch_events], default=0)
     return dict(summary=summary,game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
                     **counts(week+i*DAY,min(week+(i+1)*DAY,until))) for i in range(7)],
                 stutters=dict(window=window,events=sorted(
-                    (event for event in events if event["start"]>=start.timestamp()),key=lambda event: event["start"]),
+                    events_in(start.timestamp(), until.timestamp()),key=lambda event: event["start"]),
                     observed_at=dict(hang=summary["program_sampled_at"],
                         game=format_utc(dt.datetime.fromtimestamp(frames_through, dt.timezone.utc))
                              if frames_through >= start.timestamp() else None),
