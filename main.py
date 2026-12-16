@@ -960,6 +960,7 @@ async def _run_collector():
                     if not activity_resume_reset_pending:
                         # After a pause the due deadline can still belong to a missed slot.
                         hang_slot = sample_timestamp.timestamp() // ACTIVITY_INTERVAL_SEC * ACTIVITY_INTERVAL_SEC
+                        previous_activity = activity_task
                         activity_task = _start_activity_task_if_due(
                             activity_task,
                             activity_due,
@@ -971,6 +972,14 @@ async def _run_collector():
                                 )
                             ),
                         )
+
+                        # A busy lane may free up on the next hardware tick in this same UTC slot.
+                        # Consume a deadline only for a scan we actually launched.
+                        if activity_task is not previous_activity:
+                            next_activity_deadline = _advance_periodic_deadline(
+                                next_activity_deadline, ACTIVITY_INTERVAL_SEC,
+                                max(slot_started, hang_slot + ACTIVITY_INTERVAL_SEC / 2 - activity_wall_offset),
+                            )
 
                 health_now = loop.time()
                 context_lease_healthy = _health_lease_is_current(
@@ -1049,12 +1058,6 @@ async def _run_collector():
                 TELEMETRY_INTERVAL_SEC,
                 finished,
             )
-            if activity_due:
-                next_activity_deadline = _advance_periodic_deadline(
-                    next_activity_deadline,
-                    ACTIVITY_INTERVAL_SEC,
-                    finished,
-                )
             wall_anchor, detected_at_slot_end = _observe_sleep_resume(
                 wall_anchor,
                 _handle_sleep_resume,
