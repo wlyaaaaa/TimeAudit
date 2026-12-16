@@ -25,7 +25,25 @@ def rtss_delta(previous, current):
     values = [ring[i % len(ring)] for i in range(position - advance, position)]
     if any(us < 100 for us in values):
         return None, "rtss_zero_duration" if 0 in values else "rtss_duration_below_100us"
-    return Counter(map(bucket, values)), None
+    return values, None
+
+
+def rtss_histogram(start, end, values):
+    result = histogram(start, end, "rtss", Counter(map(bucket, values)))
+    if result["stutter_count"]:
+        # The first new frame may have started before the previous ring read.
+        # Its end and the last end are bracketed by the two stable reads.
+        # Keep the measured distances from both ends, allowing 1 us per delta.
+        first = values[0]
+        total = sum(values) - first
+        elapsed = -first
+        bounds = []
+        for i, us in enumerate(values):
+            elapsed += us
+            if us >= 50_000:
+                bounds.append((elapsed - i, total - elapsed - (len(values) - i - 1), bucket(us)))
+        result["long_frame_offsets"] = bounds
+    return result
 
 
 class PresentMonFrames:

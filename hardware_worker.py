@@ -24,7 +24,7 @@ from collections import defaultdict, deque
 import psutil
 import pynvml
 import atexit
-from frame_histogram import PresentMonFrames, histogram, rtss_delta
+from frame_histogram import PresentMonFrames, rtss_delta, rtss_histogram
 from live_metrics import realtime_thread_priority
 
 NVML_PCIE_UTIL_TX_BYTES = 0
@@ -790,6 +790,7 @@ class HardwareTelemetryWorker:
                     if entry_address is None:
                         return None, True
                     first = ctypes.string_at(entry_address, entry_size)
+                    read_clock = datetime.datetime.now(datetime.timezone.utc), time.perf_counter()
                     second = ctypes.string_at(entry_address, entry_size)
                     header_after = ctypes.string_at(view, 96)
                     stable_offsets = (0, 272, 280, 5020, 5024)
@@ -807,6 +808,7 @@ class HardwareTelemetryWorker:
                         return None, False
                     sample = self._parse_rtss_app_entry(second, kernel32.GetTickCount())
                     if sample:
+                        sample["ring_clock"] = read_clock
                         sample['frame_source'] = dict(pid=candidate_pid, exe=self._rtss_entry_executable(second) or None,
                             foreground_match=candidate_pid == foreground_pid if foreground_pid else None)
                         if first[920:5020] != second[920:5020]:
@@ -1829,6 +1831,8 @@ class HardwareTelemetryWorker:
                             and (source['exe'] or '').casefold() in self.RTSS_DESKTOP_RENDERERS)
         key = (source['pid'], source_app) if foreground_match or desktop_renderer else None
         ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
+        if ring:
+            wall, qpc = rtss_fps.get("ring_clock", (wall, qpc))
         previous = self._rtss_frame_boundary
         self._rtss_frame_boundary = (key, wall, qpc, ring[:2]) if ring else None
 
@@ -1867,10 +1871,10 @@ class HardwareTelemetryWorker:
             return reject("rtss_interval_out_of_range")
         if abs(elapsed - (qpc - previous_qpc)) > 0.25:
             return reject("rtss_clock_skew")
-        bins, reason = rtss_delta(cursor, ring)
+        values, reason = rtss_delta(cursor, ring)
         if reason:
             return reject(reason)
-        return histogram(start, wall, "rtss", bins)
+        return rtss_histogram(start, wall, values)
 
     def _foreground_game(self, quality, now):
         """Copy the overlay thread's decision and reading atomically, without doing catalog I/O."""

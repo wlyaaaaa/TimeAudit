@@ -72,12 +72,14 @@ WITH b AS NOT MATERIALIZED (
 ), game_batches AS (
   SELECT g.seq,x.start,x."end",x.source,
          x.stutter_count=0 AND x.bins<>'[]'::jsonb AND x.start>=g.s AND x."end"<=g.e AS frames_without_stutter,
-         CASE WHEN jsonb_typeof(x.long_frames)='array' THEN x.long_frames END AS long_frames,
+         CASE WHEN x.source='rtss' AND jsonb_array_length(x.long_frame_offsets)=x.stutter_count
+                   THEN x.long_frame_offsets
+              WHEN x.source='presentmon' AND jsonb_typeof(x.long_frames)='array' THEN x.long_frames END AS long_frames,
          CASE WHEN x.stutter_count=0 THEN 0 ELSE (
       SELECT max((bin->>0)::bigint)/1000.0 FROM jsonb_array_elements(x.bins) AS f(bin)
     ) END AS peak_ms
   FROM game_frame_records g CROSS JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
-    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb,long_frames jsonb)
+    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb,long_frames jsonb,long_frame_offsets jsonb)
   WHERE g.timestamp < g.e+interval '{edge} seconds' AND x.start<x."end" AND x.start<g.e AND x."end">g.s
     AND x.source IN ('rtss','presentmon') AND x.stutter_count>=0 AND jsonb_typeof(x.bins)='array'
     AND (x.stutter_count=0 OR (x.source='presentmon' AND jsonb_typeof(x.long_frames)='array')
@@ -671,6 +673,14 @@ def game_frame_evidence(game_windows, batches, frame_rows):
             continue
         cell = start // GAME_WINDOW * GAME_WINDOW
         if ms >= MICRO and end >= cell + GAME_WINDOW:
+            if source == "rtss" and long_frames:
+                bounds = [(start + left / 1e6, end - right / 1e6, us)
+                          for left, right, us in long_frames]
+                if all(lo <= hi and lo // GAME_WINDOW == hi // GAME_WINDOW for lo, hi, _ in bounds):
+                    receipts[seq].append((start, end))
+                    for lo, hi, us in bounds:
+                        add_peak(batch_peaks, seq, lo // GAME_WINDOW * GAME_WINDOW, us / 1000, end)
+                    continue
             crossing.append((seq, cell, start, end, ms, source))
             continue
         # A batch with no long frames proves the same for its foreground portion.

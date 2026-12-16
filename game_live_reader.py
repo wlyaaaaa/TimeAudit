@@ -56,6 +56,23 @@ WITH RECURSIVE b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'u
            lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
     FROM public.fact_process_context c JOIN {registry_table} r USING(process_key), b
     WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1 {key_filter}
+    UNION ALL
+    -- While playing, the latest window has no end until the next focus change.
+    -- Stop at a matching foreground observation. The ordinary usage join still applies.
+    SELECT greatest(c.timestamp,b.s), sample.timestamp,lower(r.process_name),c.os_pid,r.executable_path,r.parent_process
+    FROM b CROSS JOIN LATERAL (
+        SELECT timestamp,end_timestamp,process_key,os_pid FROM public.fact_process_context
+        WHERE timestamp>=b.s-interval '1 day' AND timestamp<b.e AND is_foreground=1
+        ORDER BY timestamp DESC LIMIT 1
+    ) c JOIN {registry_table} r USING(process_key)
+    CROSS JOIN LATERAL (
+        SELECT h.timestamp FROM public.fact_system_hardware h
+        WHERE h.timestamp>=greatest(b.s,c.timestamp,b.e-interval '15 seconds') AND h.timestamp<b.e
+          AND h.measurement_quality->'frame_source'->>'foreground_match'='true'
+          AND h.measurement_quality->'frame_source'->>'pid'=c.os_pid::text
+          AND lower(h.measurement_quality->'frame_source'->>'exe')=lower(r.process_name)
+        ORDER BY h.timestamp DESC LIMIT 1
+    ) sample WHERE c.end_timestamp IS NULL
 ),
 usage AS (
     SELECT greatest(a.start_time,b.s) AS s, least(a.start_time + a.duration_seconds * interval '1 second',b.e) AS e,

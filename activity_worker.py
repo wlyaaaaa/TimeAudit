@@ -650,6 +650,19 @@ class ProcessActivityWorker:
         next_io_cache = {}
         now_ts = time.monotonic()
 
+        # Keep the three-second window probe and PID snapshot ahead of GPU queries.
+        hang_scan_at = time.time()
+        local_hung_pids = self._scan_hung_pids()
+        hang_finished_at = time.time()
+        hang_reason = None
+        if hang_slot is not None and not hang_slot <= hang_scan_at <= hang_finished_at < hang_slot + 3:
+            hang_reason = "probe_expired"
+            local_hung_pids = None
+        elif local_hung_pids is None:
+            hang_reason = "window_scan_failed"
+
+        proc_list = fetch_system_processes()
+
         with self.cache_lock:
             local_net_cache = dict(self.net_conn_cache)
             local_vram_cache = dict(self.shared_vram_cache)
@@ -676,18 +689,6 @@ class ProcessActivityWorker:
                 except Exception:
                     pass
 
-        hang_scan_at = time.time()
-        local_hung_pids = self._scan_hung_pids()
-        hang_finished_at = time.time()
-        hang_reason = None
-        if hang_slot is not None and not hang_slot <= hang_scan_at <= hang_finished_at < hang_slot + 3:
-            hang_reason = "probe_expired"
-            local_hung_pids = None
-        elif local_hung_pids is None:
-            hang_reason = "window_scan_failed"
-
-        proc_list = fetch_system_processes()
-        
         if proc_list is None:
             proc_list = []
             for proc in psutil.process_iter(['pid', 'name', 'cpu_times', 'io_counters', 'create_time']):
