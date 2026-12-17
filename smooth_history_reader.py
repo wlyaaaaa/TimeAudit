@@ -740,7 +740,7 @@ def read_smooth_history(until=None, *, timeout=20):
     midnight = until.astimezone(CST).replace(hour=0, minute=0, second=0, microsecond=0)
     week = midnight - 6 * DAY
     lower = until - 7 * DAY
-    evidence = read_game_evidence(lower, until, timeout=min(10, timeout))
+    evidence = read_game_evidence(lower, until, timeout=min(16, timeout / 2))
     games = game_spans(evidence)
     history = summarize_game_history(evidence, until, sessions_from=lower)
     excluded = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "away")
