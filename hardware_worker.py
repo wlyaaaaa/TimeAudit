@@ -450,7 +450,7 @@ class HardwareTelemetryWorker:
             return False
         foreground = self._read_foreground_pid()
         if game and game[0] == foreground:
-            return True  # Even with RTSS, the game overlay needs actual display times.
+            return True  # Keep display observations ready for games without RTSS.
         if rtss_recent and frame_pid and frame_pid == foreground:
             return False
         return rendering
@@ -706,12 +706,14 @@ class HardwareTelemetryWorker:
     def _rtss_entry_is_desktop_renderer(cls, entry_prefix):
         return cls._rtss_entry_executable(entry_prefix).casefold() in cls.RTSS_DESKTOP_RENDERERS
 
-    def _read_rtss_fps_snapshot(self, process_id):
+    def _read_rtss_fps_snapshot(self, process_id, *, counter_app=None):
         """Read fresh RTSS frames and retain the selected process identity."""
 
         foreground_pid = self._parse_presentmon_process_id(process_id)
 
         def set_mapping_available(value):
+            if counter_app is not None:
+                return
             lock = getattr(self, "_fps_state_lock", None)
             if lock is None:
                 self._rtss_mapping_available = bool(value)
@@ -767,6 +769,21 @@ class HardwareTelemetryWorker:
                 ):
                     return None
                 set_mapping_available(True)
+                if counter_app is not None:
+                    # Overlay: read only this game's counter. Never select a fallback renderer.
+                    if entry_size < 5028:
+                        return None
+                    for index in range(array_size):
+                        address = view + array_offset + index * entry_size
+                        if ctypes.c_uint32.from_address(address).value != foreground_pid:
+                            continue
+                        entry = ctypes.string_at(address, 924)
+                        age = (kernel32.GetTickCount() - self._rtss_u32(entry, 272)) & 0xffffffff
+                        if (self._rtss_u32(entry, 0) == foreground_pid
+                                and age <= self.RTSS_FRAME_FRESH_MILLISECONDS
+                                and self._normalize_presentmon_application(self._rtss_entry_executable(entry)) == counter_app):
+                            return self._rtss_u32(entry, 920)
+                    return None
                 candidate_pids = self._rtss_candidate_pids(
                     header_before,
                     process_id,

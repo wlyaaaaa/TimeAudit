@@ -1,5 +1,5 @@
 """Consume the collector's foreground frames without waiting on its sampling thread."""
-from collections import defaultdict
+from collections import defaultdict, deque
 import ctypes
 import logging
 import mmap
@@ -66,6 +66,21 @@ def recent_fps(samples, since):
     return fps, min(latest + DISPLAY_FRESH_SECONDS, now + 0.5)
 
 
+def submission_fps(history, now, count):
+    """Rate between two RTSS counter reads about one second apart."""
+    if history and (now - history[-1][0] > 1.5 or (count - history[-1][1]) & 0xffffffff > 10000):
+        history.clear()
+    history.append((now, count))
+    while len(history) > 1 and history[1][0] <= now - 1:
+        history.popleft()
+    if now - history[0][0] < 0.95:
+        return None
+    start, previous = min(history, key=lambda sample: abs(now - sample[0] - 1))
+    if not 0.5 <= now - start <= 1.5:
+        return None
+    return round(((count - previous) & 0xffffffff) / (now - start))
+
+
 def publish(shared, pid, fps):
     """The native RTSS clock plugin checks both foreground PID and tick age."""
     tick = ctypes.windll.kernel32.GetTickCount() & 0xffffffff
@@ -74,6 +89,7 @@ def publish(shared, pid, fps):
 
 def run(worker):
     window = target = None
+    counters = deque()
     shared = mmap.mmap(-1, 16, tagname="TimeAuditGameDisplayedFPS")
     try:
         while not worker.stop_event.wait(0.1 if worker._overlay_key else 0.5):
@@ -92,6 +108,7 @@ def run(worker):
                         except psutil.Error:
                             pass
                 if key != target:
+                    counters.clear()
                     worker._overlay_observation = None
                     if worker._overlay_key:
                         publish(shared, 0, None)
@@ -109,9 +126,15 @@ def run(worker):
                 if not worker._overlay_key:
                     worker._overlay_observation = (key, False, None, None)
                     continue
-                with worker.lock:
-                    samples = list(worker._overlay_frames)
-                fps, expiry = recent_fps(samples, since)
+                count = worker._read_rtss_fps_snapshot(key[0], counter_app=key[1])
+                if count is not None:
+                    now = time.perf_counter()
+                    fps, expiry = submission_fps(counters, now, count), now + 0.5
+                else:
+                    counters.clear()
+                    with worker.lock:
+                        samples = list(worker._overlay_frames)
+                    fps, expiry = recent_fps(samples, since)
                 publish(shared, key[0], fps)
                 worker._overlay_observation = (key, True, fps, expiry)
                 window.update(key[0], fps)

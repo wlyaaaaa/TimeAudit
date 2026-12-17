@@ -28,9 +28,12 @@ Successful output is `timeaudit.diagnostic-summary.v1` and includes:
   internal-or-boundary gap;
 - aggregate CPU/GPU, memory, disk and network ranges;
 - FPS average and minimum from `public.frame_rate` in [frame_minutes.sql](frame_minutes.sql).
-  `fps_basis=displayed` uses distinct display times during the latest measured second.
+  `fps_basis=displayed` retains the foreground game label. Prefer the RTSS
+  submission count divided by the batch duration (0.5–2 seconds). Otherwise
+  use the overlay reading, which falls back to distinct PresentMon display
+  times when RTSS is unavailable.
   `mixed_estimate` includes one or more batch or multi-frame window estimates
-  (`fps_estimated_samples`). Missing game display observations stay null.
+  (`fps_estimated_samples`). A game without either observation stays null.
   `valid_frame_samples` counts usable rates, including confirmed zero.
   Frame-time spikes and rolling 1% Low use independent raw timing checks. A
   reciprocal can corroborate a frame duration but never supplies a rate.

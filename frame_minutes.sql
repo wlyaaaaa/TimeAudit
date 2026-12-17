@@ -22,8 +22,7 @@ RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
                    ELSE jitter>0 AND raw_fps>0 AND av<>raw_fps END) THEN av::double precision END
 $$;
 
--- An explicit null means a foreground game with no measured display rate.
--- Only old data and non-game sources may use batch or multi-frame estimates.
+-- Prefer actual RTSS submissions, including paired frame-generation presents.
 CREATE OR REPLACE FUNCTION public.frame_rate(q jsonb, av real, state text,
     raw_fps real DEFAULT NULL, jitter real DEFAULT NULL)
 RETURNS double precision LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
@@ -32,15 +31,16 @@ DECLARE
     duration double precision;
 BEGIN
     IF q ? 'fps_identity_pending' THEN RETURN NULL; END IF;
-    IF q ? 'game_displayed_fps' THEN
-        RETURN (q->>'game_displayed_fps')::double precision;
-    END IF;
-    IF state IS DISTINCT FROM 'active' THEN RETURN NULL; END IF;
     batch := q->'game_frame_histogram';
-    IF batch->>'source' IN ('rtss','presentmon') AND (batch->>'frame_count')::bigint >= 0 THEN
+    IF state = 'active' AND (batch->>'source' = 'rtss'
+          OR (batch->>'source' = 'presentmon' AND NOT q ? 'game_displayed_fps'))
+          AND (batch->>'frame_count')::bigint >= 0 THEN
         duration := extract(epoch FROM (batch->>'end')::timestamptz - (batch->>'start')::timestamptz);
         IF duration BETWEEN 0.5 AND 2 THEN RETURN (batch->>'frame_count')::bigint / duration; END IF;
-        RETURN NULL;
+        IF NOT q ? 'game_displayed_fps' THEN RETURN NULL; END IF;
+    END IF;
+    IF q ? 'game_displayed_fps' THEN
+        RETURN (q->>'game_displayed_fps')::double precision;
     END IF;
     RETURN public.frame_window(q,av,state,raw_fps,jitter);
 END $$;
@@ -49,7 +49,10 @@ END $$;
 CREATE OR REPLACE FUNCTION public.frame_valid(current_fps real, average_fps real,
     frametime_ms real, fps_capture_status text, fps_capture_detail text, measurement_quality jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN current_fps BETWEEN 0.5 AND 1000 THEN
+    SELECT CASE WHEN fps_capture_status='active' AND fps_capture_detail='rtss_shared_memory_frame'
+                     AND frametime_ms BETWEEN 0.1 AND 1 AND current_fps BETWEEN 1000 AND 10000
+                THEN abs(frametime_ms-1000.0/nullif(current_fps,0)) < 0.001
+        WHEN current_fps BETWEEN 0.5 AND 1000 THEN
         ((fps_capture_detail = 'rtss_shared_memory_frame'
             AND measurement_quality->>'fps_current_semantics' = 'latest_frame_reciprocal')
          OR average_fps BETWEEN 0.5 AND 1000 OR average_fps IS NULL OR average_fps = 0)
@@ -58,6 +61,15 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
         AND ((fps_capture_detail = 'rtss_shared_memory_frame' AND measurement_quality IS NULL)
              OR ABS(frametime_ms - 1000.0 / current_fps) <= GREATEST(3.0, (1000.0 / current_fps) * 0.35))
         ELSE false END
+$$;
+
+-- Historical bins retain tenths of a millisecond. No frames means no peak.
+SELECT to_regprocedure('public.frame_peak_ms(jsonb,real)') IS NULL AS refresh_peaks \gset
+CREATE OR REPLACE FUNCTION public.frame_peak_ms(q jsonb, last_ms real)
+RETURNS real LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN jsonb_typeof(q->'game_frame_histogram'->'bins')='array' THEN
+        (SELECT max((bin->>0)::real)/1000 FROM jsonb_array_elements(q->'game_frame_histogram'->'bins') bin)
+        ELSE last_ms END
 $$;
 
 -- Invalidate pre-migration minutes only once. A retry resumes unfinished slots.
@@ -93,7 +105,8 @@ BEGIN
     VALUES (slot, 1, CASE WHEN ok THEN NEW.current_fps ELSE 0 END, CASE WHEN ok THEN 1 ELSE 0 END,
             CASE WHEN has_avg THEN NEW.average_fps ELSE 0 END, CASE WHEN has_avg THEN 1 ELSE 0 END,
             CASE WHEN ok AND NEW.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN NEW.one_percent_low_fps END,
-            CASE WHEN ok THEN NEW.frametime_ms END, estimated, coalesce(rate,0), (rate IS NOT NULL)::int, coalesce(win,0), (win IS NOT NULL)::int)
+            CASE WHEN ok THEN public.frame_peak_ms(NEW.measurement_quality, NEW.frametime_ms) END,
+            estimated, coalesce(rate,0), (rate IS NOT NULL)::int, coalesce(win,0), (win IS NOT NULL)::int)
     ON CONFLICT (m) DO UPDATE SET
         samples = t.samples + 1, fps_estimated = CASE WHEN t.fps_estimated IS NOT NULL THEN t.fps_estimated OR excluded.fps_estimated END,
         window_sum = t.window_sum + excluded.window_sum, window_count = t.window_count + excluded.window_count,
@@ -118,7 +131,8 @@ RETURNS TABLE(m timestamptz, samples int, cur_sum double precision, cur_count in
               window_sum double precision, window_count int)
 LANGUAGE sql STABLE AS $$
     WITH r AS MATERIALIZED (
-        SELECT timestamp, current_fps, average_fps, one_percent_low_fps, frametime_ms,
+        SELECT timestamp, current_fps, average_fps, one_percent_low_fps,
+               public.frame_peak_ms(measurement_quality, frametime_ms) AS peak_ms,
                public.frame_window(measurement_quality, average_fps, fps_capture_status, current_fps, frametime_jitter) AS win,
                public.frame_rate(measurement_quality, average_fps, fps_capture_status, current_fps, frametime_jitter) AS rate,
                measurement_quality->>'game_displayed_fps' IS NULL AS estimated,
@@ -131,7 +145,7 @@ LANGUAGE sql STABLE AS $$
            sum(average_fps::float8) FILTER (WHERE ok AND average_fps BETWEEN 0.5 AND 1000),
            count(*) FILTER (WHERE ok AND average_fps BETWEEN 0.5 AND 1000)::int,
            min(one_percent_low_fps) FILTER (WHERE ok AND one_percent_low_fps BETWEEN 0.1 AND 1000),
-           max(frametime_ms) FILTER (WHERE ok), bool_or(win IS NOT NULL OR (rate IS NOT NULL AND estimated)),
+           max(peak_ms) FILTER (WHERE ok), bool_or(win IS NOT NULL OR (rate IS NOT NULL AND estimated)),
            sum(rate), count(rate)::int, sum(win), count(win)::int
     FROM r GROUP BY 1
 $$;
@@ -180,6 +194,10 @@ SELECT generate_series(date_trunc('minute', statement_timestamp()) - interval '8
                        date_trunc('minute', statement_timestamp()) + interval '1 minute', interval '1 minute'), false
 ON CONFLICT DO NOTHING;
 
+\if :refresh_peaks
+UPDATE public.hardware_frame_minute SET ready=false
+WHERE m >= '2026-12-15 07:50+08' AND m <= date_trunc('minute', statement_timestamp());
+\endif
 LOCK TABLE public.fact_system_hardware, public.fact_window_hang_probe IN SHARE ROW EXCLUSIVE MODE NOWAIT;
 CREATE OR REPLACE TRIGGER frame_add AFTER INSERT ON public.fact_system_hardware
 FOR EACH ROW EXECUTE FUNCTION public.frame_add_sample();
