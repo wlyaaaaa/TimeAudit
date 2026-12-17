@@ -48,13 +48,15 @@ WITH b AS NOT MATERIALIZED (
   SELECT * FROM game_slices WHERE low_key IS NOT NULL LIMIT {low_slice_count}
 ), game_frame_records AS MATERIALIZED (
   SELECT g.seq,g.low_key,g.s,g.e,h.timestamp,h.frametime_ms,h.valid_point,h.basis, x.*,
+         h.basis='displayed' AND h.active AND x.source='rtss' AND x.frame_count>=0
+           AND x."end"-x.start BETWEEN interval '0.5 second' AND interval '2 seconds' AS rtss_window,
          CASE WHEN h.basis='displayed' OR (h.basis='batch_estimate'
                 AND x.start>=g.s AND x."end"<=g.e)
               OR (h.basis='window_estimate' AND h.timestamp>=g.s+interval '1 second') THEN h.rate END AS rate,
          h.one_percent_low_fps,h.frametime_jitter,h.valid_timing
   FROM game_slices g CROSS JOIN b CROSS JOIN LATERAL (
     SELECT h.timestamp,h.frametime_ms,{rate} AS rate,{basis} AS basis,h.one_percent_low_fps,h.frametime_jitter,({valid}) AS valid_point,
-           h.measurement_quality->'game_frame_histogram' AS histogram,
+           h.measurement_quality->'game_frame_histogram' AS histogram, h.fps_capture_status='active' AS active,
            (h.fps_capture_status='active' AND h.fps_capture_detail IN
                ('rtss_shared_memory_frame','presentmon_foreground_frame')
             AND h.frametime_ms BETWEEN 0.1 AND 2000
@@ -126,8 +128,8 @@ GAME_FIELDS = """
           CASE WHEN g.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN g.one_percent_low_fps END,
           CASE WHEN g.valid_point OR g.valid_timing THEN g.frametime_ms END,
           CASE WHEN g.frametime_jitter>0 OR (g.frametime_jitter=0 AND g.frame_count>=2)
-                              THEN g.frametime_jitter END, g.basis) END,
-      CASE WHEN g.basis='batch_estimate' AND g.rate IS NOT NULL AND g.source IN ('rtss','presentmon') AND g.frame_count>=0
+                              THEN g.frametime_jitter END, g.basis, g.rtss_window) END,
+      CASE WHEN (g.rtss_window OR g.basis='batch_estimate') AND g.rate IS NOT NULL AND g.source IN ('rtss','presentmon') AND g.frame_count>=0
                 AND g.start>=g.s AND g.start<g."end" AND g."end"<=g.e THEN json_build_array(
           (extract(epoch FROM g.start)*1000000)::bigint,(extract(epoch FROM g."end")*1000000)::bigint,g.frame_count) END)
       ORDER BY g.start,g."end",g.timestamp)
@@ -524,16 +526,18 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             continue
         point = readings[key].setdefault(at, [at, None, None, None, None, None])
         if sample:
-            point[1], point[3], point[4], point[5], basis = sample
+            point[1], point[3], point[4], point[5], basis, rtss_window = sample
+            if rtss_window:
+                point[2] = point[1]
+                point[4] = 1000 / point[1] if point[1] else None
             if point[1] is not None:
                 bases[key].add(basis)
         if batch:
             batches[key].append((*batch, point))
     for key, row in sessions.items():
         sources = bases[key]
-        counted = None if "displayed" in sources else batches.get(key)
-        row.update(session_performance(row, games, samples, events, coverage, counted, measured_events, isolated))
-        if row["fps_source"] == "frames":
+        row.update(session_performance(row, games, samples, events, coverage, batches.get(key), measured_events, isolated))
+        if row["fps_source"] == "frames" and "displayed" not in sources:
             sources.add("batch_estimate")
         if sources:
             row["fps_basis"] = next(iter(sources)) if len(sources)==1 else "mixed_estimate"

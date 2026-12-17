@@ -13,11 +13,23 @@ CREATE TABLE IF NOT EXISTS public.hardware_frame_minute (
     lo real, ft real
 ) WITH (fillfactor=80);
 
--- Keep the older rolling-window series separate from the batch estimate.
+SELECT to_regprocedure('public.frame_batch_rate(jsonb)') IS NULL AS refresh_windows \gset
+CREATE OR REPLACE FUNCTION public.frame_batch_rate(batch jsonb)
+RETURNS double precision LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT (batch->>'frame_count')::bigint / seconds
+    FROM (SELECT extract(epoch FROM (batch->>'end')::timestamptz -
+                         (batch->>'start')::timestamptz)::float8 AS seconds) d
+    WHERE seconds BETWEEN 0.5 AND 2 AND (batch->>'frame_count')::bigint >= 0
+$$;
+
+-- The overlay-era RTSS batch is itself the measured window. Keep old averages intact.
 CREATE OR REPLACE FUNCTION public.frame_window(q jsonb, av real, state text, raw_fps real, jitter real)
-RETURNS double precision LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN state='active' AND av>0
-         AND NOT coalesce(q ?| ARRAY['game_displayed_fps','fps_identity_pending'],false)
+RETURNS double precision LANGUAGE sql STABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN q ? 'fps_identity_pending' THEN NULL
+         WHEN q ? 'game_displayed_fps' THEN
+           CASE WHEN state='active' AND q->'game_frame_histogram'->>'source'='rtss'
+                THEN public.frame_batch_rate(q->'game_frame_histogram') END
+         WHEN state='active' AND av>0
          AND (CASE WHEN q ? 'fps_average_frames' THEN (q->>'fps_average_frames')::int>=2
                    ELSE jitter>0 AND raw_fps>0 AND av<>raw_fps END) THEN av::double precision END
 $$;
@@ -28,16 +40,15 @@ CREATE OR REPLACE FUNCTION public.frame_rate(q jsonb, av real, state text,
 RETURNS double precision LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
 DECLARE
     batch jsonb;
-    duration double precision;
+    rate double precision;
 BEGIN
     IF q ? 'fps_identity_pending' THEN RETURN NULL; END IF;
     batch := q->'game_frame_histogram';
     IF state = 'active' AND (batch->>'source' = 'rtss'
           OR (batch->>'source' = 'presentmon' AND NOT q ? 'game_displayed_fps'))
           AND (batch->>'frame_count')::bigint >= 0 THEN
-        duration := extract(epoch FROM (batch->>'end')::timestamptz - (batch->>'start')::timestamptz);
-        IF duration BETWEEN 0.5 AND 2 THEN RETURN (batch->>'frame_count')::bigint / duration; END IF;
-        IF NOT q ? 'game_displayed_fps' THEN RETURN NULL; END IF;
+        rate := public.frame_batch_rate(batch);
+        IF rate IS NOT NULL OR NOT q ? 'game_displayed_fps' THEN RETURN rate; END IF;
     END IF;
     IF q ? 'game_displayed_fps' THEN
         RETURN (q->>'game_displayed_fps')::double precision;
@@ -64,7 +75,6 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
 $$;
 
 -- Historical bins retain tenths of a millisecond. No frames means no peak.
-SELECT to_regprocedure('public.frame_peak_ms(jsonb,real)') IS NULL AS refresh_peaks \gset
 CREATE OR REPLACE FUNCTION public.frame_peak_ms(q jsonb, last_ms real)
 RETURNS real LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
     SELECT CASE WHEN jsonb_typeof(q->'game_frame_histogram'->'bins')='array' THEN
@@ -194,7 +204,7 @@ SELECT generate_series(date_trunc('minute', statement_timestamp()) - interval '8
                        date_trunc('minute', statement_timestamp()) + interval '1 minute', interval '1 minute'), false
 ON CONFLICT DO NOTHING;
 
-\if :refresh_peaks
+\if :refresh_windows
 UPDATE public.hardware_frame_minute SET ready=false
 WHERE m >= '2026-12-15 07:50+08' AND m <= date_trunc('minute', statement_timestamp());
 \endif
