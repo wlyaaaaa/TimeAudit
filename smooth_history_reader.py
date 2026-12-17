@@ -47,9 +47,9 @@ WITH b AS NOT MATERIALIZED (
 ), low_slices AS (
   SELECT * FROM game_slices WHERE low_key IS NOT NULL LIMIT {low_slice_count}
 ), game_frame_records AS MATERIALIZED (
-  SELECT g.seq,g.low_key,g.s,g.e,h.timestamp,h.frametime_ms,h.valid_point,h.histogram,h.basis,
+  SELECT g.seq,g.low_key,g.s,g.e,h.timestamp,h.frametime_ms,h.valid_point,h.basis, x.*,
          CASE WHEN h.basis='displayed' OR (h.basis='batch_estimate'
-                AND (h.histogram->>'start')::timestamptz>=g.s AND (h.histogram->>'end')::timestamptz<=g.e)
+                AND x.start>=g.s AND x."end"<=g.e)
               OR (h.basis='window_estimate' AND h.timestamp>=g.s+interval '1 second') THEN h.rate END AS rate,
          h.one_percent_low_fps,h.frametime_jitter,h.valid_timing
   FROM game_slices g CROSS JOIN b CROSS JOIN LATERAL (
@@ -64,47 +64,50 @@ WITH b AS NOT MATERIALIZED (
       AND h.timestamp >= g.s-interval '{edge} seconds'
       AND h.timestamp <= g.e+interval '{edge} seconds' AND ({game_frame_match}) OFFSET 0
   ) h
+  -- Project once. Integer pairs fit in memory across the seven-day window.
+  LEFT JOIN LATERAL jsonb_to_record(nullif(h.histogram,'null'::jsonb)) AS x(
+      start timestamptz,"end" timestamptz,source text,frame_count bigint,
+      stutter_count bigint,bins bigint[][],long_frames jsonb) ON true
 ), game_frames AS (
   SELECT seq,date_bin('{game_window} seconds',timestamp,'2000-01-01+00'::timestamptz) AS at,
          max(frametime_ms) FILTER (WHERE valid_point) AS ms,max(timestamp) AS observed_at,
          sum(rate) AS fps_sum,count(rate) AS fps_samples
   FROM game_frame_records WHERE timestamp>=s AND timestamp<e AND (valid_point OR rate IS NOT NULL) GROUP BY 1,2
 ), game_batches AS (
-  SELECT g.seq,x.start,x."end",x.source,
-         x.stutter_count=0 AND x.bins<>'[]'::jsonb AND x.start>=g.s AND x."end"<=g.e AS frames_without_stutter,
-         CASE WHEN jsonb_typeof(x.long_frames)='array' THEN x.long_frames END AS long_frames,
-         CASE WHEN x.stutter_count=0 THEN 0 ELSE (
-      SELECT max((bin->>0)::bigint)/1000.0 FROM jsonb_array_elements(x.bins) AS f(bin)
+  SELECT g.seq,g.start,g."end",g.source,
+         g.stutter_count=0 AND cardinality(g.bins)>0 AND g.start>=g.s AND g."end"<=g.e AS frames_without_stutter,
+         CASE WHEN jsonb_typeof(g.long_frames)='array' THEN g.long_frames END AS long_frames,
+         CASE WHEN g.stutter_count=0 THEN 0 ELSE (
+      SELECT max(g.bins[i][1])/1000.0 FROM generate_subscripts(g.bins,1) AS f(i)
     ) END AS peak_ms
-  FROM game_frame_records g CROSS JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
-    AS x(start timestamptz,"end" timestamptz,source text,stutter_count bigint,bins jsonb,long_frames jsonb)
-  WHERE g.timestamp < g.e+interval '{edge} seconds' AND x.start<x."end" AND x.start<g.e AND x."end">g.s
-    AND x.source IN ('rtss','presentmon') AND x.stutter_count>=0 AND jsonb_typeof(x.bins)='array'
-    AND (x.stutter_count=0 OR (x.source='presentmon' AND jsonb_typeof(x.long_frames)='array')
-         OR (x.start>=g.s AND x."end"<=g.e))
+  FROM game_frame_records g
+  WHERE g.timestamp < g.e+interval '{edge} seconds' AND g.start<g."end" AND g.start<g.e AND g."end">g.s
+    AND g.source IN ('rtss','presentmon') AND g.stutter_count>=0 AND g.bins IS NOT NULL
+    AND (g.stutter_count=0 OR (g.source='presentmon' AND jsonb_typeof(g.long_frames)='array')
+         OR (g.start>=g.s AND g."end"<=g.e))
 ), histograms AS MATERIALIZED (
-  SELECT DISTINCT g.low_key,g.seq,x.start AS s,x."end" AS e,x.source,x.bins,
-         (x.start>=g.s AND x."end"<=g.e) AS inside
-  FROM game_frame_records g CROSS JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
-    AS x(start timestamptz,"end" timestamptz,source text,bins jsonb)
+  SELECT DISTINCT g.low_key,g.seq,g.start AS s,g."end" AS e,g.source,g.bins,
+         (g.start>=g.s AND g."end"<=g.e) AS inside
+  FROM game_frame_records g
   WHERE g.low_key IS NOT NULL AND g.timestamp < (SELECT e FROM b)
-    AND x.start<g.e AND x."end">g.s AND x.start<x."end" AND x.source IN ('rtss','presentmon')
-    AND jsonb_typeof(x.bins)='array'
+    AND g.start<g.e AND g."end">g.s AND g.start<g."end" AND g.source IN ('rtss','presentmon')
+    AND g.bins IS NOT NULL
 ), low_windows AS (
   SELECT w.low_key,w.seq,sum(extract(epoch FROM h.e-h.s)) AS covered_seconds,
          count(h.s)>0 AND bool_and(previous_end IS NULL OR h.s=previous_end)
          AND min(h.s)-w.s<=interval '{edge} seconds' AND w.e-max(h.e)<=interval '{edge} seconds'
-         AND ((min(h.s)=w.s AND max(h.e)=w.e) OR count(*) FILTER (WHERE bins<>'[]'::jsonb)>1) AS complete
+         AND ((min(h.s)=w.s AND max(h.e)=w.e) OR count(*) FILTER (WHERE has_frames)>1) AS complete
   FROM low_slices w LEFT JOIN (
-    SELECT seq,s,e,bins,lag(e) OVER (PARTITION BY seq ORDER BY s,e) AS previous_end
+    SELECT seq,s,e,cardinality(bins)>0 AS has_frames,lag(e) OVER (PARTITION BY seq ORDER BY s,e) AS previous_end
     FROM histograms WHERE inside
   ) h USING(seq) GROUP BY w.low_key,w.seq,w.s,w.e
 ), low_coverage AS (
   SELECT low_key,sum(covered_seconds) AS covered_seconds,bool_and(complete) AS complete
   FROM low_windows GROUP BY low_key HAVING sum(covered_seconds)>0
-), frame_counts AS (
-  SELECT low_key,(bin->>0)::bigint AS us,sum((bin->>1)::bigint) AS n
-  FROM histograms CROSS JOIN LATERAL jsonb_array_elements(bins) AS f(bin)
+), frame_counts AS MATERIALIZED (
+  -- Group by session and duration before ranking, so only distinct durations sort.
+  SELECT low_key,bins[i][1] AS us,sum(bins[i][2]) AS n
+  FROM histograms CROSS JOIN LATERAL generate_subscripts(bins,1) AS f(i)
   WHERE inside GROUP BY 1,2
 ), ranks AS (
   SELECT low_key,us,sum(n) OVER (PARTITION BY low_key ORDER BY us) AS cumulative,
@@ -117,19 +120,18 @@ WITH b AS NOT MATERIALIZED (
     "{valid}", VALID_FRAME_SQL).replace("{rate}", FRAME_RATE_SQL).replace("{basis}", RATE_BASIS).replace("{game_window}", str(GAME_WINDOW))
 GAME_FIELDS = """
   'frame_readings',(SELECT json_agg(json_build_array(g.low_key,
-      extract(epoch FROM CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e THEN g.timestamp ELSE x.start END),
+      extract(epoch FROM CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e THEN g.timestamp ELSE g.start END),
       CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e AND (g.valid_point OR g.valid_timing OR g.rate IS NOT NULL) THEN json_build_array(
           g.rate,
           CASE WHEN g.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN g.one_percent_low_fps END,
           CASE WHEN g.valid_point OR g.valid_timing THEN g.frametime_ms END,
-          CASE WHEN g.frametime_jitter>0 OR (g.frametime_jitter=0 AND x.frame_count>=2)
+          CASE WHEN g.frametime_jitter>0 OR (g.frametime_jitter=0 AND g.frame_count>=2)
                               THEN g.frametime_jitter END, g.basis) END,
-      CASE WHEN g.basis='batch_estimate' AND g.rate IS NOT NULL AND x.source IN ('rtss','presentmon') AND x.frame_count>=0
-                AND x.start>=g.s AND x.start<x."end" AND x."end"<=g.e THEN json_build_array(
-          (extract(epoch FROM x.start)*1000000)::bigint,(extract(epoch FROM x."end")*1000000)::bigint,x.frame_count) END)
-      ORDER BY x.start,x."end",g.timestamp)
-    FROM game_frame_records g LEFT JOIN LATERAL jsonb_to_record(nullif(g.histogram,'null'::jsonb))
-      AS x(start timestamptz,"end" timestamptz,source text,frame_count bigint) ON true
+      CASE WHEN g.basis='batch_estimate' AND g.rate IS NOT NULL AND g.source IN ('rtss','presentmon') AND g.frame_count>=0
+                AND g.start>=g.s AND g.start<g."end" AND g."end"<=g.e THEN json_build_array(
+          (extract(epoch FROM g.start)*1000000)::bigint,(extract(epoch FROM g."end")*1000000)::bigint,g.frame_count) END)
+      ORDER BY g.start,g."end",g.timestamp)
+    FROM game_frame_records g
     WHERE g.low_key IS NOT NULL AND (g.valid_point OR g.valid_timing OR g.rate IS NOT NULL)),
   'session_lows',(SELECT jsonb_object_agg(low_key,CASE WHEN complete THEN fps END)
     FROM (SELECT DISTINCT low_key FROM histograms) observed
