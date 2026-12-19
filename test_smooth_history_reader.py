@@ -51,7 +51,10 @@ class SmoothHistoryTest(unittest.TestCase):
                                  [0,t+2.5,t+6,125,"presentmon",[[t+2.9,68000],[last_spike.timestamp(),125000]]]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
                    sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
-        with patch.object(games,"query",return_value=usage+focus), patch.object(games,"classify",return_value=("game","Game")), patch.object(reader,"query",return_value=[row]):
+        with (patch.object(games,"query",return_value=usage+focus),
+              patch.object(games,"classify",return_value=("game","Game")),
+              patch.object(games,"read_archive_game_sessions",return_value=[]),
+              patch.object(reader,"query",return_value=[row])):
             result = reader.read_smooth_history(now)
         game, first, second = result["stutters"]["events"]
         self.assertEqual((game["kind"], game["max_frame_ms"], game["start"], game["end"]),
@@ -89,6 +92,7 @@ class SmoothHistoryTest(unittest.TestCase):
                    hung=None, sampled=None, bands=None, apps=None, last_frame=None,
                    recorded=[(e,e+6),(t,t+6)])
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(games, "read_archive_game_sessions", return_value=[]),
               patch.object(reader, "query", return_value=[row])):
             result = reader.read_smooth_history(now)
         self.assertIn(dict(start=e,end=e+6,reason="rtss_frame_timing_unavailable"),
@@ -117,6 +121,7 @@ class SmoothHistoryTest(unittest.TestCase):
                    recorded=[(t-3,now.timestamp())])
         with (patch.object(reader, "read_game_evidence", return_value=evidence),
               patch.object(reader, "fill_archive_game_sessions"),
+              patch.object(games, "read_archive_game_sessions", return_value=[]),
               patch.object(reader, "query", return_value=[row])):
             summary = reader.read_smooth_history(now)["summary"]
         self.assertFalse(summary["game_complete"])
@@ -229,6 +234,7 @@ class SmoothHistoryTest(unittest.TestCase):
         with (TemporaryDirectory(dir=Path.cwd()) as temp,
               patch.object(reader, "LOW_FPS_DATES", Path(temp) / "dates"),
               patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(games, "read_archive_game_sessions", return_value=[]),
               patch.object(reader, "query", return_value=[raw])):
             self.assertIsNone(reader.read_smooth_history(now)["game_history"]["low_fps_since"])
             raw["session_lows"]["latest_session"] = 75
