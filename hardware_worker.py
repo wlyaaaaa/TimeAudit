@@ -20,11 +20,11 @@ from ctypes import wintypes  # 【修复】网络探针线程使用 wintypes.HAN
                             # ICMP 初始化必抛 NameError → has_icmp=False → 永远退化为 TCP connect 测延迟。
 import os
 import struct
-from collections import defaultdict, deque
+from collections import defaultdict
 import psutil
 import pynvml
 import atexit
-from frame_histogram import PresentMonFrames, histogram, rtss_delta
+from frame_histogram import GameRates, PresentMonFrames, histogram, rtss_delta
 from live_metrics import realtime_thread_priority
 
 NVML_PCIE_UTIL_TX_BYTES = 0
@@ -198,7 +198,10 @@ class HardwareTelemetryWorker:
         self.lock = threading.Lock()
         self._rtss_frame_boundary = None
         self._presentmon_frames = None
-        self._overlay_frames = deque(maxlen=4096)
+        self._game_rates = GameRates()
+        self._game_segment = self._overlay_sample = None
+        self._overlay_ready = threading.Event()
+        self._presentmon_qpc_frequency = None
         
         self.wmi_lock = threading.Lock()
         self._lhm_sample_monotonic = None
@@ -450,7 +453,7 @@ class HardwareTelemetryWorker:
             return False
         foreground = self._read_foreground_pid()
         if game and game[0] == foreground:
-            return True  # Keep display observations ready for games without RTSS.
+            return True  # Keep submission observations ready for games without RTSS.
         if rtss_recent and frame_pid and frame_pid == foreground:
             return False
         return rendering
@@ -611,15 +614,16 @@ class HardwareTelemetryWorker:
         time1 = cls._rtss_u32(entry, 272)
         frames = cls._rtss_u32(entry, 276)
         frame_time_us = cls._rtss_u32(entry, 280)
-        if not time1 or not frame_time_us:
+        if not time1:
             return None
         age_milliseconds = (int(tick_count_milliseconds) - time1) & 0xFFFFFFFF
         if age_milliseconds > cls.RTSS_FRAME_FRESH_MILLISECONDS:
             return None
-        if not 100 <= frame_time_us <= 2_000_000:
+        valid_time = 100 <= frame_time_us <= 2_000_000
+        if not valid_time and (len(entry) < 5028 or not cls._rtss_u32(entry, 920)):
             return None
 
-        current_fps = 1_000_000.0 / frame_time_us
+        current_fps = 1_000_000.0 / frame_time_us if valid_time else None
         frame_times_us = []
         frame_time_jitter = 0.0
         frame_ring = None
@@ -673,7 +677,7 @@ class HardwareTelemetryWorker:
             "average_fps": average_fps,
             "fps_average_frames": average_frames,
             "one_percent_low_fps": one_percent_low_fps,
-            "frametime_ms": frame_time_us / 1000.0,
+            "frametime_ms": frame_time_us / 1000.0 if valid_time else None,
             "frametime_jitter": frame_time_jitter,
             "frame_ring": frame_ring,
         }
@@ -706,14 +710,12 @@ class HardwareTelemetryWorker:
     def _rtss_entry_is_desktop_renderer(cls, entry_prefix):
         return cls._rtss_entry_executable(entry_prefix).casefold() in cls.RTSS_DESKTOP_RENDERERS
 
-    def _read_rtss_fps_snapshot(self, process_id, *, counter_app=None):
+    def _read_rtss_fps_snapshot(self, process_id):
         """Read fresh RTSS frames and retain the selected process identity."""
 
         foreground_pid = self._parse_presentmon_process_id(process_id)
 
         def set_mapping_available(value):
-            if counter_app is not None:
-                return
             lock = getattr(self, "_fps_state_lock", None)
             if lock is None:
                 self._rtss_mapping_available = bool(value)
@@ -769,21 +771,6 @@ class HardwareTelemetryWorker:
                 ):
                     return None
                 set_mapping_available(True)
-                if counter_app is not None:
-                    # Overlay: read only this game's counter. Never select a fallback renderer.
-                    if entry_size < 5028:
-                        return None
-                    for index in range(array_size):
-                        address = view + array_offset + index * entry_size
-                        if ctypes.c_uint32.from_address(address).value != foreground_pid:
-                            continue
-                        entry = ctypes.string_at(address, 924)
-                        age = (kernel32.GetTickCount() - self._rtss_u32(entry, 272)) & 0xffffffff
-                        if (self._rtss_u32(entry, 0) == foreground_pid
-                                and age <= self.RTSS_FRAME_FRESH_MILLISECONDS
-                                and self._normalize_presentmon_application(self._rtss_entry_executable(entry)) == counter_app):
-                            return self._rtss_u32(entry, 920)
-                    return None
                 candidate_pids = self._rtss_candidate_pids(
                     header_before,
                     process_id,
@@ -809,7 +796,7 @@ class HardwareTelemetryWorker:
                     first = ctypes.string_at(entry_address, entry_size)
                     second = ctypes.string_at(entry_address, entry_size)
                     header_after = ctypes.string_at(view, 96)
-                    stable_offsets = (0, 272, 280, 5020, 5024)
+                    stable_offsets = (0, 272, 280, 920, 5020, 5024)
                     layout_stable = (
                         header_before[:32] == header_after[:32]
                         and header_before[72:80] == header_after[72:80]
@@ -827,8 +814,7 @@ class HardwareTelemetryWorker:
                         sample['frame_source'] = dict(pid=candidate_pid, exe=self._rtss_entry_executable(second) or None,
                             foreground_match=candidate_pid == foreground_pid if foreground_pid else None)
                         if first[920:5020] != second[920:5020]:
-                            sample['frame_ring'] = None
-                            sample['ring_unstable'] = True
+                            return None, False
                     return sample, True
 
                 for candidate_pid in candidate_pids:
@@ -883,6 +869,11 @@ class HardwareTelemetryWorker:
             "--stop_existing_session",
             "--no_console_stats",
             "--qpc_time",
+            # Counting display events can collapse paired frame-generation submissions.
+            "--v1_metrics",
+            "--no_track_gpu",
+            "--no_track_input",
+            "--no_track_display",
         ]
 
     @staticmethod
@@ -921,25 +912,6 @@ class HardwareTelemetryWorker:
             <= cls.PRESENTMON_FRAME_TIME_MAX_MS
         )
 
-    def _record_display_time(self, key, parts, columns):
-        """Collect actual display instants separately from the Present history."""
-        try:
-            if "dropped" in columns and parts[columns["dropped"]] != "0":
-                return
-            chain = parts[columns["swapchainaddress"]]
-            delay = float(parts[columns["msuntildisplayed"]])
-            tick = int(parts[columns.get("timeinqpc", columns.get("qpctime"))])
-            if not chain or not math.isfinite(delay) or delay < 0:
-                return
-            # The same display time can be reported for several presents. Sum in QPC ticks.
-            frequency = self._presentmon_qpc_frequency
-            shown = tick + round(delay * frequency / 1000)
-        except (IndexError, KeyError, TypeError, ValueError, OverflowError):
-            return  # Includes NA for a frame that was never displayed.
-        with self.lock:
-            if self._overlay_key == key:
-                self._overlay_frames.append((shown / frequency, chain))
-
     def _record_presentmon_sample(
         self,
         parts,
@@ -975,8 +947,6 @@ class HardwareTelemetryWorker:
                 return False
 
             key = (process_id, application)
-            if self._overlay_key == key:
-                self._record_display_time(key, parts, header_map)
 
             raw_frame_time = str(parts[ft_idx]).strip()
             if raw_frame_time.upper() == "NA":
@@ -1281,7 +1251,6 @@ class HardwareTelemetryWorker:
                     self._mark_presentmon_started()
                     with self.lock:
                         self._presentmon_frames = None
-                        self._overlay_frames.clear()
                 except Exception as e:
                     if not launch_handed_off:
                         self._finish_presentmon_claim()
@@ -1861,7 +1830,8 @@ class HardwareTelemetryWorker:
                 return reject(frames.reject_reason or "presentmon_clock_skew")
             elif frames.last is not None and 0 <= qpc - frames.last <= 2:
                 return frames.drain()
-            elif frames.bins:
+            elif frames.count:
+                self._presentmon_frames = PresentMonFrames(key, wall, qpc)
                 return reject("presentmon_time_out_of_range")
             else:
                 return None
@@ -1873,24 +1843,24 @@ class HardwareTelemetryWorker:
         if is_presentmon:
             return reject("presentmon_clock_unavailable")
         if not ring:
-            return reject("rtss_ring_unstable" if (rtss_fps or {}).get("ring_unstable") else "rtss_ring_missing")
+            return reject("rtss_ring_missing")
         if not previous:
             return reject("rtss_baseline")
         if previous[0] != key:
             return reject("rtss_source_changed")
         _, start, previous_qpc, cursor = previous
-        elapsed = (wall - start).total_seconds()
-        if not 0 < elapsed <= 2:
+        elapsed = qpc - previous_qpc
+        if not 0 < elapsed <= 2 or wall <= start:
             return reject("rtss_interval_out_of_range")
-        if abs(elapsed - (qpc - previous_qpc)) > 0.25:
+        if abs(elapsed - (wall - start).total_seconds()) > 0.25:
             return reject("rtss_clock_skew")
         bins, reason = rtss_delta(cursor, ring)
-        if reason:
+        if reason in ("rtss_counter_reset", "rtss_cursor_mismatch"):
             return reject(reason)
-        return histogram(start, wall, "rtss", bins)
+        return histogram(start, wall, "rtss", elapsed, (ring[0] - cursor[0]) & 0xffffffff, bins, reason)
 
     def _foreground_game(self, quality, now):
-        """Copy the overlay thread's decision and reading atomically, without doing catalog I/O."""
+        """Identify the foreground run without catalog I/O on the hardware thread."""
         pid, app = self.active_foreground_pid, self.active_foreground_app
         self._overlay_probe = (now, pid, app)
         if not pid or not app:
@@ -1900,10 +1870,16 @@ class HardwareTelemetryWorker:
         if not observation or observation[0] != key:
             quality["fps_identity_pending"] = True
             return False
-        _, game, fps, expiry = observation
-        if game:
-            quality["game_displayed_fps"] = fps if time.perf_counter() <= expiry else None
-        return game
+        if not observation[1]:
+            return False
+        # A brief switch away and back can leave the same PID at consecutive hardware ticks.
+        if self._game_segment is not observation:
+            self._game_segment = observation
+            self._rtss_frame_boundary = None
+            self._game_rates.samples.clear()
+            with self.lock:
+                self._presentmon_frames = None
+        return True
 
     def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):
         self.active_foreground_app = foreground_app_name if foreground_app_name else ""
@@ -2029,7 +2005,7 @@ class HardwareTelemetryWorker:
         game = self._foreground_game(measurement_quality, now_ts)
         rtss_fps = self._read_rtss_fps_snapshot(self.active_foreground_pid)
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
-        if game and frame_source and (not frame_source['foreground_match']
+        if game and frame_source and (not rtss_fps.get('frame_ring') or not frame_source['foreground_match']
                 or self._normalize_presentmon_application(frame_source['exe'])
                 != self._normalize_presentmon_application(self.active_foreground_app)):
             rtss_fps = frame_source = None
@@ -2068,7 +2044,20 @@ class HardwareTelemetryWorker:
         measurement_quality['fps_average_frames'] = (
             len(frametimes) if frametimes else (rtss_fps or {}).get("fps_average_frames", 0))
         measurement_quality['frame_source'] = frame_source
-        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, bool(frametimes), measurement_quality)
+        use_presentmon = bool(frametimes) or (game and not rtss_fps)
+        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, use_presentmon, measurement_quality)
+        if game:
+            if self._game_segment is not self._overlay_observation:
+                game_histogram = None
+                measurement_quality["game_frame_reject_reason"] = "foreground_changed"
+            self._game_rates.update(measurement_quality, game_histogram)
+            if game_histogram and (not game_histogram["frame_count"] or game_histogram.get("timing_reject_reason")):
+                one_percent_low_fps = frametime_jitter = None
+            sampled = (datetime.datetime.fromisoformat(game_histogram["end"]).timestamp()
+                       if game_histogram else time.time())
+            self._overlay_sample = (self._game_segment, sampled, measurement_quality["game_displayed_fps"],
+                                    measurement_quality.get("game_fps_10s"), one_percent_low_fps)
+            self._overlay_ready.set()
         if game_histogram is not None:
             measurement_quality['game_frame_histogram'] = game_histogram
 
@@ -2102,9 +2091,9 @@ class HardwareTelemetryWorker:
         return {
             "current_fps": current_fps if current_fps is not None else 0.0,
             "average_fps": average_fps if average_fps is not None else 0.0,
-            "one_percent_low_fps": one_percent_low_fps if one_percent_low_fps is not None else 0.0,
+            "one_percent_low_fps": one_percent_low_fps if game or one_percent_low_fps is not None else 0.0,
             "frametime_ms": frametime_ms if frametime_ms is not None else 0.0,
-            "frametime_jitter": frametime_jitter if frametime_jitter is not None else 0.0,
+            "frametime_jitter": frametime_jitter if game or frametime_jitter is not None else 0.0,
             
             "cpu_total_usage": cpu_total,
             "cpu_vcore_voltage": cpu_vcore,   # LHM 主板真实 Vcore；不可用时写 NULL，绝不伪造

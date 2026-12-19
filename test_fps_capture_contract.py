@@ -279,7 +279,9 @@ class FpsCaptureContractTest(unittest.TestCase):
                 struct.pack_into("<I", entry, 5020, position)
                 snapshot = worker._parse_rtss_app_entry(entry, 10200)
                 batch = worker._game_frame_histogram(source, snapshot, False)
-                self.assertEqual(batch["bins"] if batch else None, expected)
+                self.assertEqual(batch.get("bins") if batch else None, expected)
+            self.assertEqual(batch["frame_count"], 1025)
+            self.assertEqual(batch["timing_reject_reason"], "rtss_ring_overwritten")
 
     def test_recent_rtss_frame_suppresses_presentmon_only_temporarily(self):
         worker = hardware_worker.HardwareTelemetryWorker.__new__(

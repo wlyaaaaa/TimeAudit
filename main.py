@@ -993,7 +993,11 @@ async def _run_collector():
                         network_rates = ((None, None) if activity_resume_reset_pending
                                          else activity_worker.sample_public_network())
                         if live_metrics is not None:
-                            live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp())
+                            focus = tracker.active_slice
+                            if focus and (focus["os_pid"] != hardware_pid or
+                                    focus["metadata"]["process_name"].casefold() != fg_app_name.casefold()):
+                                focus = None
+                            live_metrics.publish(network_rates, hw_data, sample_timestamp.timestamp(), focus)
                 latest_cpu_usage = hw_data.get("cpu_total_usage")
                 if not detected_after_hardware:
                     for observed, partial in _startup_gap_samples(last_hardware_at, sample_timestamp):

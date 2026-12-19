@@ -26,9 +26,13 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 
 游戏监控随主采集器加载。game_overlay.py 识别前台游戏，game_overlay_window.py 从 RTSS 读取快捷键切换后的布局状态、图形接口和坐标，从 MSI Afterburner 的 MAHM 读取传感器，用 Pillow 和 Windows 分层窗口统一绘制。监控颜色由桌面合成，游戏的缓冲区格式不参与配色。RTSS 继续采集，PCConfig 关闭 RTSS 的游戏内绘制，避免重叠。切走、前台探测失效或主动隐藏时撤下浮窗。切回游戏后重新取帧。
 
-浮窗每 100 毫秒读取同一前台 PID 和程序名的 RTSS 累计交帧数，按相距约一秒的新增帧数除以实际间隔，四舍五入为整数。切换前台或计数重置时重新取基线。没有可用的 RTSS 计数时，hardware_worker.py 保留的 PresentMon 观测提供备用读数。按同一 PID 和程序名，将提交 QPC 加 MsUntilDisplayed 转成的计数器刻度得到显示时刻，排除未显示和明确丢弃的帧。以最近一次显示为终点，取左开右闭一秒内显示时刻最多的交换链，按时刻去重计数。未观测满一秒或最近显示距今超过 2.5 秒时留空。浮窗线程每 100 毫秒将同一读数写到会话共享内存 TimeAuditGameDisplayedFPS，供机箱副屏和 RTSS 插件取用。16 字节小端 <IId 依次为前台游戏 PID、GetTickCount 毫秒低 32 位和 FPS，-1 表示缺读数，切走清空 PID。详见 [游戏左上角监控](DIAGNOSTICS_OPERATIONS.md#游戏左上角监控)。
+硬件采集器每秒读取一次同一前台游戏 PID、程序名的 RTSS 累计交帧数，包含已送出的插帧。用相邻有效计数之差除以单调钟的实际秒数，取 0.5 至 2 秒的批次。RTSS 没有合格计数源时，已有 PresentMon 用 --v1_metrics --no_track_gpu --no_track_input --no_track_display 取同一进程、同一交换链的连续交帧。切走再回来、切换来源、计数重置或数据中断后先取新基线。浮窗仍每 100 毫秒核前台，新一拍到即更新，显示时才四舍五入。
 
-每秒采样时只取同一 PID 和程序的浮窗读数，发布超过 0.5 秒或读数已过期就留空。前台游戏在 `measurement_quality.game_displayed_fps` 沿用原键记浮窗帧率或 JSON null，非游戏与旧记录不含此键。切换时身份待确认的一拍记 `fps_identity_pending`，不以窗口均值补数。原始 `current_fps` 只供核对末帧耗时，`fps_average_frames` 记录均值的样本数。
+游戏样本的 `measurement_quality.game_displayed_fps` 保存这次原精度帧率。零新增帧为 0，缺测为 JSON null。切换时身份待确认的一拍记 `fps_identity_pending`，不以窗口均值补数。`game_fps_10s` 只取同一前台段中最近十秒内结束的连续整批，至少两批，按总帧数除以总秒数计算。原始 `current_fps` 只供核对末帧耗时，`fps_average_frames` 记录均值的样本数。
+
+浮窗线程把同一拍写入会话共享区 `TimeAuditGameDisplayedFPS`。原 16 字节小端 `<IId` 依次为前台游戏 PID、采样时的 GetTickCount 毫秒低 32 位和帧率。其后追加 `<dddI`，依次是结束时刻的 Unix 秒、十秒平均、最低 1% 和写入序号。序号为偶数且前后相同才读。切走清 PID，帧率缺值用 -1。重复绘制不刷新样本时间。详见 [游戏监控](DIAGNOSTICS_OPERATIONS.md#游戏左上角监控)。
+
+本机实况的 `Global\TimeAudit.LiveMetrics.v1` 保持原 120 字节不变，从偏移 120 追加 2048 字节 UTF-8 JSON，尾部补零，同一写入序号覆盖整拍。含帧源、计数批次摘要、原精度帧率和缺测原因。硬件前台 PID、程序名都与当前前台记录一致时，附带本机识别用的 `focus`，含进程号、程序名、路径、父程序和切入时刻。路径不对外展示。旧读者照读前缀，本地流量插件共享区不变。
 
 `game_live_reader.py` 只读最新一拍。`game_fps` 要求游戏帧源与两路前台身份、起始时间一致，顶层 `fps_basis=displayed` 标识此口径。通用 `frame.fps` 由 `public.frame_rate` 取值，`frame.fps_basis` 区分前台游戏读数 `displayed` 和可按批次或多帧窗口估算的 `mixed_estimate`。两种缺数都不向前翻旧帧。
 
@@ -118,12 +122,12 @@ PCConfig 的 `registries/live_refresh_policy.json` 管页面取数节奏及判�
 
 ### 游戏局内最低 1% 与帧耗时分布
 
-硬件样本的 `measurement_quality.game_frame_histogram` 保存 `start`、`end`（UTC）、`source`（`rtss` 或 `presentmon`）和 `bins`。同一行的 `frame_source` 给出实际 PID、exe 及前台匹配。RTSS 用累计帧数和环游标只读新增值。PresentMon 沿原 stdout 回退入口，按同一前台进程和同一交换链的连续 QPC（Windows 高精度计数器）逐帧计数。合格新批次另存 `long_frames`，每项是 `[帧结束时刻的 Unix 秒, 耗时桶的下界微秒]`，无长帧则为 `[]`。旧批次和 RTSS 帧时环没有对应到每帧的时刻。切换源、环覆盖或无法确认归属时保留缺口。新字段随原硬件分区一同保留和清理。
+硬件样本的 `measurement_quality.game_frame_histogram` 保存 `start`、`end`（UTC）、`source`（`rtss` 或 `presentmon`）、`frame_count` 和 `seconds`（单调钟实际时长，旧批次用起止时间差）。同一行的 `frame_source` 给出实际 PID、exe 及前台匹配。帧时有效的批次另存 `bins`、`stutter_count`。RTSS 用累计帧数和环游标只读新增值。PresentMon 按连续 QPC（Windows 高精度计数器）逐帧计数，另存 `long_frames`，每项是 `[帧结束时刻的 Unix 秒, 耗时桶的下界微秒]`，无长帧则为 `[]`。旧批次和 RTSS 帧时环没有对应到每帧的时刻。新字段随原硬件分区保留和清理。
 
-原本要算逐帧批次而没能成批时，查同一硬件样本的 `measurement_quality.game_frame_reject_reason`。只存一个原因码，随硬件分区清理，不另存帧环。有效批次（包括已确认零新增帧）、没选中帧源、原本排除的后台程序都不写。前台程序名缺失或不匹配分别记 `foreground_name_missing`、`foreground_name_mismatch`。原本参与统计的壁纸也按同一办法记。
+没有可用的帧率时查 `measurement_quality.game_frame_reject_reason`。前台名缺失或不匹配记 `foreground_name_missing`、`foreground_name_mismatch`，采样时切换记 `foreground_changed`，等新帧或时间窗不合格记 `waiting_frames`、`frame_interval_out_of_range`。
 
-- `rtss_` 后的 `ring_unstable` 表示已选中帧源，但两次读取的环计数或环内容不同，`ring_missing` 表示没有可读的环。缺比较起点记 `baseline`，前后身份不同记 `source_changed`。时间间隔不在 (0, 2] 秒内记 `interval_out_of_range`，墙钟和单调钟的间隔相差超过 0.25 秒记 `clock_skew`。
-- 同一帧源计算新增帧时，计数增量大于环容量记 `rtss_advance_out_of_range`，计数和游标不符记 `rtss_cursor_mismatch`。新增值中有零记 `rtss_zero_duration`，非零但不足 100 微秒记 `rtss_duration_below_100us`。这些是拒收条件，不能据此反推缺失的帧。
+- `rtss_` 后的 `ring_missing` 表示无可读的环。缺比较起点记 `baseline`，前后身份不同记 `source_changed`。时间间隔不在 (0, 2] 秒内记 `interval_out_of_range`，墙钟和单调钟的间隔相差超过 0.25 秒记 `clock_skew`。计数重置记 `counter_reset`，计数和游标不符记 `cursor_mismatch`。旧记录的 `ring_unstable` 和 `advance_out_of_range` 分别表示两次读取不一致、增量超过环容量。
+- 计数可用但缺帧时分布时，批次内记 `timing_reject_reason`。环被覆盖记 `rtss_ring_overwritten`，耗时为零记 `rtss_zero_duration`，低于 100 微秒记 `rtss_duration_below_100us` 或 `presentmon_duration_below_100us`。旧记录遇到这类异常可能整批缺失。
 - `presentmon_` 后的 `baseline` 表示新建或切换帧源，`clock_unavailable`、`clock_skew`、`time_out_of_range` 分别表示缺计时频率、时钟间隔不符、批次末帧超出取数时段。交换链缺失或切换记 `chain_missing`、`chain_changed`，帧耗时不合格记 `invalid_duration`，帧时间接不上记 `discontinuous`。
 
 `smooth_history_reader.read_game_efficiency` 按北京时间日窗读取游戏能效。只计完整落在已确认游戏前台区间、PID 和 exe 与该游戏一致的合格逐帧批次。批次来自 RTSS 或 PresentMon，帧数为正、时长不超过两秒，采样时刻也在该前台时段内。用同一硬件记录的 CPU 封装和 GPU 板卡功率估算该批次电量，再用总帧数除以这些批次的总估算能量。末帧瞬时读数只影响瞬时样本数，不决定批次能否配对。`game_efficiency_basis=paired_positive_batches` 标明这个口径。返回硬件、帧、双功率、匹配游戏帧各自的样本数及游戏证据缺段和实际配对时长；另给前台与用机记录未能对上的时长，缺同次功率时带上已识别的游戏名。游戏证据、逐帧记录或同次功率缺失时不补算。回查旧游戏局时，最低 1% 缺少原始帧时间与帧历史查询失败分别给出原因。

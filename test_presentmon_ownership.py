@@ -80,6 +80,10 @@ class PresentMonOwnershipTest(unittest.TestCase):
                 "--stop_existing_session",
                 "--no_console_stats",
                 "--qpc_time",
+                "--v1_metrics",
+                "--no_track_gpu",
+                "--no_track_input",
+                "--no_track_display",
             ],
             command,
         )

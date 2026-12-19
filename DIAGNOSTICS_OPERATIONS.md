@@ -255,10 +255,10 @@ New hardware rows include additive `measurement_quality` (contract 2),
 Legacy provenance and missing readings remain visible in aggregate output.
 RTSS and PresentMon `current_fps` store the last interval's reciprocal only for
 raw frame-time validation. Use `public.frame_rate` for FPS. New foreground game
-samples carry `measurement_quality.game_displayed_fps` from the overlay, including
-JSON null during warm-up or missing observations. Use the RTSS batch rate first,
-then the overlay sample, even for history recorded before the overlay switched
-to submission counting. FPS
+samples carry `measurement_quality.game_displayed_fps` from the collector's
+submission batch. Zero is a measured count. JSON null marks warm-up or a gap.
+For old recordings, use validated counts or independent submissions for the
+same interval. Older display-time readings can miss generated frames. FPS
 lifecycle distinguishes active, gated idle, starting, waiting and source failure.
 
 Historical observer metrics cover the main collector only. Their CPU unit is
@@ -272,7 +272,7 @@ native recorder. Summed process RSS includes shared pages and is not unique RAM.
 
 所有游戏共用主采集器的透明浮窗。RTSS 继续采集，Global 的 [OSD] EnableOSD=0 关闭游戏内绘制。Ctrl+Shift+1 显示、Ctrl+Shift+2 隐藏，仍由 RTSS HotkeyHandler 切换 GameMonitor.ovl 和空白布局。TimeAudit 只读显示状态，不注册第二组快捷键。原生帧正常或缺失都走同一个浮窗，切走或主动隐藏时撤下，无需另开 DesktopOverlayHost 或第二个 PresentMon。
 
-FPS 优先取 RTSS 最近一秒的交帧数，插帧也计入。缺少 RTSS 计数时才按 PresentMon 一秒内不同的显示时刻计数。没有合格读数时显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
+FPS 用同一前台游戏最近约一秒的交帧数除以实际秒数，插帧也计入。优先用 RTSS，备用的 PresentMon 只数同一交换链的提交，不能按显示时刻去重。零新增帧显示 0，缺测显示 --。这项统计不能判断画面内容是否重复，也不代表串流接收端的帧率。
 
 精修版浮窗左上方是薄荷绿大号 FPS、图形接口和时钟。时钟从 UTC 加 8 小时显示为 HH:mm:ss，切换系统时区不影响读数。下方显卡和显存用绿色标签，CPU 和内存用浅紫蓝。显卡和 CPU 的温度在前，占用条在百分比下方，随后是频率和功耗。显存和内存的占用条在 MB 数字下方，按本机 NVIDIA 总显存 32607 MiB 和 Windows 可见内存 63092 MiB 计算。硬件变动时更新 game_overlay_window.py 的 `_CAPACITY_MB`。浮窗依赖宿主 requirements.txt 中的 Pillow。
 
@@ -282,7 +282,7 @@ FPS 优先取 RTSS 最近一秒的交帧数，插帧也计入。缺少 RTSS 计�
 
 Windows 重启后，主采集器可能已经恢复入库，RTSS 共享内存却还没有动态壁纸或前台程序的有效帧。Wallpaper Engine 的高优先级服务可以在登录前启动，壁纸渲染进程在用户登录后由服务启动，可能早于同一会话的 RTSS 及其 64 位挂钩加载器。排查时对照三个进程的启动时刻和 Windows 会话，再查壁纸的 RTSS 配置与实际加载模块。现有 RTSS 登录任务需要交互会话。把它改成开机时以 SYSTEM 运行，会留在隔离的会话 0，TimeAudit 在用户会话内使用的 RTSS 共享内存仍得不到壁纸帧。
 
-用 `timeaudit_health.py` 查 `components.database`，再用 `timeaudit_diagnostic_summary.py --after-utc … --until-utc …` 对比同一时段的活动秒数、硬件行数和有效帧数。长窗超时可按小时查。已识别的前台游戏在 RTSS 正常或 GPU 负载低时也运行现有 PresentMon。浮窗、机箱副屏和 TimeAudit 提供给实况的新版接口（带 fps_basis）都优先使用 RTSS 交帧数，浮窗滚动取最近一秒，历史按各批实际时长折算。网页是否启用新版接口由网站版本决定。原始帧时和逐帧分布仍优先取匹配前台游戏的 RTSS。其他程序沿用 GPU 渲染门槛及其后的短暂保活期。`gated_idle` 只说明采集门控，`waiting_frames` 表示等不到前台帧。
+用 `timeaudit_health.py` 查 `components.database`，再用 `timeaudit_diagnostic_summary.py --after-utc … --until-utc …` 对比同一时段的活动秒数、硬件行数和有效帧数。长窗超时可按小时查。已识别的前台游戏在 RTSS 正常或 GPU 负载低时也运行现有 PresentMon。浮窗、机箱副屏、存档和实况读口共用硬件采集器同一批帧率。对照时按 game_frame_histogram.end 找同一拍，核对进程、来源、帧数和 seconds。帧时分布缺失不代表交帧数也缺失。原始帧时和逐帧分布仍优先取匹配前台游戏的 RTSS。其他程序沿用 GPU 渲染门槛及其后的短暂保活期。`gated_idle` 只说明采集门控，`waiting_frames` 表示等不到前台帧。
 
 确认壁纸暂停且前台无画面更新的时段没有帧可测。发现壁纸仍有 GPU 活动而没有挂钩时，检查 RTSS 共享内存的壁纸条目，并将这段列为疑似漏采。无法确定有没有出帧的时段保留未知；重启主采集器不能补回已缺的帧。
 

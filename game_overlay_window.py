@@ -164,7 +164,7 @@ _CAPACITY_MB = {"MEM": 32607, "RAM": 63092}  # Match GameMonitor.ovl on this PC.
 
 def _layout(text, api, fps, rgb):
     """Read the MSI rows by unit. GPU and CPU do not use the same source order."""
-    reading = "--" if fps is None else str(fps)
+    reading = "--" if fps is None else str(int(fps + 0.5))
     if isinstance(text, dict):
         return {**text, "api": (api, None), ("api", "FPS"): (reading, None)}
     text = text.replace("<APP>", api).replace("<FR>", reading)
@@ -336,7 +336,7 @@ class GameOverlayWindow:
         while self._hwnd and _user.PeekMessageW(ct.byref(msg), self._hwnd, 0, 0, 1):
             _user.DispatchMessageW(ct.byref(msg))
 
-    def update(self, pid: int, fps: int | None):
+    def update(self, pid: int, fps: float | None):
         self._pump()
         game = _user.GetForegroundWindow()
         actual, client, point = wt.DWORD(), wt.RECT(), wt.POINT()

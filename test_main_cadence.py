@@ -807,7 +807,10 @@ class CollectorCadenceWiringTest(unittest.TestCase):
     def test_only_background_lane_owns_expensive_activity_pipeline(self):
         hardware_calls = _calls_named(self.collector, "collect_hardware_snapshot")
         self.assertEqual(1, len(hardware_calls))
-        self.assertEqual(1, len(_calls_named(self.collector, "record")))
+        # The live row and the optional startup-gap rows both belong to the hardware lane.
+        records = _calls_named(self.collector, "record")
+        self.assertEqual({"hardware"}, {call.args[0].value for call in records})
+        self.assertEqual(1, sum(call.args[-1].id == "hw_data" for call in records))
         self.assertFalse(_calls_named(self.collector, "write_to_db"))
         self.assertFalse(_calls_named(self.collector, "poll_heartbeat"))
 
