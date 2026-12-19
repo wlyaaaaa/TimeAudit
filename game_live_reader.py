@@ -35,7 +35,11 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
     SELECT c.timestamp AS at, c.end_timestamp AS stop, c.os_pid AS pid, r.process_name AS name,
            r.executable_path AS path, r.parent_process FROM c LEFT JOIN public.dim_process_registry r USING(process_key)) f),
   'frame', (SELECT row_to_json(f) FROM (
-    SELECT h.timestamp AS at, {frame_rate} AS fps, h.measurement_quality->'frame_source' AS source,
+    SELECT coalesce(h.measurement_quality->'game_frame_histogram'->>'end', h.timestamp::text) AS at,
+           h.measurement_quality->'game_frame_histogram'->>'start' AS start,
+           {frame_rate} AS fps, h.measurement_quality->'frame_source' AS source,
+           h.measurement_quality ? 'fps_identity_pending' AS pending,
+           h.measurement_quality->>'game_frame_reject_reason' AS reject, h.fps_capture_status AS status,
            h.measurement_quality ? 'game_displayed_fps' AS displayed
     FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.s AND h.timestamp <= b.e
     ORDER BY h.timestamp DESC LIMIT 1) f));
@@ -106,7 +110,9 @@ def read_focus(until, *, later=dt.timedelta()):
         health = json.loads((ROOT / "log/ahk_health.json").read_text(encoding="utf-8"))
         sampled, since = (dt.datetime.strptime(health[key], "%Y%m%d%H%M%S.%f").replace(tzinfo=dt.timezone.utc)
                           for key in ("focus_sample_utc", "focus_since_utc"))
-        if until - FRESH <= sampled <= until + later and since <= sampled:
+        if sampled <= until - FRESH:
+            return {"focus_stale": True}, None, None
+        if sampled <= until + later and since <= sampled:
             return health, sampled, since
     except (OSError, ValueError, KeyError, TypeError):
         pass
@@ -314,7 +320,26 @@ def read_history(bucket, timeout):
     return history
 
 
-def read_game_status(until=None, *, timeout=5, include_history=True):
+def shared_current(stamp, evidence):
+    """Project one collector sample into the same fields as CURRENT_SQL."""
+    batch = evidence.get("game_frame_histogram") or {}
+    displayed = "game_displayed_fps" in evidence
+    pending = evidence.get("fps_identity_pending")
+    status = evidence.get("fps_capture_status")
+    fps = evidence.get("game_displayed_fps")
+    if not displayed and status == "active":
+        # The global renderer may be the desktop. Never substitute this for game FPS.
+        if batch and 0.5 <= batch["seconds"] <= 2:
+            fps = batch["frame_count"] / batch["seconds"]
+        elif (evidence.get("fps_average_frames") or 0) >= 2:
+            fps = evidence.get("average_fps")
+    observed = batch.get("end") or format_utc(dt.datetime.fromtimestamp(stamp, dt.timezone.utc))
+    return dict(focus=evidence.get("focus"), frame=dict(at=observed, start=batch.get("start"),
+        source=evidence.get("frame_source"), displayed=displayed, fps=None if pending else fps,
+        pending=pending, status=status, reject=evidence.get("game_frame_reject_reason")))
+
+
+def read_game_status(until=None, *, timeout=5, include_history=True, shared=None):
     """Read source clocks with at most 15 seconds of live age; callers gate access."""
     until = until or dt.datetime.now(dt.timezone.utc)
     if until.utcoffset() is None:
@@ -322,10 +347,15 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
     deadline = time.monotonic() + timeout
     health, sampled, since = read_focus(until)
     foreground = frame = game_fps = None
-    try:
-        current, = query(CURRENT_SQL, until - FRESH, until, timeout=min(3, timeout))
-    except ActivityQueryError:
-        current = {}
+    if shared:
+        current = shared_current(*shared)
+    else:
+        try:
+            current, = query(CURRENT_SQL, until - FRESH, until, timeout=min(3, timeout))
+        except ActivityQueryError:
+            current = {}
+    observation = current.get("frame") or {}
+    waiting = bool(observation.get("pending"))
     if sampled:
         focus = current.get("focus") or {}
         pid = health.get("focus_pid")
@@ -334,6 +364,7 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
         locked_or_off = health.get("locked") or health.get("screen_off")
         active = False if locked_or_off else health.get("focus_active")
         same_name = name and name.casefold() == (focus.get("name") or "").casefold()
+        waiting |= bool(current and pid and not (matches and same_name))
         category, title = (classify(focus.get("path"), focus.get("parent_process"))
                            if matches and same_name else classify(None))
         if not locked_or_off and active is False and category == "game":
@@ -342,15 +373,21 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
             foreground = dict(at=format_utc(sampled), process_name=PureWindowsPath(name).name if name else None,
                               classification=category, game_name=title, active=active)
     # Inspect only the latest sample. A missing or warming display must not revive a previous frame.
-    if ((observation := current.get("frame")) and (source := observation["source"])
-            and source.get("exe") and type(source.get("pid")) is int):
+    observed = parse_utc(observation["at"]) if observation else None
+    if (source := observation.get("source")) and source.get("exe") and type(source.get("pid")) is int:
         displayed = observation.get("displayed") is True
-        frame = dict(at=observation["at"], fps=observation["fps"], process_name=PureWindowsPath(source["exe"]).name,
-                     fps_basis="displayed" if displayed else "mixed_estimate")
-        if (displayed and foreground and matches and same_name and not locked_or_off
-                and source.get("foreground_match") is True and source["pid"] == pid
-                and frame["process_name"].casefold() == foreground["process_name"].casefold()
-                and parse_utc(frame["at"]) >= max(since, parse_utc(focus["at"]))):
+        process = PureWindowsPath(source["exe"]).name
+        same_game = (displayed and foreground and matches and same_name and not locked_or_off
+                     and source.get("foreground_match") is True and source["pid"] == pid
+                     and process.casefold() == foreground["process_name"].casefold()
+                     and observed >= max(since, parse_utc(focus["at"]))
+                     and (not observation.get("start") or parse_utc(observation["start"]) >= since))
+        if displayed and not same_game:
+            waiting = True
+        elif until - FRESH < observed <= until:
+            frame = dict(at=observation["at"], fps=observation["fps"], process_name=process,
+                         fps_basis="displayed" if displayed else "mixed_estimate")
+        if same_game and frame:
             if foreground["classification"] != "game":
                 kind,title = classify(focus.get("path"),focus.get("parent_process"),displayed=True)
                 if kind == "game":
@@ -365,10 +402,21 @@ def read_game_status(until=None, *, timeout=5, include_history=True):
             pass
     if foreground and foreground["active"] is True and foreground["classification"] == "game":
         history = dict(history, played=True)
+    reason = observation.get("reject") or observation.get("status")
+    if not foreground:
+        reason = "stale" if health.get("focus_stale") else "focus_unavailable"
+    elif locked_or_off or foreground["classification"] == "non_game":
+        reason = "non_game"
+    elif not current:
+        reason = "read_failed"
+    elif not observed or observed <= until - FRESH:
+        reason = "stale"
+    elif waiting:
+        reason = "identity_pending"
     return dict(at=format_utc(until), foreground=foreground, frame=frame, game_fps=game_fps,
-                fps_basis="displayed", history=history)
+                fps_basis="displayed", fps_reason=reason if game_fps is None else None, history=history)
 
 
-def read_live_game_status(until=None, *, timeout=5):
+def read_live_game_status(until=None, *, timeout=5, shared=None):
     """Read current foreground and frame evidence without the history query."""
-    return read_game_status(until, timeout=timeout, include_history=False)
+    return read_game_status(until, timeout=timeout, include_history=False, shared=shared)
