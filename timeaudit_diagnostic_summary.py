@@ -109,11 +109,11 @@ hardware_windows AS (
   FROM hardware_raw h
 ),
 hardware AS (
-  SELECT *, CASE WHEN taken IS NOT NULL THEN public.frame_batch_rate(batch)
+  SELECT assessed.*, CASE WHEN taken IS NOT NULL THEN public.frame_batch_rate(batch)
                  WHEN batch IS NULL THEN estimate END AS rate
   FROM (
-    SELECT *, (public.frame_take(CASE WHEN a>=t_from AND z<=t_to THEN a END,z) OVER (ORDER BY a,z,timestamp ROWS UNBOUNDED PRECEDING))[2] AS taken
-    FROM hardware_windows
+    SELECT w.*, (public.frame_take(CASE WHEN a>=t_from AND z<=t_to THEN a END,z) OVER (ORDER BY a,z,timestamp ROWS UNBOUNDED PRECEDING))[2] AS taken
+    FROM hardware_windows w
   ) assessed
 ),
 hardware_gaps AS (
