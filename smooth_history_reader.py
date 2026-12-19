@@ -13,13 +13,13 @@ if __package__:
                                    read_game_evidence, summarize_game_history)
     from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from .runtime_health import HEARTBEAT_FILE
-    from .timeaudit_diagnostic_summary import FRAME_RATE_SQL, VALID_FRAME_SQL, format_utc, parse_utc
+    from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
                                    read_game_evidence, summarize_game_history)
     from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from runtime_health import HEARTBEAT_FILE
-    from timeaudit_diagnostic_summary import FRAME_RATE_SQL, VALID_FRAME_SQL, format_utc, parse_utc
+    from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
 CST = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.timedelta(days=1)
@@ -46,17 +46,18 @@ WITH b AS NOT MATERIALIZED (
   LIMIT {slice_count}
 ), low_slices AS (
   SELECT * FROM game_slices WHERE low_key IS NOT NULL LIMIT {low_slice_count}
-), game_frame_records AS MATERIALIZED (
-  SELECT g.seq,g.low_key,g.s,g.e,h.timestamp,h.frametime_ms,h.valid_point,h.basis, x.*,
-         h.basis='displayed' AND h.active AND x.source='rtss' AND x.frame_count>=0
-           AND x."end"-x.start BETWEEN interval '0.5 second' AND interval '2 seconds' AS rtss_window,
-         CASE WHEN h.basis='displayed' OR (h.basis='batch_estimate'
-                AND x.start>=g.s AND x."end"<=g.e)
-              OR (h.basis='window_estimate' AND h.timestamp>=g.s+interval '1 second') THEN h.rate END AS rate,
-         h.one_percent_low_fps,h.frametime_jitter,h.valid_timing
+), raw_game_frames AS (
+  SELECT g.seq,g.low_key,g.s,g.e,h.timestamp,h.frametime_ms,h.valid_point,h.basis,h.reject,x.*,
+         public.frame_seconds(h.histogram) AS duration,
+         CASE WHEN x.start>=g.s AND x."end"<=g.e THEN public.frame_batch_rate(h.histogram)
+              WHEN h.basis='window_estimate' AND h.timestamp>=g.s+interval '1 second' THEN h.estimate END AS rate,
+         CASE WHEN x.timing_reject_reason IS NULL AND h.reject IS NULL AND x.frame_count IS DISTINCT FROM 0 THEN h.one_percent_low_fps END AS one_percent_low_fps,
+         CASE WHEN x.timing_reject_reason IS NULL AND h.reject IS NULL AND x.frame_count IS DISTINCT FROM 0 THEN h.frametime_jitter END AS frametime_jitter,h.valid_timing
   FROM game_slices g CROSS JOIN b CROSS JOIN LATERAL (
-    SELECT h.timestamp,h.frametime_ms,{rate} AS rate,{basis} AS basis,h.one_percent_low_fps,h.frametime_jitter,({valid}) AS valid_point,
-           h.measurement_quality->'game_frame_histogram' AS histogram, h.fps_capture_status='active' AS active,
+    SELECT h.timestamp,h.frametime_ms,{basis} AS basis,h.one_percent_low_fps,h.frametime_jitter,({valid}) AS valid_point,
+           h.measurement_quality->>'game_frame_reject_reason' AS reject,
+           public.frame_evidence(h.timestamp,h.measurement_quality,h.fps_capture_status) AS histogram,
+           public.frame_window(h.measurement_quality,h.average_fps,h.fps_capture_status,h.current_fps,h.frametime_jitter) AS estimate,
            (h.fps_capture_status='active' AND h.fps_capture_detail IN
                ('rtss_shared_memory_frame','presentmon_foreground_frame')
             AND h.frametime_ms BETWEEN 0.1 AND 2000
@@ -66,13 +67,19 @@ WITH b AS NOT MATERIALIZED (
       AND h.timestamp >= g.s-interval '{edge} seconds'
       AND h.timestamp <= g.e+interval '{edge} seconds' AND ({game_frame_match}) OFFSET 0
   ) h
-  -- Project once. Integer pairs fit in memory across the seven-day window.
-  LEFT JOIN LATERAL jsonb_to_record(nullif(h.histogram,'null'::jsonb)) AS x(
+  LEFT JOIN LATERAL jsonb_to_record(h.histogram) AS x(
       start timestamptz,"end" timestamptz,source text,frame_count bigint,
-      stutter_count bigint,bins bigint[][],long_frames jsonb) ON true
+      stutter_count bigint,bins bigint[][],long_frames jsonb,timing_reject_reason text) ON true
+), game_frame_records AS MATERIALIZED (
+  SELECT * FROM (
+    SELECT r.*, (public.frame_take(start,"end") OVER (
+        PARTITION BY seq,(start>=s AND "end"<=e) ORDER BY start,"end",timestamp ROWS UNBOUNDED PRECEDING))[2] AS taken
+    FROM raw_game_frames r
+  ) observed WHERE start IS NULL OR taken IS NOT NULL
+
 ), game_frames AS (
   SELECT seq,date_bin('{game_window} seconds',timestamp,'2000-01-01+00'::timestamptz) AS at,
-         max(frametime_ms) FILTER (WHERE valid_point) AS ms,max(timestamp) AS observed_at,
+         max(frametime_ms) FILTER (WHERE valid_point AND frame_count IS DISTINCT FROM 0 AND timing_reject_reason IS NULL AND reject IS NULL) AS ms,max(timestamp) AS observed_at,
          sum(rate) AS fps_sum,count(rate) AS fps_samples
   FROM game_frame_records WHERE timestamp>=s AND timestamp<e AND (valid_point OR rate IS NOT NULL) GROUP BY 1,2
 ), game_batches AS (
@@ -88,19 +95,19 @@ WITH b AS NOT MATERIALIZED (
     AND (g.stutter_count=0 OR (g.source='presentmon' AND jsonb_typeof(g.long_frames)='array')
          OR (g.start>=g.s AND g."end"<=g.e))
 ), histograms AS MATERIALIZED (
-  SELECT DISTINCT g.low_key,g.seq,g.start AS s,g."end" AS e,g.source,g.bins,
+  SELECT DISTINCT g.low_key,g.seq,g.start AS s,g."end" AS e,g.source,g.bins,g.duration,
          (g.start>=g.s AND g."end"<=g.e) AS inside
   FROM game_frame_records g
-  WHERE g.low_key IS NOT NULL AND g.timestamp < (SELECT e FROM b)
+  WHERE g.low_key IS NOT NULL
     AND g.start<g.e AND g."end">g.s AND g.start<g."end" AND g.source IN ('rtss','presentmon')
     AND g.bins IS NOT NULL
 ), low_windows AS (
-  SELECT w.low_key,w.seq,sum(extract(epoch FROM h.e-h.s)) AS covered_seconds,
+  SELECT w.low_key,w.seq,sum(h.duration) AS covered_seconds,
          count(h.s)>0 AND bool_and(previous_end IS NULL OR h.s=previous_end)
          AND min(h.s)-w.s<=interval '{edge} seconds' AND w.e-max(h.e)<=interval '{edge} seconds'
          AND ((min(h.s)=w.s AND max(h.e)=w.e) OR count(*) FILTER (WHERE has_frames)>1) AS complete
   FROM low_slices w LEFT JOIN (
-    SELECT seq,s,e,cardinality(bins)>0 AS has_frames,lag(e) OVER (PARTITION BY seq ORDER BY s,e) AS previous_end
+    SELECT seq,s,e,duration,cardinality(bins)>0 AS has_frames,lag(e) OVER (PARTITION BY seq ORDER BY s,e) AS previous_end
     FROM histograms WHERE inside
   ) h USING(seq) GROUP BY w.low_key,w.seq,w.s,w.e
 ), low_coverage AS (
@@ -119,22 +126,24 @@ WITH b AS NOT MATERIALIZED (
   WHERE cumulative>least(total-1,floor(total*99/100)) ORDER BY low_key,us
 )
 """.replace("{edge}", str(GAME_EDGE_SECONDS)).replace("{game_frame_match}", GAME_FRAME_MATCH).replace(
-    "{valid}", VALID_FRAME_SQL).replace("{rate}", FRAME_RATE_SQL).replace("{basis}", RATE_BASIS).replace("{game_window}", str(GAME_WINDOW))
+    "{valid}", VALID_FRAME_SQL).replace("{basis}", RATE_BASIS).replace("{game_window}", str(GAME_WINDOW))
 GAME_FIELDS = """
   'frame_readings',(SELECT json_agg(json_build_array(g.low_key,
-      extract(epoch FROM CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e THEN g.timestamp ELSE g.start END),
-      CASE WHEN g.timestamp>=g.s AND g.timestamp<g.e AND (g.valid_point OR g.valid_timing OR g.rate IS NOT NULL) THEN json_build_array(
-          g.rate,
+      extract(epoch FROM coalesce(g."end",g.timestamp)),
+      json_build_array(g.rate,
           CASE WHEN g.one_percent_low_fps BETWEEN 0.1 AND 1000 THEN g.one_percent_low_fps END,
-          CASE WHEN g.valid_point OR g.valid_timing THEN g.frametime_ms END,
+          CASE WHEN (g.valid_point OR g.valid_timing) AND g.frame_count IS DISTINCT FROM 0
+                    AND g.timing_reject_reason IS NULL AND g.reject IS NULL THEN g.frametime_ms END,
           CASE WHEN g.frametime_jitter>0 OR (g.frametime_jitter=0 AND g.frame_count>=2)
-                              THEN g.frametime_jitter END, g.basis, g.rtss_window) END,
-      CASE WHEN (g.rtss_window OR g.basis='batch_estimate') AND g.rate IS NOT NULL AND g.source IN ('rtss','presentmon') AND g.frame_count>=0
-                AND g.start>=g.s AND g.start<g."end" AND g."end"<=g.e THEN json_build_array(
-          (extract(epoch FROM g.start)*1000000)::bigint,(extract(epoch FROM g."end")*1000000)::bigint,g.frame_count) END)
+                              THEN g.frametime_jitter END,g.basis,g.reject),
+      CASE WHEN g.duration IS NOT NULL AND g.rate IS NOT NULL THEN json_build_array(
+          (extract(epoch FROM g.start)*1000000)::bigint,(extract(epoch FROM g."end")*1000000)::bigint,
+          g.frame_count,g.duration) END)
       ORDER BY g.start,g."end",g.timestamp)
     FROM game_frame_records g
-    WHERE g.low_key IS NOT NULL AND (g.valid_point OR g.valid_timing OR g.rate IS NOT NULL)),
+    WHERE g.low_key IS NOT NULL AND ((g.start>=g.s AND g."end"<=g.e)
+       OR (g.start IS NULL AND g.timestamp>=g.s AND g.timestamp<g.e))),
+
   'session_lows',(SELECT jsonb_object_agg(low_key,CASE WHEN complete THEN fps END)
     FROM (SELECT DISTINCT low_key FROM histograms) observed
     LEFT JOIN low_coverage USING(low_key) LEFT JOIN session_lows USING(low_key)),
@@ -188,11 +197,9 @@ SELECT to_regclass('public.fact_window_hang_probe') IS NOT NULL AS ta_has_hang_p
 SQL = GAME_HISTOGRAMS + """
 , readings AS MATERIALIZED (
   SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
-         {rate} AS fps, {basis} AS basis, h.measurement_quality->'frame_source'->>'pid' AS pid, ({valid}) AS valid_frame,
-         (h.measurement_quality->'game_frame_histogram'->>'frame_count')::bigint AS frame_count,
-         (h.measurement_quality->'game_frame_histogram'->>'stutter_count')::bigint AS stutter_count
-  FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.e - interval '1 day'
-    AND h.timestamp < b.e
+         h.rate AS fps,h.duration,{basis} AS basis, h.measurement_quality->'frame_source'->>'pid' AS pid, ({valid}) AS valid_frame,
+         h.frame_count,(h.batch->>'stutter_count')::bigint AS stutter_count
+  FROM b CROSS JOIN LATERAL public.frame_readings(b.e-interval '1 day',b.e-interval '1 microsecond') h
 ), frames AS (
   SELECT * FROM readings WHERE fps IS NOT NULL
 ), edges AS (
@@ -202,7 +209,7 @@ SQL = GAME_HISTOGRAMS + """
 ), numbered AS (
   SELECT *, count(*) FILTER (WHERE changed) OVER (ORDER BY at) AS segment FROM edges
 ), limits AS (
-  SELECT name, min(at) AS s, max(at) + interval '{hardware_step} seconds' AS e, avg(fps) AS fps,
+  SELECT name, min(at) AS s, max(at) + interval '{hardware_step} seconds' AS e, coalesce(sum(frame_count)/sum(duration),avg(fps)) AS fps,
          CASE WHEN min(basis)=max(basis) THEN min(basis) ELSE 'mixed_estimate' END AS basis
   FROM numbered GROUP BY segment,name
 ), bands AS (
@@ -210,14 +217,13 @@ SQL = GAME_HISTOGRAMS + """
 ), durations AS (
   SELECT name,sum(extract(epoch FROM e-s)) AS seconds FROM bands WHERE name IS NOT NULL GROUP BY name
 ), app_samples AS (
-  SELECT name,date_bin('30 seconds',at,'2000-01-01+00'::timestamptz) AS bin,sum(fps) AS total,
-         min(basis) AS first_basis,max(basis) AS last_basis,count(fps) AS n,avg(fps) AS fps FROM frames WHERE name IS NOT NULL GROUP BY name,bin
+  SELECT name,date_bin('30 seconds',at,'2000-01-01+00'::timestamptz) AS bin,sum(frame_count) AS total,sum(duration) AS elapsed,sum(fps) AS estimated,
+         min(basis) AS first_basis,max(basis) AS last_basis,count(fps) AS n,coalesce(sum(frame_count)/sum(duration),avg(fps)) AS fps FROM frames WHERE name IS NOT NULL GROUP BY name,bin
 ), app_stutters AS (
-  SELECT name, CASE WHEN count(frame_count)=count(*) AND count(stutter_count)=count(*)
-                   THEN round(100.0*sum(stutter_count)/nullif(sum(frame_count),0),2) END AS stutter_pct
-  FROM readings WHERE name IS NOT NULL AND valid_frame GROUP BY name
+  SELECT name,round(100.0*sum(stutter_count)/nullif(sum(frame_count),0),2) AS stutter_pct
+  FROM readings WHERE name IS NOT NULL AND stutter_count IS NOT NULL GROUP BY name
 ), apps AS (
-  SELECT a.name AS process_name,round(d.seconds,1) AS seconds,sum(total)/nullif(sum(n),0) AS fps,
+  SELECT a.name AS process_name,round(d.seconds,1) AS seconds,coalesce(sum(total)/sum(elapsed),sum(estimated)/sum(n)) AS fps,
          CASE WHEN min(first_basis)=max(last_basis) THEN min(first_basis) ELSE 'mixed_estimate' END AS fps_basis,
          percentile_cont(0.1) WITHIN GROUP (ORDER BY fps) AS low, s.stutter_pct
   FROM app_samples a JOIN durations d USING(name) LEFT JOIN app_stutters s USING(name)
@@ -296,7 +302,7 @@ SELECT jsonb_build_object(
     FROM public.fact_process_context c,b WHERE c.timestamp>=b.s-interval '1 day' AND c.timestamp<b.e
       AND c.end_timestamp>greatest(c.timestamp,b.s) AND c.is_foreground=1),
   'recorded',{recorded},'open_foreground',{open_foreground});
-""".replace("{valid}", VALID_FRAME_SQL).replace("{rate}", FRAME_RATE_SQL).replace("{basis}", RATE_BASIS).replace("{hardware_step}",str(HARDWARE_STEP)).replace(
+""".replace("{valid}", VALID_FRAME_SQL).replace("{basis}", RATE_BASIS).replace("{hardware_step}",str(HARDWARE_STEP)).replace(
     "{hang_step}", str(HANG_STEP)).replace("{game_fields}", GAME_FIELDS).replace(
     "{recorded}", RECORDING).replace("{open_foreground}", OPEN_FOREGROUND)
 
@@ -341,23 +347,26 @@ WITH games AS (
            least(dt, extract(epoch FROM timestamp-:'after_utc'::timestamptz))/3600000.0 END AS energy_kwh
   FROM hardware h WHERE h.timestamp >= :'after_utc'::timestamptz
 ), game_samples AS (
-  SELECT DISTINCT ON (h.timestamp) h.timestamp, h.instant, h.cpu_package_power+h.gpu_board_power AS watts, x.frame_count,
-         x.start, x."end", extract(epoch FROM x."end"-x.start) AS duration
+  SELECT DISTINCT ON (h.timestamp) h.timestamp,h.instant,h.watts,x.frame_count,
+         x.start,x."end",public.frame_seconds(h.batch) AS duration
   FROM games g CROSS JOIN LATERAL (
-    SELECT h.timestamp, h.cpu_package_power, h.gpu_board_power, h.measurement_quality, ({valid}) AS instant
+    SELECT h.timestamp, CASE WHEN h.cpu_package_power>=0 AND h.gpu_board_power>=0 THEN h.cpu_package_power + h.gpu_board_power END AS watts, ({valid}) AS instant,
+           public.frame_evidence(h.timestamp,h.measurement_quality,h.fps_capture_status) AS batch
     FROM public.fact_system_hardware h
     WHERE h.timestamp >= :'after_utc'::timestamptz AND h.timestamp <= :'until_utc'::timestamptz
-      AND h.timestamp>=g.s AND h.timestamp<g.e AND ({match}) OFFSET 0
+      AND h.timestamp>=g.s-interval '2 seconds' AND h.timestamp<g.e+interval '2 seconds' AND ({match}) OFFSET 0
   ) h
-  LEFT JOIN LATERAL jsonb_to_record(
-      nullif(h.measurement_quality->'game_frame_histogram', 'null'::jsonb))
-    AS x(start timestamptz,"end" timestamptz,source text,frame_count bigint)
-    ON x.start>=g.s AND x."end"<=g.e AND x.source IN ('rtss','presentmon') AND x.frame_count>0
-    AND x."end"-x.start BETWEEN interval '1 microsecond' AND interval '2 seconds'
-  ORDER BY h.timestamp, x.frame_count NULLS LAST
+  LEFT JOIN LATERAL jsonb_to_record(h.batch)
+    AS x(start timestamptz,"end" timestamptz,frame_count bigint)
+    ON x.start>=g.s AND x."end"<=g.e AND x.start>=:'after_utc'::timestamptz AND x."end"<=:'until_utc'::timestamptz
+  WHERE x.frame_count IS NOT NULL OR h.timestamp>=g.s AND h.timestamp<g.e
+  ORDER BY h.timestamp,x.frame_count NULLS LAST
+), game_windows AS (
+  SELECT *, (public.frame_take(start,"end") OVER (ORDER BY start,"end",timestamp ROWS UNBOUNDED PRECEDING))[2] AS taken
+  FROM game_samples WHERE frame_count IS NOT NULL
 ), pairs AS (
-  SELECT DISTINCT ON (start,"end") * FROM game_samples
-  WHERE frame_count>0 AND watts>0 ORDER BY start,"end",timestamp
+  SELECT * FROM game_windows WHERE taken IS NOT NULL AND watts>0
+
 )
 SELECT jsonb_build_object(
   'energy_kwh', sum(energy_kwh),
@@ -367,7 +376,9 @@ SELECT jsonb_build_object(
   'capture_idle_samples', count(*) FILTER (WHERE fps_capture_status='gated_idle'),
   'frame_power_samples', count(*) FILTER (WHERE frame AND cpu_package_power+gpu_board_power>0),
   'game_frame_samples', (SELECT count(*) FROM game_samples WHERE instant),
-  'game_frame_batches', (SELECT count(frame_count) FROM game_samples),
+  'game_frame_batches', (SELECT count(taken) FROM game_windows),
+  'game_frame_seconds', (SELECT sum(duration) FROM game_windows WHERE taken IS NOT NULL),
+  'paired_frames', (SELECT sum(frame_count) FROM pairs),
   'paired_samples', (SELECT count(*) FROM pairs),
   'paired_seconds', (SELECT sum(duration) FROM pairs),
   'first_paired_at', (SELECT min(start) FROM pairs),
@@ -428,6 +439,7 @@ def read_game_efficiency(after, until):
     games = game_spans(evidence)
     facts, = query(bind_games(EFFICIENCY_SQL, games, {}), after, until, timeout=20)
     facts["game_seconds"] = seconds((s,e) for s,e,_,_,_ in games)
+    facts["game_unrecognized_seconds"] = seconds((s,e) for s,e,_,_,kind,_ in evidence if kind == "unknown")
     facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
     a,b = after.timestamp(),until.timestamp()
     gaps = recording_gaps(facts.pop("recorded") or [], a, b, pending=recording_tail(until))
@@ -444,44 +456,45 @@ def read_game_efficiency(after, until):
         ("paired_samples", "no_paired_game_power"),
     )
     # A complete batch stands on its own even if the last instantaneous frame was filtered out.
-    facts["game_efficiency_basis"] = "paired_positive_batches"
+    facts["game_efficiency_basis"] = "paired_counter_seconds"
     if facts["game_frame_batches"]:
         required = (("paired_samples", "no_paired_game_power"),)
     facts["reason"] = next((reason for field, reason in required if not facts[field]), None)
-    if facts["reason"] in {"no_same_sample_power", "no_paired_game_power"}:
+    if facts["game_seconds"] and facts["reason"]:
         facts["game_names"] = sorted({title for _,_,title,_,_ in games if title})
     return facts
 
 
 def batch_series(batches, start, end):
-    """Consume ordered whole batches once. Use microseconds until the final division."""
+    """Attach each three-second cell average to its measured points, preserving gaps."""
     unit = 1_000_000
     cursor, stop = round(start * unit), round(end * unit)
-    points = []
-    cell_start = None
+    points, cell = [], []
     duration = frames = 0
-    for a, b, n, point in batches:
+    for a, b, n, elapsed, point in batches:
         if a < cursor or b > stop:
             continue
-        # Fill the same hardware reading only for batches counted in the total.
-        point[2] = n * unit / (b - a)
         if a > cursor:
             points.append([cursor / unit, None])
-            cell_start = None
-        # Cut at the batch edge nearer the three-second target, without splitting a frame count.
-        if cell_start is None or (a + b) >= 2 * (cell_start + GAME_WINDOW * unit):
-            cell_start, cell_frames = a, 0
+            cell = []
+        # Cut at the nearest batch edge, without splitting any count.
+        if not cell or (a + b) >= 2 * (cell_start + GAME_WINDOW * unit):
+            cell_start, cell_frames, cell_seconds, cell = a, 0, 0, []
             points.append([a / unit, None])
+        cell.append(point)
         cell_frames += n
-        points[-1][1] = cell_frames * unit / (b - cell_start)
+        cell_seconds += elapsed
+        points[-1][1] = cell_frames / cell_seconds
+        for sample in cell:
+            sample[2] = points[-1][1]
         frames += n
-        duration += b - a
+        duration += elapsed
         cursor = b
     if duration:
         if cursor < stop:
             points.append([cursor / unit, None])
-        return dict(fps_source="frames", frame_count=frames, covered_seconds=duration / unit,
-                    avg_fps=frames * unit / duration, fps_points=points)
+        return dict(fps_source="frames", frame_count=frames, covered_seconds=duration,
+                    avg_fps=frames / duration, fps_points=points)
 
 
 def frame_series(readings, spans):
@@ -500,6 +513,24 @@ def frame_series(readings, spans):
             points.append([points[-1][0] + HARDWARE_STEP, *gap])
         points.append(point)
     return points
+
+
+def frame_gap_note(reason):
+    if reason in ("rtss_duration_below_100us", "rtss_zero_duration", "presentmon_invalid_duration"):
+        return "帧时异常，旧记录没留下这段的交帧数"
+    if reason in ("rtss_baseline", "presentmon_baseline"):
+        return "刚开始采样，缺起始计数"
+    if reason in ("rtss_source_changed", "presentmon_chain_changed"):
+        return "刚切换帧源，前后计数不能相减"
+    if reason in ("rtss_interval_out_of_range", "rtss_clock_skew", "presentmon_clock_skew"):
+        return "采样时间不连续，算不出这段帧率"
+    if reason in ("counter_reset", "rtss_cursor_mismatch", "rtss_advance_out_of_range"):
+        return "交帧计数重置或跳变，前后读数不能相减"
+    if reason in ("foreground_changed", "foreground_name_mismatch", "foreground_name_missing"):
+        return "采样时前台程序变了，无法确认这段帧率属于哪个程序"
+    if reason in ("rtss_ring_unstable", "rtss_ring_missing"):
+        return "没读到稳定的交帧计数"
+    return "这次采样缺少同一时段的有效交帧计数"
 
 
 def measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks, isolated):
@@ -521,17 +552,17 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
     batches = defaultdict(list)
     readings = defaultdict(dict)
     bases = defaultdict(set)
+    gaps = defaultdict(list)
     for key, at, sample, batch in data.get("frame_readings") or ():
         if not sample and not batch:
             continue
         point = readings[key].setdefault(at, [at, None, None, None, None, None])
         if sample:
-            point[1], point[3], point[4], point[5], basis, rtss_window = sample
-            if rtss_window:
-                point[2] = point[1]
-                point[4] = 1000 / point[1] if point[1] else None
+            point[1], point[3], point[4], point[5], basis, reject = sample
             if point[1] is not None:
                 bases[key].add(basis)
+            else:
+                gaps[key].append([at, frame_gap_note(reject)])
         if batch:
             batches[key].append((*batch, point))
     for key, row in sessions.items():
@@ -541,6 +572,8 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             sources.add("batch_estimate")
         if sources:
             row["fps_basis"] = next(iter(sources)) if len(sources)==1 else "mixed_estimate"
+        row["frame_stats_version"] = 2
+        row["fps_gaps"] = sorted(gaps[key])
         row["frame_step_seconds"] = HARDWARE_STEP
         row["frame_points"] = frame_series(readings[key], row["active_spans"])
         row["low_fps_measured"], row["low_fps_covered_seconds"] = measured_lows.get(key, (None, None))
@@ -574,6 +607,13 @@ def measure_archive(rows, evidence, deadline, history):
     events = Counter(seq for seq, at in peaks if (seq, at-GAME_WINDOW) not in peaks)
     events.update(seq for seq, *_ in isolated)
     measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks, isolated)
+    # Only sessions that could cross the rolling cutoff during the archive cache hour
+    # need per-batch counts. No extra database read, no duplicate payload on the wire.
+    cutoff = (parse_utc(history["at"])-30*DAY).timestamp()
+    for key, _, _, batch in data.get("frame_readings") or ():
+        row = sessions[key]
+        if batch and row.get("frame_count") is not None and row["active_spans"][0][0] <= cutoff+3600 and cutoff < row["active_spans"][-1][1]:
+            row.setdefault("_cutoff_batches", []).append(batch)
     return True
 
 
@@ -624,7 +664,7 @@ def session_performance(session, games, samples_by_seq, events_by_seq, coverage_
             cursor = b
     result["fps_reason"] = None if result["fps_source"] else "no_frame_samples"
     measured_spans = merge(covered + [(a,b) for seq,a,b,_ in isolated if seq in sequences])
-    if not records and not measured_spans:
+    if not records and not measured_spans and not measured:
         return dict(result, low_fps_reason="no_frame_samples", game_events_reason="no_frame_samples")
     result["low_fps_reason"] = "raw_frame_times_unavailable"
     if measured_spans and measured_events is not None:
@@ -864,11 +904,17 @@ def read_smooth_history(until=None, *, timeout=20):
     measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks, isolated)
     fill_archive_game_sessions(history, lower, deadline, recent=evidence,
                                measure=lambda rows, evidence: measure_archive(rows, evidence, deadline, history))
+    cutoff = (until-30*DAY).timestamp()
+    for row in history.get("sessions", ()):
+        windows = row.pop("_cutoff_batches", ())
+        if windows and row["active_spans"][0][0] < cutoff < row["active_spans"][-1][1]:
+            inside = [(n,d) for a,b,n,d in windows if a >= round(cutoff*1e6)]
+            row.update(frame_count_30d=sum(n for n,d in inside),covered_seconds_30d=sum(d for n,d in inside))
     # Keep the two legacy summaries small when a consumer reads just the latest game.
     for key in SESSION_KEYS:
         if row := history[key]:
             history[key] = dict(low_fps=None, low_fps_reason="raw_frame_times_unavailable") | {
-                k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
+                k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "fps_gaps", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
     history["low_fps_since"] = remember_low_fps_date(history)
     summary = counts(start,until,include_gaps=True)
     frames_through = max([parse_utc(row[3]).timestamp() for row in frame_rows] + [b for _, b in measured]
