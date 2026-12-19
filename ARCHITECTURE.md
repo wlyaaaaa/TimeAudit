@@ -30,7 +30,7 @@ PCConfig 负责计划任务的安装、登记、重建和机器恢复。任务 A
 
 每秒采样时只取同一 PID 和程序的浮窗读数，发布超过 0.5 秒或读数已过期就留空。前台游戏在 `measurement_quality.game_displayed_fps` 沿用原键记浮窗帧率或 JSON null，非游戏与旧记录不含此键。切换时身份待确认的一拍记 `fps_identity_pending`，不以窗口均值补数。原始 `current_fps` 只供核对末帧耗时，`fps_average_frames` 记录均值的样本数。
 
-`game_live_reader.py` 只读最新一拍。`game_fps` 要求游戏帧源与两路前台身份、起始时间一致，顶层 `fps_basis=displayed` 标识此口径。通用 `frame.fps` 由 `public.frame_rate` 取值，`frame.fps_basis` 区分前台游戏读数 `displayed` 和可按批次或多帧窗口估算的 `mixed_estimate`。两种缺数都不向前翻旧帧。
+`game_live_reader.py` 接收实况读出的同拍共享样本，缺少共享扩展时才查数据库最新一拍。游戏用原精度 `game_displayed_fps`，数据库路径用 `public.frame_rate`，`frame.at` 取批次结束时刻。两路都核对前台心跳、前台记录和帧源的进程号、程序名与切入时间。有效的零帧照报，切走、锁屏、跨前台段、身份待定或缺计数时 `game_fps` 留空，`fps_reason` 给原因。前台和帧各在满 15 秒时失效。通用 `frame.fps` 可来自其他出帧程序，`frame.fps_basis` 区分游戏交帧数 `displayed` 和批次或多帧窗口估算 `mixed_estimate`，不拿估算值或旧帧补游戏读数。
 
 采集器仍在登录后启动。加载传感器等依赖前，同进程线程先取 Windows CPU 使用率和物理内存占用，每秒一次，十分钟后结束。主循环只把全量样本之间缺的实测点按时刻送入原队列，来源 windows_startup_counters，其余指标留空。线程尚未交给主循环的点只在内存里。live_usage 按系统启动事件 12 和首次本地登录事件 21 给出 pre_login_spans。
 
