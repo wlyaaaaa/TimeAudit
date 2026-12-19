@@ -522,10 +522,17 @@ def frame_gap_note(reason):
         return "刚开始采样，缺起始计数"
     if reason in ("rtss_source_changed", "presentmon_chain_changed"):
         return "刚切换帧源，前后计数不能相减"
-    if reason in ("rtss_interval_out_of_range", "rtss_clock_skew", "presentmon_clock_skew"):
+    if reason in ("rtss_interval_out_of_range", "rtss_clock_skew", "presentmon_clock_skew",
+                  "frame_interval_out_of_range", "presentmon_time_out_of_range"):
         return "采样时间不连续，算不出这段帧率"
-    if reason in ("counter_reset", "rtss_cursor_mismatch", "rtss_advance_out_of_range"):
+    if reason in ("counter_reset", "rtss_counter_reset", "rtss_cursor_mismatch", "rtss_advance_out_of_range"):
         return "交帧计数重置或跳变，前后读数不能相减"
+    if reason == "waiting_frames":
+        return "这次还没收到游戏的连续交帧记录"
+    if reason in ("presentmon_chain_missing", "presentmon_discontinuous"):
+        return "游戏的交帧记录缺少来源或中间有断点"
+    if reason == "presentmon_clock_unavailable":
+        return "缺少交帧时钟频率，算不出这段时长"
     if reason in ("foreground_changed", "foreground_name_mismatch", "foreground_name_missing"):
         return "采样时前台程序变了，无法确认这段帧率属于哪个程序"
     if reason in ("rtss_ring_unstable", "rtss_ring_missing"):
