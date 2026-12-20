@@ -57,8 +57,8 @@ HISTORY_SQL = """
 WITH RECURSIVE b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
 {registry}focus AS (
     SELECT greatest(c.timestamp,b.s) AS s, least(c.end_timestamp,b.e) AS e,
-           lower(r.process_name) AS name,c.os_pid,r.executable_path,r.parent_process
-    FROM public.fact_process_context c JOIN {registry_table} r USING(process_key), b
+           c.os_pid,{identity}
+    FROM public.fact_process_context c {registry_join}, b
     WHERE c.timestamp >= b.s - interval '1 day' AND c.timestamp < b.e AND c.end_timestamp > b.s AND c.is_foreground=1 {key_filter}
 ),
 usage AS (
@@ -68,8 +68,15 @@ usage AS (
       AND a.start_time + a.duration_seconds * interval '1 second' > b.s {usage_filter}
 )
 SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s {focus_filter}
-UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
+UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s
+{revisions};
 """
+
+# The existing insert trigger advances the minute row even for late samples.
+PROBE_REVISIONS = """UNION ALL SELECT json_build_array(json_object_agg(
+    extract(epoch FROM m)::bigint / 60, xmin::text))
+    FROM public.hardware_frame_minute
+    WHERE m>=date_trunc('minute', :'after_utc'::timestamptz) AND m<:'until_utc'::timestamptz"""
 
 FOCUS_PROBE = """SELECT json_build_array(seq) FROM json_to_recordset('{spans}'::json)
     AS focus(seq int, s timestamptz, e timestamptz, name text, os_pid int)
@@ -124,7 +131,64 @@ def read_focus(until, *, later=dt.timedelta()):
     return {}, None, None
 
 
-def read_game_evidence(after, until, *, timeout, archive_names=()):
+def _resolve_focus(rows, parts, after, until, deadline):
+    """Read only the indexed foreground columns. Process keys identify immutable registry attributes."""
+    identities = parts.setdefault('identities', {})
+    keys = {key for s,e,key,pid,*_ in rows if pid is not None}
+    for key in identities.keys() - keys:
+        del identities[key]
+    missing_keys = sorted(keys - identities.keys())
+    for pos in range(0, len(missing_keys), 256):
+        ids = missing_keys[pos:pos+256]
+        sql = f"""SELECT json_build_array(k,lower(r.process_name),r.executable_path,r.parent_process)
+            FROM unnest(ARRAY{ids}) k CROSS JOIN LATERAL (
+                SELECT process_name, executable_path, parent_process
+                FROM public.dim_process_registry WHERE process_key=k OFFSET 0
+            ) r;"""
+        for key, *attributes in query(ARCHIVE_SETUP + sql, after, until, timeout=deadline-time.monotonic()):
+            identities[key] = attributes
+    result = []
+    for row in rows:
+        s,e,key,pid,*_ = row
+        if pid is None:
+            result.append(row)
+        elif key in identities:  # same inner join as the direct read
+            name,path,parent = identities[key]
+            result.append((s,e,name,pid,path,parent))
+    return result
+
+
+def _probe_focus(probes, after, until, deadline, parts, revisions):
+    displayed, pending, keys = set(), [], {}
+    saved = parts.setdefault('probes', {}) if parts is not None else {}
+    for probe in probes:
+        if parts is not None:
+            start = int(parse_utc(probe['s']).timestamp()) // 60
+            last = parse_utc(probe['e']) - dt.timedelta(microseconds=1)
+            versions = tuple(revisions.get(str(m)) for m in range(start, int(last.timestamp())//60+1))
+            key = (probe['s'], probe['e'], probe['name'], probe['os_pid'], versions)
+            keys[probe['seq']] = key
+            if key in saved:
+                if saved[key]:
+                    displayed.add(probe['seq'])
+                continue
+        pending.append(probe)
+    for key in saved.keys() - set(keys.values()):
+        del saved[key]
+    # Preserve complete batches on timeout, but never return partial evidence.
+    size = 256 if parts is not None else max(len(pending), 1)
+    for pos in range(0, len(pending), size):
+        batch = pending[pos:pos+size]
+        sql = FOCUS_PROBE.format(spans=json.dumps(batch).replace("'", "''"))
+        hits = {seq for seq, in query(ARCHIVE_SETUP + sql, after, until, timeout=deadline-time.monotonic())}
+        if parts is not None:
+            for p in batch:
+                saved[keys[p['seq']]] = p['seq'] in hits
+        displayed.update(hits)
+    return displayed
+
+
+def read_game_evidence(after, until, *, timeout, archive_names=(), parts=None):
     """Join recorded foreground and activity spans by executable name and time."""
     registry = usage_filter = focus_filter = key_filter = ""
     deadline = time.monotonic() + timeout
@@ -144,9 +208,19 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
         usage_filter = f"""AND a.process_name = ANY(ARRAY(
             SELECT name FROM names WHERE lower(name) IN (SELECT jsonb_array_elements_text('{filters}'::jsonb))))"""
         focus_filter = "AND tstzrange(s,e) && (SELECT range_agg(tstzrange(s,e)) FROM focus WHERE e>s)"
-    sql = HISTORY_SQL.format(registry=registry, registry_table=registry_table,
+    identity = "lower(r.process_name) AS name,r.executable_path,r.parent_process"
+    join = f"JOIN {registry_table} r USING(process_key)"
+    if parts is not None:
+        identity = "c.process_key AS name,NULL AS executable_path,NULL AS parent_process"
+        join = ""
+    sql = HISTORY_SQL.format(registry=registry, registry_join=join, identity=identity,
+                             revisions=PROBE_REVISIONS if parts is not None else "",
                              usage_filter=usage_filter, focus_filter=focus_filter, key_filter=key_filter)
-    rows = query(ARCHIVE_SETUP + sql, after, until, timeout=timeout)
+    rows = query(ARCHIVE_SETUP + sql, after, until, timeout=deadline-time.monotonic())
+    revisions = {}
+    if parts is not None:
+        revisions = next(row[0] or {} for row in rows if len(row) == 1)
+        rows = _resolve_focus([row for row in rows if len(row) == 6], parts, after, until, deadline)
     usage, focus, probes, verdicts = defaultdict(list), defaultdict(list), [], {}
     # Skip probes only when the verdict cannot change and there is no game
     # boundary to preserve. Always check the original, unmerged game spans.
@@ -159,10 +233,7 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
             normal, rendered = verdicts[path,parent]
             if normal != rendered or normal[0] == "game":
                 probes.append(dict(seq=seq,s=s,e=e,name=name,os_pid=pid))
-    displayed = set()
-    if probes:
-        sql = FOCUS_PROBE.format(spans=json.dumps(probes).replace("'", "''"))
-        displayed = {seq for seq, in query(ARCHIVE_SETUP + sql, after, until, timeout=deadline-time.monotonic())}
+    displayed = _probe_focus(probes, after, until, deadline, parts, revisions)
     for seq,(s,e,name,pid,path,parent) in enumerate(rows):
         if pid is not None and name not in AWAY:
             focus[name,pid,path,parent,seq in displayed].append((parse_utc(s),parse_utc(e)))
