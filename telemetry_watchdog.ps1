@@ -488,11 +488,12 @@ function Get-LhmLiveProjectProcesses {
 
 function Wait-LhmEndpoint($timeoutSeconds) {
     $deadline = (Get-Date).AddSeconds($timeoutSeconds)
-    do {
-        if (Test-LhmEndpoint) { return $true }
-        Start-Sleep -Seconds 1
-    } while ((Get-Date) -lt $deadline)
-    return $false
+    while (-not (Test-LhmEndpoint)) {
+        $remainingMs = ($deadline - (Get-Date)).TotalMilliseconds
+        if ($remainingMs -le 0) { return $false }
+        Start-Sleep -Milliseconds ([Math]::Min(1000.0, [Math]::Ceiling($remainingMs)))
+    }
+    return $true
 }
 
 function Restart-Lhm($reason) {
