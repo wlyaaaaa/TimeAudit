@@ -230,14 +230,26 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
     config = read(config_path or ROOT/"live.local.json")
     now = lambda: dt.datetime.now(dt.timezone.utc).isoformat()
     snapshot = dict(v=1, at=now(), scope="现有留存记录；不同单位不能相加", metrics={}, times={}, scopes={}, artifacts=[])
+    log = ROOT/"telemetry_watchdog.log"
+    trace = not static and config_path is None and Path(output) == ROOT/"log"/"live.snapshot.json" and log.is_file()
+    def stage(name, started, ok):
+        if trace:
+            elapsed = round((time.monotonic()-started)*1000)
+            try:
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  live stage={name} ms={elapsed} ok={int(ok)}\n")
+            except OSError:
+                pass
     def put(values, scope=None, at=None):
         for key, value in values.items():
             snapshot["metrics"][key] = value
             snapshot["times"][key] = (at or now()) if value is not None else None
             snapshot["scopes"][key] = scope or (snapshot["scope"] if value is not None else "源数据没有给出这个值")
     def attempt(keys, action):
+        started, ok = time.monotonic(), False
         try:
             action()
+            ok = True
         except (TimeoutError, subprocess.TimeoutExpired) as error:
             if static:
                 print(f"留存取数 {keys} {type(error).__name__}", file=sys.stderr)
@@ -247,6 +259,8 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 detail = getattr(error, "returncode", None)
                 print(f"留存取数 {keys} {type(error).__name__} returncode={detail}", file=sys.stderr)
             put(dict.fromkeys(keys.split()), "取数失败；未填零")
+        finally:
+            stage(keys.split()[0], started, ok)
     if static:
         for key, table in (("hardware", "fact_system_hardware"), ("lifecycle", "fact_process_lifecycle_events"), ("registry", "dim_process_registry")):
             attempt(key, lambda key=key, table=table: put({key: retained_count(table)}))
@@ -277,7 +291,9 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 previous.get("size", {}).get(k) == snapshot["size"][k] for k in ("docs_chars", "code_lines")):
             snapshot = previous
     else:
+        started = time.monotonic()
         snapshot["automatic_results"] = automatic_results()
+        stage("automatic", started, True)
         snapshot["event_times"] = {}
         deadline = time.monotonic()+26  # Keep time for publishing within the watchdog's 35-second cap.
         def budget(maximum, minimum):
@@ -313,10 +329,12 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         # Read the headline and day history before file metadata can consume their shared budget.
         attempt("missed memory samples24 covered24 empty24 max_gap", read_aggregate)
         attempt("days", days)
+        started = time.monotonic()
         try:
             publish_available_core(snapshot, config, output)
+            stage("core", started, bool(snapshot["times"].get("missed") or snapshot["times"].get("days")))
         except (OSError, ValueError):
-            pass  # The usual final write still reports a persistent output failure.
+            stage("core", started, False)
         attempt("context activity latest", activity)
         clipboard_latest = clipboard_sampled_at = None
         def viewer():
@@ -363,6 +381,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("website_dashboards", website_dashboards)
         attempt("db_bytes detail_bytes summary_bytes", lambda: put(dict(zip(("db_bytes", "detail_bytes", "summary_bytes"), read_live("SELECT json_build_array(pg_database_size(current_database()),(SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree('public.fact_process_activity')),pg_total_relation_size('public.activity_app_hour')+pg_total_relation_size('public.activity_app_day')+pg_total_relation_size('public.activity_system_hour')+pg_total_relation_size('public.activity_system_day'));")[0]))))
         attempt("raw_since", retention_start)
+        started = time.monotonic()
         snapshot["at"] = now()
         owner = dict(snapshot, metrics=dict(snapshot["metrics"], clipboard_latest=clipboard_latest),
             times=dict(snapshot["times"], clipboard_latest=clipboard_sampled_at),
@@ -383,5 +402,6 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         write(config["owner_output"], owner)
     write(config["static_output" if static else "live_output"], snapshot)
     write(output, snapshot)
+    if not static: stage("publish", started, True)
     if landing is not None:
         print(landing.land(), file=sys.stderr)

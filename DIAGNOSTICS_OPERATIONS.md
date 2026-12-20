@@ -413,7 +413,7 @@ Tests: project pytest regressions; native `test_timeaudit_state.ahk`; PCConfig
 and leave production dependencies unchanged when installing test-only packages.
 ## 实况自动运行结果
 
-守护实际尝试导出网站快照后，在原 telemetry_watchdog.log 追加一行：
+守护导出实况时，每个读数或发布阶段结束后在原 `telemetry_watchdog.log` 记录固定阶段名、耗时毫秒和成功标记。中途超时可核对最后完成的一步。全程结束再追加一行：
 live snapshot outcome: started=<守护本轮起时> ended=<导出结束时> status=<结果>。
 时间带时区；updated 表示导出退出 0 且本次确实写入快照，
 partial_timeout 表示超时前已写入本轮部分读数，timeout 表示超时且未写入，
