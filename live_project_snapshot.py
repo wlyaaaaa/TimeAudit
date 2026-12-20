@@ -38,7 +38,7 @@ def write(path, value):
     temporary.replace(path)
 
 
-def _local_rows(sql, timeout, deadline):
+def _local_rows(sql, timeout, deadline, *, window=(), lock_ms=500):
     try:
         import asyncio
         import asyncpg
@@ -50,17 +50,19 @@ def _local_rows(sql, timeout, deadline):
     except (ImportError, RuntimeError):
         return None  # Use the original container reader when the collector runtime is unavailable.
 
+    if window:
+        sql = sql.replace(":'after_utc'", "$1").replace(":'until_utc'", "$2")
     result = None
     async def read():
         nonlocal result
         async with asyncio.timeout(deadline-time.monotonic()):
             conn = await asyncpg.connect(dsn, timeout=deadline-time.monotonic(), server_settings={
                 "default_transaction_read_only": "on", "statement_timeout": str(timeout*1000),
-                "lock_timeout": "500", "timezone": "Asia/Shanghai",
+                "lock_timeout": str(lock_ms), "timezone": "Asia/Shanghai",
             })
             try:
-                rows = await conn.fetch(sql)
-                result = [json.loads(row[0]) for row in rows if row[0] is not None]
+                rows = await conn.fetch(sql, *window)
+                result = [row[0] for row in rows if row[0] is not None]
                 await conn.close(timeout=max(0, deadline-time.monotonic()))
             except (Exception, asyncio.CancelledError):
                 conn.terminate()
@@ -71,26 +73,28 @@ def _local_rows(sql, timeout, deadline):
     except Exception as error:
         if result is not None:
             return result  # Closing a short-lived connection cannot invalidate rows already read.
-        if isinstance(error, TimeoutError) or (
-                isinstance(error, asyncpg.PostgresError) and f"{error.sqlstate}: {error.message}" in LIVE_PG_TIMEOUTS):
-            raise TimeoutError from None
+        if isinstance(error, asyncpg.PostgresError) and f"{error.sqlstate}: {error.message}" in LIVE_PG_TIMEOUTS:
+            raise TimeoutError("pg_lock" if error.sqlstate == "55P03" else "pg_statement") from None
+        if isinstance(error, TimeoutError):
+            raise TimeoutError("client_deadline") from None
         raise RuntimeError("query_failed") from None
     return result
 
 
-def query(sql, timeout=12, *, direct=False):
+def query(sql, timeout=12, *, direct=False, window=()):
     deadline = time.monotonic()+timeout+5
     if direct:
-        rows = _local_rows(sql, timeout, deadline)
+        rows = _local_rows(sql, timeout, deadline, window=window)
         if rows is not None:
-            return rows
+            return [json.loads(row) for row in rows]
         if time.monotonic() >= deadline:
             raise TimeoutError
     docker = shutil.which("docker.exe") or r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"
+    bounds = ["-v", "after_utc="+window[0].isoformat(), "-v", "until_utc="+window[1].isoformat()] if window else []
     result = subprocess.run([docker, "exec", "-i", "-e",
         f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={timeout*1000} -c lock_timeout=500 -c timezone=Asia/Shanghai",
         "audit-postgres", "psql", "-XqAt", "-U", "leyang", "-d", "time_audit",
-        "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate"],
+        "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate", *bounds],
         input=sql, capture_output=True, text=True, encoding="utf-8", timeout=deadline-time.monotonic() if direct else timeout+5,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
     if result.returncode and {"57014", "55P03"}.intersection(result.stderr.split()):
@@ -247,10 +251,13 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             snapshot["scopes"][key] = scope or (snapshot["scope"] if value is not None else "源数据没有给出这个值")
     def attempt(keys, action):
         started, ok = time.monotonic(), False
+        name = keys.split()[0]
         try:
             action()
             ok = True
         except (TimeoutError, subprocess.TimeoutExpired) as error:
+            if error.args in (("pg_lock",), ("pg_statement",), ("client_deadline",)):
+                name += "_" + error.args[0]
             if static:
                 print(f"留存取数 {keys} {type(error).__name__}", file=sys.stderr)
             put(dict.fromkeys(keys.split()), "本次读取超时")
@@ -260,7 +267,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 print(f"留存取数 {keys} {type(error).__name__} returncode={detail}", file=sys.stderr)
             put(dict.fromkeys(keys.split()), "取数失败；未填零")
         finally:
-            stage(keys.split()[0], started, ok)
+            stage(name, started, ok)
     if static:
         for key, table in (("hardware", "fact_system_hardware"), ("lifecycle", "fact_process_lifecycle_events"), ("registry", "dim_process_registry")):
             attempt(key, lambda key=key, table=table: put({key: retained_count(table)}))
@@ -301,8 +308,8 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             if remaining < minimum:
                 raise TimeoutError
             return remaining
-        def read_live(sql, *, direct=True):
-            return query(sql, budget(17, 6)-5, direct=direct)
+        def read_live(sql, window=()):
+            return query(sql, budget(17, 6)-5, direct=True, window=window)
         window = f"{after.astimezone(ZONE).isoformat()} 至 {until.astimezone(ZONE).isoformat()}"
         def read_aggregate():
             values = aggregate(budget(14, 6))
@@ -324,7 +331,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             put(dict(raw_since=date), "此日起保留原始明细，更早仍有小时／日统计" if date else None)
         def days():
             start = until.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)-dt.timedelta(days=6)
-            rows = read_live(f"SELECT json_build_array(start_time,start_time+duration_seconds*interval '1 second',process_name='System_CollectionGap') FROM public.app_usage_logs WHERE duration_seconds>0 AND start_time<'{until.isoformat()}'::timestamptz AND start_time+duration_seconds*interval '1 second'>'{start.isoformat()}'::timestamptz;", direct=False)
+            rows = read_live("SELECT json_build_array(start_time,start_time+duration_seconds*interval '1 second',process_name='System_CollectionGap') FROM public.app_usage_logs WHERE duration_seconds>0 AND start_time<:'until_utc'::timestamptz AND start_time+duration_seconds*interval '1 second'>:'after_utc'::timestamptz;", (start, until))
             put(dict(days=daily_records(rows, until)), "北京时间最近七日；跨日区间裁剪并求并集；段数为与当天相交的记录数，跨日会重复；今天截至取数时刻", until.isoformat())
         # Read the headline and day history before file metadata can consume their shared budget.
         attempt("missed memory samples24 covered24 empty24 max_gap", read_aggregate)

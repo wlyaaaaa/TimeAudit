@@ -75,9 +75,9 @@ Both audience contracts read these facts and their measurement times from
 `timeaudit.retained`, with the existing two-day freshness threshold. These exact
 queries stay outside the two-minute refresh's 35-second process bound.
 The existing watchdog refreshes live facts every two minutes with a 35-second
-process bound. After publishing the headline and day history, the activity
-counts, storage sizes and retention date each use a separate read-only
-connection through the collector's existing local configuration. Missing
+process bound. The headline, day history, activity counts, storage sizes and
+retention date each use a separate read-only connection through the collector's
+existing local configuration. Both time windows use bound parameters. Missing
 runtime support or configuration keeps the original container reader.
 The snapshot reads clipboard and dashboard files independently
 of its bounded database reads. If an individual source fails, each audience

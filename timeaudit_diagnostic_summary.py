@@ -14,6 +14,7 @@ import json
 import math
 import shutil
 import subprocess
+import time
 from typing import Any
 if __package__:
     from .diagnostic_validation import validate_aggregate
@@ -385,6 +386,19 @@ def query_aggregate(
     timeout_seconds: int = QUERY_TIMEOUT_SECONDS,
     live: bool = False,
 ) -> dict[str, Any]:
+    statement_seconds = min(12, max(1, timeout_seconds-2))
+    if live:
+        deadline = time.monotonic()+timeout_seconds
+        if __package__:
+            from .live_project_snapshot import _local_rows
+        else:
+            from live_project_snapshot import _local_rows
+        rows = _local_rows(build_aggregate_sql(live=True), statement_seconds, deadline,
+                           window=(after_utc, until_utc), lock_ms=1000)
+        if rows is not None:
+            return _decode_aggregate("\n".join(rows), after_utc, until_utc, live)
+        if time.monotonic() >= deadline:
+            raise TimeoutError
     docker = docker_executable or shutil.which("docker.exe") or shutil.which("docker")
     if not docker:
         raise RuntimeError("docker_unavailable")
@@ -393,7 +407,7 @@ def query_aggregate(
         "exec",
         "-i",
         "-e",
-        f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={min(12, max(1, timeout_seconds-2))*1000} -c lock_timeout=1000",
+        f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={statement_seconds*1000} -c lock_timeout=1000",
         CONTAINER_NAME,
         "psql",
         "-X",
@@ -419,7 +433,7 @@ def query_aggregate(
             text=True,
             encoding="utf-8",
             errors="strict",
-            timeout=timeout_seconds,
+            timeout=deadline-time.monotonic() if live else timeout_seconds,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -433,7 +447,10 @@ def query_aggregate(
         if live and any(line.endswith(LIVE_PG_TIMEOUTS) for line in completed.stderr.splitlines()):
             raise TimeoutError
         raise RuntimeError("query_failed")
-    stdout = completed.stdout.strip()
+    return _decode_aggregate(completed.stdout.strip(), after_utc, until_utc, live)
+
+
+def _decode_aggregate(stdout, after_utc, until_utc, live):
     if not stdout or len(stdout.encode("utf-8")) > MAX_OUTPUT_BYTES:
         raise RuntimeError("query_output_invalid")
     try:
