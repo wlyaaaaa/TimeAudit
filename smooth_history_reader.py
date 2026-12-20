@@ -928,6 +928,28 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
     return coverage, peaks, batch_peaks, untimed, isolated, through
 
 
+def _session_summaries(history):
+    # Keep the two legacy summaries small when a consumer reads just the latest game.
+    for key in SESSION_KEYS:
+        if row := history[key]:
+            history[key] = dict(low_fps=None, low_fps_reason="raw_frame_times_unavailable") | {
+                k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "fps_gaps", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
+    history["low_fps_since"] = remember_low_fps_date(history)
+
+
+def _read_smooth_totals(sql, lower, until, deadline):
+    remaining = deadline - time.monotonic()
+    try:
+        data, = query(HANG_PROBE_PRELUDE + sql, lower, until, timeout=remaining - min(3, remaining/4))
+    except ActivityQueryError:
+        if time.monotonic() >= deadline:
+            raise
+        fallback = sql.replace(":ta_hang_probe_source", NO_HANG_PROBES).replace(
+            "'probe_not_committed'", "'probe_read_failed'")
+        data, = query(fallback, lower, until, timeout=deadline-time.monotonic())
+    return data
+
+
 def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=None):
     """Read game sessions plus observed events for 24 hours and seven Beijing calendar days."""
     until = until or dt.datetime.now(dt.timezone.utc)
@@ -950,15 +972,15 @@ def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=No
         classified = read_game_parts(games, sessions, lower, until, deadline, parts if parts is not None else {})
     sql = ARCHIVE_SETUP + "SET work_mem='128MB';\n" + bind_games(
         SQL.replace("{away}", excluded_json), [] if split else games, {} if split else sessions)
-    remaining = deadline - time.monotonic()
     try:
-        data, = query(HANG_PROBE_PRELUDE + sql, lower, until, timeout=remaining - min(3, remaining/4))
-    except ActivityQueryError:
-        if time.monotonic() >= deadline:
-            raise
-        fallback = sql.replace(":ta_hang_probe_source", NO_HANG_PROBES).replace(
-            "'probe_not_committed'", "'probe_read_failed'")
-        data, = query(fallback, lower, until, timeout=deadline-time.monotonic())
+        data = _read_smooth_totals(sql, lower, until, deadline)
+    except ActivityQueryError as error:
+        if split:
+            # Only completed foreground sessions survive a failed desktop/hang query.
+            _session_summaries(history)
+            error.game_history = dict(history, archive_state="budget",
+                                      window={"from":format_utc(until-DAY), "to":format_utc(until)})
+        raise
     away = [(s.timestamp(), e.timestamp()) for s,e in excluded]
     starts = [s for s,_ in away]
     events, active = [], {}
@@ -1077,12 +1099,7 @@ def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=No
         if windows and row["active_spans"][0][0] < cutoff < row["active_spans"][-1][1]:
             inside = [(n,d) for a,b,n,d in windows if a >= round(cutoff*1e6)]
             row.update(frame_count_30d=sum(n for n,d in inside),covered_seconds_30d=sum(d for n,d in inside))
-    # Keep the two legacy summaries small when a consumer reads just the latest game.
-    for key in SESSION_KEYS:
-        if row := history[key]:
-            history[key] = dict(low_fps=None, low_fps_reason="raw_frame_times_unavailable") | {
-                k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "fps_gaps", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
-    history["low_fps_since"] = remember_low_fps_date(history)
+    _session_summaries(history)
     summary = counts(start,until,include_gaps=True)
     frames_through = max([through] + [b for _, b in measured]
                          + [event["end"] for event in batch_events], default=0)
