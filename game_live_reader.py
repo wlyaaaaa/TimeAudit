@@ -49,7 +49,7 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
 DISPLAY_PROBE = """(SELECT h.measurement_quality ? 'game_displayed_fps'
       AND h.measurement_quality->'frame_source'->>'foreground_match'='true'
       AND lower(h.measurement_quality->'frame_source'->>'exe')={name} {pid}
-    FROM public.fact_system_hardware h WHERE h.timestamp>={span}.s AND h.timestamp<{span}.e
+    FROM public.fact_system_hardware h WHERE h.timestamp>={span}.s AND h.timestamp<{span}.e {bounds}
       AND NOT coalesce(h.measurement_quality ? 'fps_identity_pending',false)
     ORDER BY h.timestamp LIMIT 1)"""
 
@@ -68,9 +68,14 @@ usage AS (
       AND a.start_time + a.duration_seconds * interval '1 second' > b.s {usage_filter}
 )
 SELECT json_build_array(s,e,name,NULL,NULL,NULL) FROM usage WHERE e>s {focus_filter}
-UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process,{displayed}) FROM focus WHERE e>s;
-""".replace("{displayed}", DISPLAY_PROBE.format(span="focus", name="focus.name",
-    pid="AND h.measurement_quality->'frame_source'->>'pid'=focus.os_pid::text"))
+UNION ALL SELECT json_build_array(s,e,name,os_pid,executable_path,parent_process) FROM focus WHERE e>s;
+"""
+
+FOCUS_PROBE = """SELECT json_build_array(seq) FROM json_to_recordset('{spans}'::json)
+    AS focus(seq int, s timestamptz, e timestamptz, name text, os_pid int)
+    WHERE {displayed};""".replace("{displayed}", DISPLAY_PROBE.format(span="focus", name="focus.name",
+    pid="AND h.measurement_quality->'frame_source'->>'pid'=focus.os_pid::text",
+    bounds="AND h.timestamp>=:'after_utc'::timestamptz AND h.timestamp<:'until_utc'::timestamptz"))
 
 ARCHIVE_NAMES = """names(name) AS (
   (SELECT process_name FROM public.app_usage_logs ORDER BY process_name LIMIT 1)
@@ -101,7 +106,7 @@ FROM anchors a CROSS JOIN b CROSS JOIN LATERAL (
     AND c.is_foreground=1 AND lower(r.process_name)=lower(a.name)
   ORDER BY c.timestamp DESC LIMIT 2
 ) matched WHERE a.displayed OR lower(a.name) = ANY(ARRAY(SELECT jsonb_array_elements_text('{hints}'::jsonb)));
-""".replace("{displayed}", DISPLAY_PROBE.format(span="u", name="lower(n.name)", pid="")
+""".replace("{displayed}", DISPLAY_PROBE.format(span="u", name="lower(n.name)", pid="", bounds="")
     ).replace("{excluded}", json.dumps(sorted(stem + ".exe" for stem in NON_GAME_STEMS)))
 
 
@@ -122,6 +127,7 @@ def read_focus(until, *, later=dt.timedelta()):
 def read_game_evidence(after, until, *, timeout, archive_names=()):
     """Join recorded foreground and activity spans by executable name and time."""
     registry = usage_filter = focus_filter = key_filter = ""
+    deadline = time.monotonic() + timeout
     registry_table = "public.dim_process_registry"
     if archive_names:
         names = json.dumps(sorted(archive_names), ensure_ascii=False).replace("'", "''")
@@ -141,27 +147,37 @@ def read_game_evidence(after, until, *, timeout, archive_names=()):
     sql = HISTORY_SQL.format(registry=registry, registry_table=registry_table,
                              usage_filter=usage_filter, focus_filter=focus_filter, key_filter=key_filter)
     rows = query(ARCHIVE_SETUP + sql, after, until, timeout=timeout)
-    usage, focus = defaultdict(list), defaultdict(list)
-    for s,e,name,pid,path,parent,*display in rows:
-        spans = usage[name] if pid is None else focus[name,pid,path,parent,display == [True]]
-        spans.append((parse_utc(s),parse_utc(e)))
+    usage, focus, probes, verdicts = defaultdict(list), defaultdict(list), [], {}
+    # Skip probes only when the verdict cannot change and there is no game
+    # boundary to preserve. Always check the original, unmerged game spans.
+    for seq,(s,e,name,pid,path,parent) in enumerate(rows):
+        if pid is None:
+            usage[name].append((parse_utc(s),parse_utc(e)))
+        elif name not in AWAY:
+            if (path,parent) not in verdicts:
+                verdicts[path,parent] = tuple(classify(path,parent,displayed=d) for d in (False,True))
+            normal, rendered = verdicts[path,parent]
+            if normal != rendered or normal[0] == "game":
+                probes.append(dict(seq=seq,s=s,e=e,name=name,os_pid=pid))
+    displayed = set()
+    if probes:
+        sql = FOCUS_PROBE.format(spans=json.dumps(probes).replace("'", "''"))
+        displayed = {seq for seq, in query(ARCHIVE_SETUP + sql, after, until, timeout=deadline-time.monotonic())}
+    for seq,(s,e,name,pid,path,parent) in enumerate(rows):
+        if pid is not None and name not in AWAY:
+            focus[name,pid,path,parent,seq in displayed].append((parse_utc(s),parse_utc(e)))
     idle = usage["system_idle"]
     # AHK replaces the foreground executable with System_Hung while Windows reports
     # an unresponsive window. Only the independent foreground trace can identify it.
     unnamed = merge(idle + usage["system_hung"])
     locked_or_off = merge(span for name in LOCKED_OR_OFF for span in usage[name])
-    evidence, verdicts = [], {}
+    evidence = []
     for (name,pid,path,parent,displayed),spans in focus.items():
-        if name in AWAY:
-            continue
         joined = intersect(usage.get(name, ()), spans)
         unnamed_focus = intersect(unnamed, spans)
         if not joined and not unnamed_focus:
             continue
-        identity = path,parent,displayed
-        if identity not in verdicts:
-            verdicts[identity] = classify(path,parent,displayed=displayed)
-        kind,title = verdicts[identity]
+        kind,title = verdicts[path,parent][displayed]
         if kind == "game":
             title = title or PureWindowsPath(path).name
             # Input idle can coexist with an observed game window. Lock and power states cannot.
