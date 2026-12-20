@@ -427,7 +427,13 @@ function Restore-TimeAuditDependencies {
     return $true
 }
 
-function Remove-StaleTask($taskName) {
+function Remove-StaleTask($taskName, $taskRoot) {
+    # Restart-ViaTask registers these names in the root folder. Only a
+    # definite "not found" can skip the usual task state and cleanup checks.
+    if ($taskRoot) {
+        try { $null = $taskRoot.GetTask($taskName) }
+        catch { if ($_.Exception.GetBaseException() -is [IO.FileNotFoundException]) { return } }
+    }
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($task -and $task.State -ne 'Running') {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
@@ -435,9 +441,15 @@ function Remove-StaleTask($taskName) {
 }
 
 function Invoke-TimeAuditWatchdog {
-Remove-StaleTask 'TimeAudit_WatchdogRestart_tmp'
-Remove-StaleTask 'TimeAudit_WatchdogAhkRestart_tmp'
-Remove-StaleTask 'TimeAudit_WatchdogLhmRestart_tmp'
+$taskRoot = $null
+try {
+    $scheduler = New-Object -ComObject Schedule.Service -ErrorAction Stop
+    $scheduler.Connect()
+    $taskRoot = $scheduler.GetFolder('\')
+} catch { }
+Remove-StaleTask 'TimeAudit_WatchdogRestart_tmp' $taskRoot
+Remove-StaleTask 'TimeAudit_WatchdogAhkRestart_tmp' $taskRoot
+Remove-StaleTask 'TimeAudit_WatchdogLhmRestart_tmp' $taskRoot
 
 # Restart a target via a one-shot elevated, interactive-session scheduled task. This is the same
 # method proven to bring up main.py / LHM / PresentMon with proper elevation AND inside the user's

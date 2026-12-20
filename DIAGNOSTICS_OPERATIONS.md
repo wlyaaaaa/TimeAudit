@@ -43,6 +43,10 @@ watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish
 successful activity persistence. The last watchdog outcome is separate evidence.
 
+The watchdog looks up its three temporary restart tasks by exact name in the
+Task Scheduler root folder. Only a confirmed missing task skips the usual
+state check. If the lookup fails, the original cleanup path still runs.
+
 The first process check after a `main.py` relaunch records a candidate PID or an
 unconfirmed launch. For a collector handoff, compare the `START` marker in
 `log/python_fatal.log` with the last and first committed hardware timestamps and
