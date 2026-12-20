@@ -350,8 +350,11 @@ exists. Legacy cursor profiles migrate; no anomaly directly changes hardware.
 project's qualified Python runtime. A binary export goes to a unique `.partial`
 file, is flushed, checked as a PostgreSQL custom archive, listed and SHA-256
 hashed before becoming a completed `.dump` with an atomic `.dump.json` manifest.
-The export uses zlib level 1 to reduce CPU time while keeping the same `pg_restore`
-format and the one-hour export deadline.
+The export uses zlib level 1 and the same `pg_restore` format. The container limits
+`pg_dump` to 90 minutes. Before export, `docker top` checks for another dump.
+This check and the image lookup retry transient Docker errors up to twice, with
+30 seconds per attempt. A running dump or an unreadable process list still
+blocks export (`export_overlap_check`). The export itself is never retried.
 Failed exports never replace a completed archive. Retention keeps the latest two
 completed archives and removes only eligible old, verified pairs. Unverified
 historical originals are preserved rather than silently classified as disposable.

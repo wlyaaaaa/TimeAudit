@@ -62,7 +62,11 @@ def failure_details(exc, mode):
 
 
 def command(args, *, timeout=30, stdout=subprocess.PIPE):
-    stage = "pg_dump" if "pg_dump" in args else "archive_catalog" if "pg_restore" in args else "container_inspect" if "inspect" in args else "docker_command"
+    stage = {"top": "export_overlap_check", "inspect": "container_inspect"}.get(args[1], "docker_command")
+    if "pg_dump" in args:
+        stage = "pg_dump"
+    elif "pg_restore" in args:
+        stage = "archive_catalog"
     started = time.monotonic()
     try:
         result = subprocess.run(args, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -87,20 +91,23 @@ def docker_path():
     return path
 
 
-def image_for(container):
-    if not IDENTIFIER.fullmatch(container):
-        raise ValueError("invalid_container")
-    args = [docker_path(), "inspect", "--format", "{{.Image}}", container]
+def _docker_query(args):
+    """Retry transient Docker failures only on read-only queries, never the export."""
     for attempt in range(3):
         try:
-            image = command(args, timeout=30).decode("ascii").strip()
+            return command(args, timeout=30)
         except BackupCommandError as exc:
             transient = str(exc) == "backup_command_timed_out" or str(exc) == "backup_command_failed" and re.search(r"context deadline exceeded|temporarily unavailable|connection reset|i/o timeout", exc.detail, re.I)
             if not transient or attempt == 2:
                 raise
             time.sleep(2**attempt)
-        else:
-            break
+
+
+def image_for(container):
+    if not IDENTIFIER.fullmatch(container):
+        raise ValueError("invalid_container")
+    args = [docker_path(), "inspect", "--format", "{{.Image}}", container]
+    image = _docker_query(args).decode("ascii").strip()
     if not re.fullmatch(r"sha256:[a-f0-9]{64}", image):
         raise RuntimeError("container_image_identity_invalid")
     return image
@@ -294,7 +301,7 @@ def backup(directory: Path, *, container="audit-postgres", db_user="leyang", db_
 
 def _backup_locked(directory: Path, *, container, db_user, db_name, keep_archives):
     with failure_stage("export_overlap_check"):
-        processes = command([docker_path(), "top", container, "-eo", "pid,comm"], timeout=10).decode("utf-8").splitlines()
+        processes = _docker_query([docker_path(), "top", container, "-eo", "pid,comm"]).decode("utf-8").splitlines()
         if any(row.split()[-1] == "pg_dump" for row in processes[1:] if row.split()):
             raise BackupCommandError("backup_already_running", "export_overlap_check", detail="pg_dump is still running in target container; export skipped")
     with failure_stage("transaction_recovery"):
