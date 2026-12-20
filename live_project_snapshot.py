@@ -198,9 +198,9 @@ def format_headline(snapshot):
         missed.update(short_text=short, explanation_text=explanation, text=f"{short}（{explanation}）")
 
 
-def publish_available_core(snapshot, config, output):
-    if not any(snapshot["times"].get(key) for key in ("missed", "days")):
-        return
+def publish_available_core(snapshot, config, output, keys):
+    if not any(snapshot["times"].get(key) for key in keys):
+        return False
     # Each audience keeps its own prior optional values and observation times.
     for key in ("owner_output", "live_output"):
         path = config[key]
@@ -221,6 +221,7 @@ def publish_available_core(snapshot, config, output):
         write(path, current)
         if key == "live_output":
             write(output, current)
+    return True
 
 
 def source_size():
@@ -341,16 +342,22 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             start = until.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)-dt.timedelta(days=6)
             rows = read_live("SELECT json_build_array(start_time,start_time+duration_seconds*interval '1 second',process_name='System_CollectionGap') FROM public.app_usage_logs WHERE duration_seconds>0 AND start_time<:'until_utc'::timestamptz AND start_time+duration_seconds*interval '1 second'>:'after_utc'::timestamptz;", (start, until))
             put(dict(days=daily_records(rows, until)), "北京时间最近七日；跨日区间裁剪并求并集；段数为与当天相交的记录数，跨日会重复；今天截至取数时刻", until.isoformat())
-        # Read the headline and day history before file metadata can consume their shared budget.
+        def publish(name, keys):
+            started = time.monotonic()
+            try:
+                written = publish_available_core(snapshot, config, output, keys)
+            except (OSError, ValueError):
+                written = False
+            stage(name, started, written)
+
+        # Keep completed database reads even when later file reads hit the watchdog deadline.
         attempt("missed memory samples24 covered24 empty24 max_gap", read_aggregate)
         attempt("days", days)
-        started = time.monotonic()
-        try:
-            publish_available_core(snapshot, config, output)
-            stage("core", started, bool(snapshot["times"].get("missed") or snapshot["times"].get("days")))
-        except (OSError, ValueError):
-            stage("core", started, False)
+        publish("core", ("missed", "days"))
         attempt("context activity latest", activity)
+        attempt("db_bytes detail_bytes summary_bytes", lambda: put(dict(zip(("db_bytes", "detail_bytes", "summary_bytes"), read_live("SELECT json_build_array(pg_database_size(current_database()),(SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree('public.fact_process_activity')),pg_total_relation_size('public.activity_app_hour')+pg_total_relation_size('public.activity_app_day')+pg_total_relation_size('public.activity_system_hour')+pg_total_relation_size('public.activity_system_day'));")[0]))))
+        attempt("raw_since", retention_start)
+        publish("database", ("context", "db_bytes", "raw_since"))
         clipboard_latest = clipboard_sampled_at = None
         def viewer():
             put(dict(viewer=dict(text="还没接上", web_open=False)),
@@ -394,8 +401,6 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             snapshot["event_times"]["website_dashboards"] = last_change(website_path)
         attempt("dashboards", dashboards)
         attempt("website_dashboards", website_dashboards)
-        attempt("db_bytes detail_bytes summary_bytes", lambda: put(dict(zip(("db_bytes", "detail_bytes", "summary_bytes"), read_live("SELECT json_build_array(pg_database_size(current_database()),(SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree('public.fact_process_activity')),pg_total_relation_size('public.activity_app_hour')+pg_total_relation_size('public.activity_app_day')+pg_total_relation_size('public.activity_system_hour')+pg_total_relation_size('public.activity_system_day'));")[0]))))
-        attempt("raw_since", retention_start)
         started = time.monotonic()
         snapshot["at"] = now()
         owner = dict(snapshot, metrics=dict(snapshot["metrics"], clipboard_latest=clipboard_latest),

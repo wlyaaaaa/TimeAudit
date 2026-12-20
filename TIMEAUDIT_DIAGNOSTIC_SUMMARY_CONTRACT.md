@@ -79,6 +79,9 @@ process bound. The headline, day history, activity counts, storage sizes and
 retention date each use a separate read-only connection through the collector's
 existing local configuration. Both time windows use bound parameters. Missing
 runtime support or configuration keeps the original container reader.
+The headline and day history publish first. Successful activity, size and
+retention reads publish together before local file reads, preserving each
+source's observation time even if the final write cannot run.
 The snapshot reads clipboard and dashboard files independently
 of its bounded database reads. If an individual source fails, each audience
 keeps its own last successful value and timestamp when available. Dashboard and
