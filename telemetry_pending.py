@@ -3,6 +3,7 @@
 import asyncio
 from collections import deque
 from datetime import datetime
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -116,6 +117,44 @@ class PendingTelemetry:
         if item is None or isinstance(item, tuple):
             return item
         return await asyncio.to_thread(self._read, item)
+
+    async def following_hardware(self, first_at, first_rows, stale_before, timezone):
+        """Peek at a contiguous, durable run behind the head without claiming it."""
+        def regular(rows):
+            return ("collector_sample_seq" in rows and
+                    (rows.get("measurement_quality") or {}).get("source") != "windows_startup_counters")
+
+        if not isinstance(self.pending[0].value, Path) or not regular(first_rows):
+            return []
+        # Snapshot only published files on the event loop. A producer that is
+        # still saving a slot can remove it on failure, so never look past it.
+        paths = []
+        for slot in islice(self.pending, 1, 8):
+            if not isinstance(slot.value, Path):
+                break
+            paths.append(slot.value)
+
+        def read_run():
+            result = []
+            month = first_at.astimezone(timezone).timetuple()[:2]
+            for path in paths:
+                try:
+                    with path.open("rb") as handle:
+                        # Avoid parsing a large process batch twice. Older file
+                        # formats still go through first() when they reach it.
+                        if not handle.peek(12).startswith(b'["hardware",'):
+                            break
+                        _, stamp, rows = json.load(handle)
+                    at = datetime.fromisoformat(stamp)
+                    if (at.timestamp() >= stale_before or not regular(rows)
+                            or at.astimezone(timezone).timetuple()[:2] != month):
+                        break
+                    result.append((at, rows))
+                except (OSError, TypeError, ValueError, AttributeError, OverflowError):
+                    break  # Let first() report this file after the valid prefix.
+            return result
+
+        return await asyncio.to_thread(read_run)
 
     @staticmethod
     def _read(path):

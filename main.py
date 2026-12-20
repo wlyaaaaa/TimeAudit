@@ -650,6 +650,7 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
     initial_registration = None
     last_connection_error = last_failure = None
     next_backfill_heartbeat = 0.0
+    retry_one = False
     # Capture process transitions even if the first connection is unavailable.
     lifecycle.start_kernel_listener(None)
     try:
@@ -680,14 +681,31 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         continue
                     kind, sample_at, rows = sample
                     stage, backfill = kind, time.time() - sample_at.timestamp() > fresh_for[kind]
+                    following = ()
+                    if (kind == "hardware" and backfill and not retry_one
+                            and len(pending.pending) > pending.MAX_DIRECT_PENDING):
+                        following = await pending.following_hardware(
+                            sample_at, rows, time.time() - fresh_for[kind], CN_TZ,
+                        )
+                    confirmed = 1
                     try:
-                        await _await_database_step(pool, writers[kind](pool, rows, sample_at))
+                        if following:
+                            # On a failed batch, retry the original head alone
+                            # even if recovery has to replace the connection.
+                            retry_one = True
+                            confirmed = await _await_database_step(
+                                pool, hardware.write_to_db(pool, rows, sample_at, following=following),
+                            )
+                        else:
+                            await _await_database_step(pool, writers[kind](pool, rows, sample_at))
                     except asyncpg.CheckViolationError as exc:
                         if not str(exc).startswith("no partition of relation"):
                             raise
                         await _await_database_step(pool, auto_warmup_partitions(pool, sample_at, kind))
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
-                    await pending.acknowledge()
+                    for _ in range(confirmed):
+                        await pending.acknowledge()
+                    retry_one = False
                     if last_connection_error is not None:
                         await asyncio.to_thread(write_telemetry_result, *last_connection_error, failed=last_failure)
                         print("[数据库] 已恢复写入，按时间补回本机待写样本。")

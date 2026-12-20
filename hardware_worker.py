@@ -2133,7 +2133,7 @@ class HardwareTelemetryWorker:
         data["collector_instance_id"] = getattr(self, "_collector_instance_id", None)
         data["collector_sample_seq"] = self._collector_sample_seq
 
-    async def write_to_db(self, pool, data, timestamp=None):
+    async def write_to_db(self, pool, data, timestamp=None, *, following=()):
         if timestamp is None:
             timestamp = datetime.datetime.now(datetime.timezone.utc)
             
@@ -2147,13 +2147,6 @@ class HardwareTelemetryWorker:
                     timestamp, data["cpu_total_usage"], data["system_ram_usage_pct"],
                     json.dumps(data["measurement_quality"]), data["collector_instance_id"], data["collector_sample_seq"])
             return
-        ccd0_load = data.get("cpu_ccd0_usage", 0.0)
-        ccd1_load = data.get("cpu_ccd1_usage", 0.0)
-        fps_capture_status = data.get("fps_capture_status", "source_unavailable")
-        fps_capture_detail = data.get("fps_capture_detail", "gpu_source_unavailable")
-
-        if "collector_sample_seq" not in data:
-            self.stamp_sample(data)
         query = """
             INSERT INTO public.fact_system_hardware 
             ("timestamp", current_fps, average_fps, one_percent_low_fps, frametime_ms, frametime_jitter,
@@ -2168,22 +2161,43 @@ class HardwareTelemetryWorker:
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)
             ON CONFLICT ("timestamp") DO NOTHING;
         """
+        head = self._hardware_args(timestamp, data)
+        batch = None
+        if following:
+            try:
+                batch = [head] + [self._hardware_args(at, row) for at, row in following]
+            except (KeyError, TypeError, ValueError, OverflowError):
+                # A malformed later sample must not block the valid head.
+                pass
         async with pool.acquire() as conn:
-            await conn.execute(
-                query, timestamp, data["current_fps"], data["average_fps"], data["one_percent_low_fps"],
-                data["frametime_ms"], data["frametime_jitter"], fps_capture_status, fps_capture_detail,
-                data["cpu_total_usage"], data["cpu_vcore_voltage"], data["cpu_clock_mhz"],
-                data["cpu_package_temp"], data["cpu_package_power"], data["system_dpc_latency"],
-                data["system_context_switches"], data["gpu_usage"], data["gpu_core_voltage"],
-                data["gpu_core_clock"], data["gpu_mem_clock"], data["gpu_core_temp"],
-                data["gpu_hotspot_temp"], data["gpu_board_power"], data["gpu_throttling_reasons"],
-                data["pcie_bus_utilization"], data["system_ram_usage_pct"], data["system_commit_size_gb"],
-                data["system_hard_page_faults"], data["disk_max_latency_ms"], data["network_ping_ms"],
-                1 if data["is_packet_loss"] else 0, data["network_jitter"], ccd0_load, ccd1_load,
-                json.dumps(data.get("measurement_quality", {}), allow_nan=False),
-                data["collector_instance_id"], data["collector_sample_seq"],
-                data.get("disk_busy_pct"), data.get("disk_temperature_c"), data.get("pagefile_usage_pct")
-            )
+            if batch:
+                await conn.executemany(query, batch)
+                return len(batch)
+            await conn.execute(query, *head)
+            return 1
+
+    def _hardware_args(self, timestamp, data):
+        if "collector_sample_seq" not in data:
+            self.stamp_sample(data)
+        ccd0_load = data.get("cpu_ccd0_usage", 0.0)
+        ccd1_load = data.get("cpu_ccd1_usage", 0.0)
+        fps_capture_status = data.get("fps_capture_status", "source_unavailable")
+        fps_capture_detail = data.get("fps_capture_detail", "gpu_source_unavailable")
+        return (
+            timestamp, data["current_fps"], data["average_fps"], data["one_percent_low_fps"],
+            data["frametime_ms"], data["frametime_jitter"], fps_capture_status, fps_capture_detail,
+            data["cpu_total_usage"], data["cpu_vcore_voltage"], data["cpu_clock_mhz"],
+            data["cpu_package_temp"], data["cpu_package_power"], data["system_dpc_latency"],
+            data["system_context_switches"], data["gpu_usage"], data["gpu_core_voltage"],
+            data["gpu_core_clock"], data["gpu_mem_clock"], data["gpu_core_temp"],
+            data["gpu_hotspot_temp"], data["gpu_board_power"], data["gpu_throttling_reasons"],
+            data["pcie_bus_utilization"], data["system_ram_usage_pct"], data["system_commit_size_gb"],
+            data["system_hard_page_faults"], data["disk_max_latency_ms"], data["network_ping_ms"],
+            1 if data["is_packet_loss"] else 0, data["network_jitter"], ccd0_load, ccd1_load,
+            json.dumps(data.get("measurement_quality", {}), allow_nan=False),
+            data["collector_instance_id"], data["collector_sample_seq"],
+            data.get("disk_busy_pct"), data.get("disk_temperature_c"), data.get("pagefile_usage_pct")
+        )
 
     def terminate(self):
         with self._presentmon_process_condition:
