@@ -39,6 +39,7 @@ def write(path, value):
 
 
 def _local_rows(sql, timeout, deadline, *, window=(), lock_ms=500):
+    phase, started = "client_import", time.monotonic()
     try:
         import asyncio
         import asyncpg
@@ -54,13 +55,17 @@ def _local_rows(sql, timeout, deadline, *, window=(), lock_ms=500):
         sql = sql.replace(":'after_utc'", "$1").replace(":'until_utc'", "$2")
     result = None
     async def read():
-        nonlocal result
+        nonlocal result, phase, started
         async with asyncio.timeout(deadline-time.monotonic()):
+            if time.monotonic() >= deadline:
+                raise TimeoutError
+            phase, started = "client_connect", time.monotonic()
             conn = await asyncpg.connect(dsn, timeout=deadline-time.monotonic(), server_settings={
                 "default_transaction_read_only": "on", "statement_timeout": str(timeout*1000),
                 "lock_timeout": str(lock_ms), "timezone": "Asia/Shanghai",
             })
             try:
+                phase, started = "client_fetch", time.monotonic()
                 rows = await conn.fetch(sql, *window)
                 result = [row[0] for row in rows if row[0] is not None]
                 await conn.close(timeout=max(0, deadline-time.monotonic()))
@@ -76,7 +81,7 @@ def _local_rows(sql, timeout, deadline, *, window=(), lock_ms=500):
         if isinstance(error, asyncpg.PostgresError) and f"{error.sqlstate}: {error.message}" in LIVE_PG_TIMEOUTS:
             raise TimeoutError("pg_lock" if error.sqlstate == "55P03" else "pg_statement") from None
         if isinstance(error, TimeoutError):
-            raise TimeoutError("client_deadline") from None
+            raise TimeoutError(phase, started) from None
         raise RuntimeError("query_failed") from None
     return result
 
@@ -256,8 +261,11 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             action()
             ok = True
         except (TimeoutError, subprocess.TimeoutExpired) as error:
-            if error.args in (("pg_lock",), ("pg_statement",), ("client_deadline",)):
+            if error.args in (("pg_lock",), ("pg_statement",)):
                 name += "_" + error.args[0]
+            elif len(error.args) == 2 and error.args[0] in ("client_import", "client_connect", "client_fetch"):
+                stage(error.args[0], error.args[1], False)
+                name += "_client_deadline"
             if static:
                 print(f"留存取数 {keys} {type(error).__name__}", file=sys.stderr)
             put(dict.fromkeys(keys.split()), "本次读取超时")
