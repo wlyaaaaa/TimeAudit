@@ -75,9 +75,13 @@ Both audience contracts read these facts and their measurement times from
 `timeaudit.retained`, with the existing two-day freshness threshold. These exact
 queries stay outside the two-minute refresh's 35-second process bound.
 The existing watchdog refreshes live facts every two minutes with a 35-second
-process bound. The snapshot reads clipboard and dashboard files independently
-of its bounded database reads. If an individual source fails, its last
-successful value and timestamp are retained when available. Dashboard and
+process bound. After publishing the headline and day history, the activity
+counts, storage sizes and retention date each use a separate read-only
+connection through the collector's existing local configuration. Missing
+runtime support or configuration keeps the original container reader.
+The snapshot reads clipboard and dashboard files independently
+of its bounded database reads. If an individual source fails, each audience
+keeps its own last successful value and timestamp when available. Dashboard and
 viewer definition dates come from the corresponding source files' Git history.
 The project dashboards share a single Git history read per refresh.
 Private paths and owner output locations come from ignored `live.local.json`

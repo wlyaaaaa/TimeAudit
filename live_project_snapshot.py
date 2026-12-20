@@ -11,10 +11,12 @@ from urllib.parse import quote
 
 if __package__:
     from .automatic_results_lane3 import automatic_results
-    from .personal_activity_reader import parse_utc, seconds
+    from .personal_activity_reader import seconds
+    from .timeaudit_diagnostic_summary import LIVE_PG_TIMEOUTS, parse_utc
 else:
     from automatic_results_lane3 import automatic_results
-    from personal_activity_reader import parse_utc, seconds
+    from personal_activity_reader import seconds
+    from timeaudit_diagnostic_summary import LIVE_PG_TIMEOUTS, parse_utc
 
 ROOT = Path(__file__).resolve().parent
 ZONE = dt.timezone(dt.timedelta(hours=8))
@@ -36,13 +38,60 @@ def write(path, value):
     temporary.replace(path)
 
 
-def query(sql, timeout=12):
+def _local_rows(sql, timeout, deadline):
+    try:
+        import asyncio
+        import asyncpg
+        if __package__:
+            from .db_config import local_dsn
+        else:
+            from db_config import local_dsn
+        dsn = local_dsn()
+    except (ImportError, RuntimeError):
+        return None  # Use the original container reader when the collector runtime is unavailable.
+
+    result = None
+    async def read():
+        nonlocal result
+        async with asyncio.timeout(deadline-time.monotonic()):
+            conn = await asyncpg.connect(dsn, timeout=deadline-time.monotonic(), server_settings={
+                "default_transaction_read_only": "on", "statement_timeout": str(timeout*1000),
+                "lock_timeout": "500", "timezone": "Asia/Shanghai",
+            })
+            try:
+                rows = await conn.fetch(sql)
+                result = [json.loads(row[0]) for row in rows if row[0] is not None]
+                await conn.close(timeout=max(0, deadline-time.monotonic()))
+            except (Exception, asyncio.CancelledError):
+                conn.terminate()
+                raise
+
+    try:
+        asyncio.run(read())
+    except Exception as error:
+        if result is not None:
+            return result  # Closing a short-lived connection cannot invalidate rows already read.
+        if isinstance(error, TimeoutError) or (
+                isinstance(error, asyncpg.PostgresError) and f"{error.sqlstate}: {error.message}" in LIVE_PG_TIMEOUTS):
+            raise TimeoutError from None
+        raise RuntimeError("query_failed") from None
+    return result
+
+
+def query(sql, timeout=12, *, direct=False):
+    deadline = time.monotonic()+timeout+5
+    if direct:
+        rows = _local_rows(sql, timeout, deadline)
+        if rows is not None:
+            return rows
+        if time.monotonic() >= deadline:
+            raise TimeoutError
     docker = shutil.which("docker.exe") or r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"
     result = subprocess.run([docker, "exec", "-i", "-e",
         f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={timeout*1000} -c lock_timeout=500 -c timezone=Asia/Shanghai",
         "audit-postgres", "psql", "-XqAt", "-U", "leyang", "-d", "time_audit",
         "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate"],
-        input=sql, capture_output=True, text=True, encoding="utf-8", timeout=timeout+5,
+        input=sql, capture_output=True, text=True, encoding="utf-8", timeout=deadline-time.monotonic() if direct else timeout+5,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False)
     if result.returncode and {"57014", "55P03"}.intersection(result.stderr.split()):
         raise TimeoutError
@@ -236,8 +285,8 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             if remaining < minimum:
                 raise TimeoutError
             return remaining
-        def read_live(sql):
-            return query(sql, budget(17, 6)-5)
+        def read_live(sql, *, direct=True):
+            return query(sql, budget(17, 6)-5, direct=direct)
         window = f"{after.astimezone(ZONE).isoformat()} 至 {until.astimezone(ZONE).isoformat()}"
         def read_aggregate():
             values = aggregate(budget(14, 6))
@@ -259,7 +308,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             put(dict(raw_since=date), "此日起保留原始明细，更早仍有小时／日统计" if date else None)
         def days():
             start = until.astimezone(ZONE).replace(hour=0, minute=0, second=0, microsecond=0)-dt.timedelta(days=6)
-            rows = read_live(f"SELECT json_build_array(start_time,start_time+duration_seconds*interval '1 second',process_name='System_CollectionGap') FROM public.app_usage_logs WHERE duration_seconds>0 AND start_time<'{until.isoformat()}'::timestamptz AND start_time+duration_seconds*interval '1 second'>'{start.isoformat()}'::timestamptz;")
+            rows = read_live(f"SELECT json_build_array(start_time,start_time+duration_seconds*interval '1 second',process_name='System_CollectionGap') FROM public.app_usage_logs WHERE duration_seconds>0 AND start_time<'{until.isoformat()}'::timestamptz AND start_time+duration_seconds*interval '1 second'>'{start.isoformat()}'::timestamptz;", direct=False)
             put(dict(days=daily_records(rows, until)), "北京时间最近七日；跨日区间裁剪并求并集；段数为与当天相交的记录数，跨日会重复；今天截至取数时刻", until.isoformat())
         # Read the headline and day history before file metadata can consume their shared budget.
         attempt("missed memory samples24 covered24 empty24 max_gap", read_aggregate)
@@ -315,22 +364,22 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("db_bytes detail_bytes summary_bytes", lambda: put(dict(zip(("db_bytes", "detail_bytes", "summary_bytes"), read_live("SELECT json_build_array(pg_database_size(current_database()),(SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree('public.fact_process_activity')),pg_total_relation_size('public.activity_app_hour')+pg_total_relation_size('public.activity_app_day')+pg_total_relation_size('public.activity_system_hour')+pg_total_relation_size('public.activity_system_day'));")[0]))))
         attempt("raw_since", retention_start)
         snapshot["at"] = now()
-        clipboard_scope = snapshot["scopes"]["clipboard"]
-        retain_failed(snapshot, config["live_output"])
         owner = dict(snapshot, metrics=dict(snapshot["metrics"], clipboard_latest=clipboard_latest),
             times=dict(snapshot["times"], clipboard_latest=clipboard_sampled_at),
-            scopes=dict(snapshot["scopes"], clipboard_latest=clipboard_scope))
+            scopes=dict(snapshot["scopes"], clipboard_latest=snapshot["scopes"]["clipboard"]),
+            event_times=dict(snapshot["event_times"]))
+        retain_failed(snapshot, config["live_output"])
         retain_failed(owner, config["owner_output"])
         for view in (snapshot, owner):
             format_headline(view)
-        if "dashboard_records" in snapshot:
+        if "dashboard_records" in owner:
             grafana = config["grafana_url"].rstrip("/")
             owner["dashboard_records"] = [dict(row, local_open=dict(row["local_open"], value=f"{grafana}/d/{row['uid']}"))
-                for row in snapshot["dashboard_records"]]
+                for row in owner["dashboard_records"]]
             owner["dashboard_open"] = [dict(row, href=row["local_open"]["value"]) for row in owner["dashboard_records"]]
             owner["metrics"]["dashboard_open"] = owner["dashboard_open"]
-            owner["times"]["dashboard_open"] = snapshot["times"]["dashboards"]
-            owner["scopes"]["dashboard_open"] = snapshot["scopes"]["dashboards"]
+            owner["times"]["dashboard_open"] = owner["times"]["dashboards"]
+            owner["scopes"]["dashboard_open"] = owner["scopes"]["dashboards"]
         write(config["owner_output"], owner)
     write(config["static_output" if static else "live_output"], snapshot)
     write(output, snapshot)

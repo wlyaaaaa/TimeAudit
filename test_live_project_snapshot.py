@@ -119,7 +119,7 @@ def test_live_snapshot_preserves_other_values_when_sources_are_missing(tmp_path,
         args=[], returncode=3, stdout="", stderr="psql:<stdin>:1: ERROR:  57014\n"))
     query_database = live.query
 
-    def query(sql, timeout):
+    def query(sql, timeout, *, direct):
         if "System_CollectionGap" in sql:
             order.append("daily")
         if "pg_database_size" in sql:
@@ -154,7 +154,7 @@ def test_completed_day_read_survives_later_interruption(tmp_path, monkeypatch, d
             metrics["clipboard_latest"] = "owner-only"
         live.write(path, dict(at=prior, metrics=metrics, times=dict.fromkeys(metrics, prior), scopes={}))
 
-    def query(sql, timeout):
+    def query(sql, timeout, *, direct):
         if "fact_process_context" in sql:
             raise KeyboardInterrupt
         if not days_read:
