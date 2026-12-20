@@ -320,10 +320,11 @@ def session_sequences(session, games):
             if title == session["game_name"] and start <= a < b <= end]
 
 
-def bind_games(sql, games, sessions):
+def bind_games(sql, games, sessions, seqs=None):
     low_keys = {seq: key for key, session in sessions.items() for seq in session_sequences(session, games)}
+    indexed = enumerate(games) if seqs is None else ((i,games[i]) for i in seqs)
     selected = [dict(seq=i,s=format_utc(s),e=format_utc(e),pid=pid,exe=exe,low_key=low_keys.get(i))
-                for i,(s,e,_,pid,exe) in enumerate(games)]
+                for i,(s,e,_,pid,exe) in indexed]
     values = json.dumps(selected, ensure_ascii=False).replace("'", "''")
     return sql.replace("{slice_count}", str(len(selected))).replace(
         "{low_slice_count}", str(len(low_keys))).replace("{games}", values)
@@ -594,10 +595,8 @@ def measure_archive(rows, evidence, deadline, history):
     games = game_spans(evidence)
     start = min(a for a, *_ in games)
     end = max(b for _,b,*_ in games) + dt.timedelta(seconds=GAME_EDGE_SECONDS)
-    sql = bind_games(GAME_HISTOGRAMS + "SELECT jsonb_build_object(" + GAME_FIELDS + ");", games, sessions)
-    sql = ARCHIVE_SETUP + sql
     try:
-        data, = query(sql, start, end, timeout=deadline-time.monotonic())
+        data = read_game_batches(games, sessions, start, end, deadline)
     except ActivityQueryError as error:
         note_archive_timeout(history, error)
         for row in rows:
@@ -777,7 +776,159 @@ def explain_game_gaps(uncovered, reasons, start, end):
     return sorted(gaps, key=lambda gap: gap["start"])
 
 
-def read_smooth_history(until=None, *, timeout=20):
+# Confirm that the stored frame evidence still belongs to exactly these intervals.
+# xmin changes on updates as well as late inserts, including independent backfills.
+GAME_VERSIONS = """
+WITH game_slices AS (
+  SELECT * FROM jsonb_to_recordset('{games}'::jsonb) g(seq int,s timestamptz,e timestamptz)
+)
+SELECT json_build_array(seq,raw.version,extra.version)
+FROM game_slices g
+CROSS JOIN LATERAL (
+  SELECT md5(string_agg((timestamp,xmin)::text,',' ORDER BY timestamp)) AS version
+  FROM public.fact_system_hardware
+  WHERE timestamp BETWEEN g.s-interval '2 seconds' AND g.e+interval '2 seconds'
+    AND timestamp BETWEEN :'after_utc'::timestamptz AND :'until_utc'::timestamptz+interval '2 seconds'
+) raw
+CROSS JOIN LATERAL (
+  SELECT md5(string_agg((sampled_at,xmin)::text,',' ORDER BY sampled_at)) AS version
+  FROM public.frame_submission_evidence
+  WHERE sampled_at BETWEEN g.s-interval '2 seconds' AND g.e+interval '2 seconds'
+) extra;
+"""
+
+# For long sessions, combine counts of each measured duration before computing
+# the percentile. Do not cut a foreground interval or average two percentiles.
+PART_FIELDS = GAME_FIELDS[:GAME_FIELDS.index("'session_lows'")] + """
+  'durations',(SELECT json_agg(json_build_array(low_key,us,n)) FROM frame_counts),
+  'windows',(SELECT json_agg(json_build_array(low_key,covered_seconds,complete)) FROM low_windows),
+  """ + GAME_FIELDS[GAME_FIELDS.index("'games'"):]
+
+
+def read_game_batches(games, sessions, start, end, deadline):
+    slices, chunks, elapsed = [], [], 0
+    for seq, (a,b,*_) in enumerate(games):
+        duration = (b-a).total_seconds()
+        if slices and elapsed + duration > 9000:
+            chunks.append(slices)
+            slices, elapsed = [], 0
+        slices.append(seq)
+        elapsed += duration
+    if slices:
+        chunks.append(slices)
+    # Several short statements share one Docker attachment and one read snapshot.
+    fields = GAME_FIELDS if len(chunks) == 1 else PART_FIELDS
+    sql = GAME_HISTOGRAMS + "SELECT json_build_object(" + fields + ");"
+    statements = "\n".join(bind_games(sql, games, sessions, seqs) for seqs in chunks)
+    records = query(ARCHIVE_SETUP + "SET work_mem='128MB';\nBEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n"
+                    + statements + "\nCOMMIT;", start, end, timeout=deadline-time.monotonic())
+    if len(chunks) == 1:
+        return records[0]
+    merged, bins, windows = defaultdict(list), defaultdict(Counter), defaultdict(list)
+    for data in records:
+        for key, us, n in data.pop("durations") or ():
+            bins[key][us] += n
+        for key, duration, complete in data.pop("windows") or ():
+            windows[key].append((duration, complete))
+        for key, values in data.items():
+            merged[key].extend(values or ())
+    measured, lows = {}, {}
+    for key, spans in windows.items():
+        elapsed = sum(t or 0 for t, _ in spans)
+        if not elapsed:
+            continue
+        counts = bins[key]
+        n = sum(counts.values())
+        target = min(n-1, n*99//100)
+        fps = None
+        for us, count in sorted(counts.items()):
+            target -= count
+            if target < 0:
+                fps = 1e6 / us
+                break
+        measured[key] = (fps, elapsed)
+        lows[key] = fps if all(ok for _, ok in spans) else None
+    return dict(merged, measured_lows=measured, session_lows=lows)
+
+
+def read_game_parts(games, sessions, lower, until, deadline, parts):
+    """Reuse completed session results and enough evidence for the moving seven-day window."""
+    windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
+    coverage, peaks, batch_peaks, untimed, isolated = {}, {}, {}, defaultdict(list), []
+    through = 0
+    signatures = query(ARCHIVE_SETUP + bind_games(GAME_VERSIONS, games, {}), lower, until,
+                       timeout=deadline-time.monotonic()) if games else []
+    versions = {seq: (raw,extra) for seq,raw,extra in signatures}
+    pending, keep = [], set()
+
+    def replay(indices, proof):
+        nonlocal through
+        through = max(through, proof['through'])
+        for i, spans in proof['coverage']:
+            coverage[indices[i]] = list(map(tuple, spans))
+        for i, at, ms, last in proof['peaks']:
+            peaks[indices[i], at] = ms,last
+        for i, at in proof['batch']:
+            batch_peaks[indices[i], at] = True
+        for reason, spans in proof['untimed'].items():
+            untimed[reason].extend(map(tuple, spans))
+        isolated.extend((indices[i], *event) for i, *event in proof['isolated'])
+
+    for key,row in sessions.items():
+        indices = session_sequences(row, games)
+        if not indices:
+            # The rolling cutoff may hide the actual start of the oldest game.
+            indices = [i for i,(s,e,name,*_) in enumerate(games)
+                       if name == row['game_name'] and e <= parse_utc(row['end'])]
+        identity = [(str(games[i][0]), str(games[i][1]), *games[i][2:], versions[i]) for i in indices]
+        token = blake2s(json.dumps(identity).encode()).hexdigest()
+        keep.add(token)
+        cached = parts.get(token)
+        if cached and cached['row'].get('frame_stats_version') == 2:
+            row.update({k:v for k,v in cached['row'].items() if k not in row})
+            replay(indices, cached)
+        else:
+            pending.append((key,row,indices,token))
+    for key in parts.keys() - keep:
+        del parts[key]
+
+    while pending:
+        group, length = [], 0
+        while pending and (not group or length + pending[0][1]['seconds'] <= 27000):
+            item = pending.pop(0)
+            group.append(item)
+            length += item[1]['seconds']
+        seqs = [i for _,_,indices,_ in group for i in indices]
+        local = [games[i] for i in seqs]
+        targets = {key:row for key,row,_,_ in group}
+        data = read_game_batches(local, targets, lower, until, deadline)
+        frame_rows = data.get('games') or ()
+        samples, spans, observed, timed, missing_times, singles = game_frame_evidence(
+            [windows[i] for i in seqs], data.get("game_batches") or (), frame_rows)
+        events = Counter(seq for seq, at in observed if (seq, at-GAME_WINDOW) not in observed)
+        events.update(seq for seq, *_ in singles)
+        measure_sessions(targets, local, data, samples, events, spans, timed, singles)
+        last = {}
+        for seq, _, _, stamp, *_ in frame_rows:
+            last[seq] = max(last.get(seq,0), parse_utc(stamp).timestamp())
+        offset = 0
+        for key,row,indices,token in group:
+            local_ids = range(offset, offset+len(indices))
+            proof = dict(row=dict(row), through=max((last.get(i,0) for i in local_ids),default=0),
+                         coverage=[[i-offset,spans[i]] for i in local_ids if i in spans],
+                         peaks=[[i-offset,at,*x] for (i,at),x in observed.items() if i in local_ids],
+                         batch=[[i-offset,at] for i,at in timed if i in local_ids],
+                         isolated=[[i-offset,*x] for i,*x in singles if i in local_ids],
+                         untimed={reason:[(a,b) for a,b in gaps if any(windows[i][0] <= a < windows[i][1] for i in indices)]
+                                  for reason,gaps in missing_times.items()})
+            replay(indices, proof)
+            if row['start'] and parse_utc(row['end']) < until-dt.timedelta(seconds=RECORDING_TAIL_SECONDS):
+                parts[token] = proof
+            offset += len(indices)
+    return coverage, peaks, batch_peaks, untimed, isolated, through
+
+
+def read_smooth_history(until=None, *, timeout=20, parts=None):
     """Read game sessions plus observed events for 24 hours and seven Beijing calendar days."""
     until = until or dt.datetime.now(dt.timezone.utc)
     if until.utcoffset() is None:
@@ -794,7 +945,11 @@ def read_smooth_history(until=None, *, timeout=20):
     excluded_json = json.dumps([dict(s=format_utc(s),e=format_utc(e)) for s,e in excluded])
     sessions = {SESSION_KEYS[i] if i < len(SESSION_KEYS) else str(i): row
                 for i, row in enumerate(history["sessions"])}
-    sql = ARCHIVE_SETUP + "SET work_mem='128MB';\n" + bind_games(SQL.replace("{away}", excluded_json), games, sessions)
+    split = parts is not None or sum(row["seconds"] for row in sessions.values()) > 9000
+    if split:
+        classified = read_game_parts(games, sessions, lower, until, deadline, parts if parts is not None else {})
+    sql = ARCHIVE_SETUP + "SET work_mem='128MB';\n" + bind_games(
+        SQL.replace("{away}", excluded_json), [] if split else games, {} if split else sessions)
     remaining = deadline - time.monotonic()
     try:
         data, = query(HANG_PROBE_PRELUDE + sql, lower, until, timeout=remaining - min(3, remaining/4))
@@ -809,8 +964,12 @@ def read_smooth_history(until=None, *, timeout=20):
     events, active = [], {}
     frame_rows = data["games"] or []
     game_windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
-    samples_by_seq, coverage_by_seq, peaks, batch_peaks, untimed, isolated = game_frame_evidence(
-        game_windows, data.get("game_batches") or (), frame_rows)
+    if split:
+        coverage_by_seq, peaks, batch_peaks, untimed, isolated, through = classified
+    else:
+        samples_by_seq, coverage_by_seq, peaks, batch_peaks, untimed, isolated = game_frame_evidence(
+            game_windows, data.get("game_batches") or (), frame_rows)
+        through = max((parse_utc(row[3]).timestamp() for row in frame_rows),default=0)
     events_by_seq = Counter()
     measured = [span for spans in coverage_by_seq.values() for span in spans]
     unmeasured_games = merge(span for seq, (s,e) in enumerate(game_windows)
@@ -908,7 +1067,8 @@ def read_smooth_history(until=None, *, timeout=20):
 
     start = until - DAY
     window = {"from":format_utc(start),"to":format_utc(until)}
-    measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks, isolated)
+    if not split:
+        measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks, isolated)
     fill_archive_game_sessions(history, lower, deadline, recent=evidence,
                                measure=lambda rows, evidence: measure_archive(rows, evidence, deadline, history))
     cutoff = (until-30*DAY).timestamp()
@@ -924,7 +1084,7 @@ def read_smooth_history(until=None, *, timeout=20):
                 k:v for k,v in row.items() if k not in ("sample_count", "fps_points", "frame_points", "fps_gaps", "frame_step_seconds", "bucket_seconds", "game_event_spans")}
     history["low_fps_since"] = remember_low_fps_date(history)
     summary = counts(start,until,include_gaps=True)
-    frames_through = max([parse_utc(row[3]).timestamp() for row in frame_rows] + [b for _, b in measured]
+    frames_through = max([through] + [b for _, b in measured]
                          + [event["end"] for event in batch_events], default=0)
     return dict(summary=summary,game_history=history,
                 daily_stutters=[dict(day=(week+i*DAY).date().isoformat(),
