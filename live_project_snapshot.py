@@ -81,14 +81,25 @@ def daily_records(rows, until):
 def dashboard_records():
     def panels(items):
         return sum((p.get("type") != "row")+panels(p.get("panels", [])) for p in items)
+    history = subprocess.check_output(
+        [GIT, "-C", str(ROOT), "-c", "core.quotePath=false", "log", "--format=@%cI",
+         "--no-renames", "--name-only", "--", "grafana_dashboards/*.json"],
+        encoding="utf-8", timeout=4)
+    dates = {}
+    for line in history.splitlines():
+        if line.startswith("@"):
+            stamp = line[1:]
+        elif line.startswith("grafana_dashboards/"):
+            dates.setdefault(line, stamp)
     records, artifacts = [], []
     for path in sorted((ROOT/"grafana_dashboards").glob("*.json")):
         value = read(path)
         if value["uid"].startswith("website-computer-status"):
             continue
         count = sum(p.get("kind") in {"Panel", "LibraryPanel"} for p in value["elements"].values()) if "elements" in value else panels(value.get("panels", []))
-        changed = last_change(path)
-        definition_href = "https://github.com/wlyaaaaa/TimeAudit/blob/main/"+quote(path.relative_to(ROOT).as_posix())
+        relative = path.relative_to(ROOT).as_posix()
+        changed = dates.get(relative)
+        definition_href = "https://github.com/wlyaaaaa/TimeAudit/blob/main/"+quote(relative)
         changed_date = parse_utc(changed).astimezone(ZONE).date().isoformat() if changed else None
         records.append(dict(text=value["title"], title=value["title"], uid=value["uid"], panels=count,
             changed=changed, date=changed_date, definition_href=definition_href, state_text="已有看板定义",

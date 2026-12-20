@@ -79,13 +79,34 @@ VALID_FRAME_SQL = """CASE WHEN h.current_fps BETWEEN 0.5 AND 1000 THEN
     ELSE false END"""
 
 
-def build_aggregate_sql() -> str:
-    """Return the single aggregate-only SQL statement used by the provider."""
-    return r"""
-WITH bounds AS NOT MATERIALIZED (
-  SELECT :'after_utc'::timestamptz AS t_from,
-         :'until_utc'::timestamptz AS t_to
+LIVE_FIELDS = frozenset("""main_working_set_mib_max hardware_sample_count distinct_sample_seconds
+    first_sample_utc last_sample_utc max_internal_gap_seconds collection_gap_seconds
+    requested_window_seconds uncovered_seconds""".split())
+LIVE_PG_TIMEOUTS = ("57014: canceling statement due to statement timeout",
+                    "55P03: canceling statement due to lock timeout")
+
+
+def _hardware_sql(live: bool) -> str:
+    if live:
+        return """
+hardware_gaps AS (
+  SELECT h."timestamp",
+         CASE WHEN jsonb_typeof(h.measurement_quality->'main_working_set_mib') = 'number'
+              THEN (h.measurement_quality->>'main_working_set_mib')::double precision END AS memory_mib,
+         EXTRACT(EPOCH FROM (h."timestamp" - LAG(h."timestamp") OVER (ORDER BY h."timestamp"))) AS gap_seconds
+  FROM public.fact_system_hardware h, bounds b
+  WHERE h."timestamp" > b.t_from AND h."timestamp" <= b.t_to
 ),
+hardware_summary AS (
+  SELECT MAX(memory_mib) AS main_working_set_mib_max,
+         COUNT(*)::bigint AS hardware_sample_count,
+         COUNT(DISTINCT date_trunc('second', "timestamp"))::bigint AS distinct_sample_seconds,
+         MIN("timestamp")::text AS first_sample_utc, MAX("timestamp")::text AS last_sample_utc,
+         ROUND(COALESCE(MAX(gap_seconds), 0)::numeric, 3) AS max_internal_gap_seconds
+  FROM hardware_gaps
+),
+"""
+    return r"""
 hardware_raw AS (
   SELECT
     h."timestamp", h.current_fps, h.average_fps,
@@ -225,10 +246,27 @@ hardware_summary AS (
     )::bigint AS telemetry_out_of_bounds_samples
   FROM hardware
 ),
+""".replace("{valid_frame}", VALID_FRAME_SQL)
+
+
+def build_aggregate_sql(*, live: bool = False) -> str:
+    """Use the same bounds and interval unions for both projections."""
+    columns = "s.collection_gap_seconds" if live else "g.*, s.*,\n         c.recorded_coverage_seconds"
+    overlap = "" if live else """,
+         GREATEST(
+           s.summed_state_seconds - c.recorded_coverage_seconds,
+           0
+         )::bigint AS cross_state_overlap_seconds"""
+    gap_join = "" if live else "\n  CROSS JOIN gap_summary g"
+    return f"""
+WITH bounds AS NOT MATERIALIZED (
+  SELECT :'after_utc'::timestamptz AS t_from,
+         :'until_utc'::timestamptz AS t_to
+),{_hardware_sql(live).rstrip()}
 state_clip AS MATERIALIZED (
   SELECT
     CASE a.process_name
-      {activity_states}
+      {ACTIVITY_STATE_SQL}
       ELSE 'active'
     END AS state,
     GREATEST(a.start_time, b.t_from) AS s,
@@ -323,26 +361,20 @@ coverage_summary AS (
 )
 SELECT row_to_json(summary_row)
 FROM (
-  SELECT h.*, g.*, s.*,
-         c.recorded_coverage_seconds,
+  SELECT h.*, {columns},
          ROUND(EXTRACT(EPOCH FROM (b.t_to - b.t_from)))::bigint
            AS requested_window_seconds,
          GREATEST(
            ROUND(EXTRACT(EPOCH FROM (b.t_to - b.t_from)))::bigint
              - c.recorded_coverage_seconds,
            0
-         )::bigint AS uncovered_seconds,
-         GREATEST(
-           s.summed_state_seconds - c.recorded_coverage_seconds,
-           0
-         )::bigint AS cross_state_overlap_seconds
-  FROM hardware_summary h
-  CROSS JOIN gap_summary g
+         )::bigint AS uncovered_seconds{overlap}
+  FROM hardware_summary h{gap_join}
   CROSS JOIN state_summary s
   CROSS JOIN coverage_summary c
   CROSS JOIN bounds b
 ) summary_row;
-""".replace("{valid_frame}", VALID_FRAME_SQL).replace("{activity_states}", ACTIVITY_STATE_SQL).strip()
+""".strip()
 
 
 def query_aggregate(
@@ -351,6 +383,7 @@ def query_aggregate(
     *,
     docker_executable: str | None = None,
     timeout_seconds: int = QUERY_TIMEOUT_SECONDS,
+    live: bool = False,
 ) -> dict[str, Any]:
     docker = docker_executable or shutil.which("docker.exe") or shutil.which("docker")
     if not docker:
@@ -376,10 +409,12 @@ def query_aggregate(
         "-v",
         f"until_utc={format_utc(until_utc)}",
     ]
+    if live:
+        command.extend(["-v", "VERBOSITY=verbose"])
     try:
         completed = subprocess.run(
             command,
-            input=build_aggregate_sql(),
+            input=build_aggregate_sql(live=live),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -389,10 +424,14 @@ def query_aggregate(
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired:
+        if live:
+            raise TimeoutError from None
         raise RuntimeError("query_timeout") from None
     except OSError:
         raise RuntimeError("query_unavailable") from None
     if completed.returncode != 0:
+        if live and any(line.endswith(LIVE_PG_TIMEOUTS) for line in completed.stderr.splitlines()):
+            raise TimeoutError
         raise RuntimeError("query_failed")
     stdout = completed.stdout.strip()
     if not stdout or len(stdout.encode("utf-8")) > MAX_OUTPUT_BYTES:
@@ -401,7 +440,8 @@ def query_aggregate(
         value = json.loads(stdout)
     except json.JSONDecodeError:
         raise RuntimeError("query_output_invalid") from None
-    return validate_aggregate(value, fields=AGGREGATE_FIELDS, count_key="hardware_sample_count", after=after_utc, until=until_utc)
+    fields = LIVE_FIELDS if live else AGGREGATE_FIELDS
+    return validate_aggregate(value, fields=fields, count_key="hardware_sample_count", after=after_utc, until=until_utc)
 
 
 def _int(value: Any) -> int:
@@ -421,6 +461,16 @@ def _optional_utc(value: Any) -> str | None:
 
 def _range(average: Any, maximum: Any) -> dict[str, float | None]:
     return {"average": _float(average), "maximum": _float(maximum)}
+
+
+def _sample_gaps(aggregate, after_utc, until_utc):
+    first, last = aggregate.get("first_sample_utc"), aggregate.get("last_sample_utc")
+    if not aggregate.get("hardware_sample_count") or first is None or last is None:
+        return None, None, None
+    start = round(max(0.0, (parse_utc(first) - after_utc).total_seconds()), 3)
+    end = round(max(0.0, (until_utc - parse_utc(last)).total_seconds()), 3)
+    internal = _float(aggregate.get("max_internal_gap_seconds")) or 0.0
+    return start, end, round(max(start, end, internal), 3)
 
 
 def build_summary(
@@ -445,20 +495,7 @@ def build_summary(
         coverage_status = "fresh"
     else:
         coverage_status = "stale"
-    start_gap_seconds: float | None = None
-    end_gap_seconds: float | None = None
-    max_gap_seconds: float | None = None
-    if sample_count and first_sample is not None and last_sample is not None:
-        start_gap_seconds = round(
-            max(0.0, (parse_utc(first_sample) - after_utc).total_seconds()), 3
-        )
-        end_gap_seconds = round(
-            max(0.0, (until_utc - parse_utc(last_sample)).total_seconds()), 3
-        )
-        internal_gap = _float(aggregate.get("max_internal_gap_seconds")) or 0.0
-        max_gap_seconds = round(
-            max(start_gap_seconds, end_gap_seconds, internal_gap), 3
-        )
+    start_gap_seconds, end_gap_seconds, max_gap_seconds = _sample_gaps(aggregate, after_utc, until_utc)
 
     signal_specs = (
         ("cpu_thermal_occurrences", "critical", "cpu_thermal_samples", "cpu_temp_c_gte_95"),
@@ -691,9 +728,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 from live_project_snapshot import export_snapshot
             def live_aggregate(timeout):
-                values = query_aggregate(after_utc, until_utc, timeout_seconds=timeout)
-                summary = build_summary(values, after_utc=after_utc, until_utc=until_utc, generated_at_utc=now)
-                return dict(values, max_gap_seconds=summary["window"]["max_gap_seconds"])
+                values = query_aggregate(after_utc, until_utc, timeout_seconds=timeout, live=True)
+                return dict(values, max_gap_seconds=_sample_gaps(values, after_utc, until_utc)[2])
             export_snapshot(live_aggregate, after_utc, until_utc, args.live_output, config_path=args.live_config)
             return 0
         aggregate = query_aggregate(after_utc, until_utc)

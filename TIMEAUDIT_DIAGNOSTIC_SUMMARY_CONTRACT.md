@@ -59,6 +59,10 @@ With `--live-output <JSON>` the same producer instead writes the project's small
 website snapshot through `live_project_snapshot.py`; it selects counts, date
 bounds and clipped interval unions, never clipboard payloads. The live snapshot
 requires an exact 24-hour window and exports the peak working set in decimal MB.
+It scans hardware once for sample coverage, gaps and peak memory, skipping frame
+analysis while sharing the diagnostic interval unions and window boundaries.
+The headline flags a timeout only when the process exceeds its deadline or
+PostgreSQL explicitly reports a statement or lock timeout.
 The diagnostic JSON reports the peak in MiB. `--live-static`
 refreshes source size on the existing daily backup run. Its tracked snapshot
 contains only source size; unchanged source retains its bytes and timestamps.
@@ -75,6 +79,7 @@ process bound. The snapshot reads clipboard and dashboard files independently
 of its bounded database reads. If an individual source fails, its last
 successful value and timestamp are retained when available. Dashboard and
 viewer definition dates come from the corresponding source files' Git history.
+The project dashboards share a single Git history read per refresh.
 Private paths and owner output locations come from ignored `live.local.json`
 (a link to the private companion), or explicit `--live-config <JSON>`.
 No new task or resident collector is installed. The regular diagnostic interface
