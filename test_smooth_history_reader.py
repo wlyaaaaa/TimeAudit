@@ -17,7 +17,7 @@ class SmoothHistoryTest(unittest.TestCase):
         rows = [[at[0], at[6], "system_idle", None, None, None],
                 [at[1], at[2], "system_lockscreen", None, None, None],
                 [at[0], at[4], "game.exe", 8, path, None]]
-        with (patch.object(games, "query", return_value=rows),
+        with (patch.object(games, "query", side_effect=[rows, []]),
               patch.object(games, "classify", return_value=("game", "Game"))):
             evidence = games.read_game_evidence(now, now + dt.timedelta(seconds=6), timeout=1)
         game_spans = [(s, e) for s, e, _, _, kind, _ in evidence if kind == "game"]
@@ -51,7 +51,7 @@ class SmoothHistoryTest(unittest.TestCase):
                                  [0,t+2.5,t+6,125,"presentmon",[[t+2.9,68000],[last_spike.timestamp(),125000]]]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
                    sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
-        with (patch.object(games,"query",return_value=usage+focus),
+        with (patch.object(games,"query",side_effect=[usage+focus, []]),
               patch.object(games,"classify",return_value=("game","Game")),
               patch.object(games,"read_archive_game_sessions",return_value=[]),
               patch.object(reader,"query",return_value=[row])):
