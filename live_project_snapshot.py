@@ -21,6 +21,8 @@ else:
 ROOT = Path(__file__).resolve().parent
 ZONE = dt.timezone(dt.timedelta(hours=8))
 GIT = shutil.which("git.exe") or r"C:\Program Files\Git\cmd\git.exe"
+VIEWER = "clipboard_history/viewer.pyw"
+WEBSITE = "grafana_provisioning/dashboards/website-computer-status*.json"
 
 
 def read(path):
@@ -136,19 +138,25 @@ def daily_records(rows, until):
     return result
 
 
-def dashboard_records():
-    def panels(items):
-        return sum((p.get("type") != "row")+panels(p.get("panels", [])) for p in items)
+def definition_dates(*extra):
     history = subprocess.check_output(
         [GIT, "-C", str(ROOT), "-c", "core.quotePath=false", "log", "--format=@%cI",
-         "--no-renames", "--name-only", "--", "grafana_dashboards/*.json"],
+         "--no-renames", "--name-only", "--", "grafana_dashboards/*.json", *extra],
         encoding="utf-8", timeout=4)
     dates = {}
     for line in history.splitlines():
         if line.startswith("@"):
             stamp = line[1:]
-        elif line.startswith("grafana_dashboards/"):
-            dates.setdefault(line, stamp)
+        elif line.startswith(("grafana_dashboards/", "grafana_provisioning/", VIEWER)):
+            dates.setdefault(WEBSITE if line.startswith("grafana_provisioning/") else line, stamp)
+    return dates
+
+
+def dashboard_records(dates=None):
+    def panels(items):
+        return sum((p.get("type") != "row")+panels(p.get("panels", [])) for p in items)
+    if dates is None:
+        dates = definition_dates()
     records, artifacts = [], []
     for path in sorted((ROOT/"grafana_dashboards").glob("*.json")):
         value = read(path)
@@ -359,17 +367,30 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("raw_since", retention_start)
         publish("database", ("context", "db_bytes", "raw_since"))
         clipboard_latest = clipboard_sampled_at = None
+        changes = None
         def viewer():
+            nonlocal changes
             put(dict(viewer=dict(text="还没接上", web_open=False)),
                 "本机开始菜单 TimeAudit 剪贴板历史可打开；共享网页尚无本机启动入口")
-            snapshot["event_times"]["viewer"] = last_change("clipboard_history/viewer.pyw")
+            # On failure, the two dashboard groups still get their independent reads.
+            changes = definition_dates(VIEWER, WEBSITE)
+            snapshot["event_times"]["viewer"] = changes.get(VIEWER)
         attempt("viewer", viewer)
         def clipboard():
             nonlocal clipboard_latest, clipboard_sampled_at
             database = Path(config["clipboard_db"])
             with sqlite3.connect(database.as_uri()+"?mode=ro", uri=True, timeout=1) as conn:
                 conn.execute("PRAGMA query_only=ON")
-                row = conn.execute("SELECT count(*),sum(event_kind='observation' AND blob_id IS NOT NULL),sum(event_kind='observation' AND payload_type='text'),sum(event_kind='observation' AND payload_type='url'),sum(event_kind='observation' AND payload_type='file_paths'),min(observed_at_utc),max(observed_at_utc),sum(event_kind='skip'),sum(event_kind='gap'),sum(event_kind='boundary') FROM events").fetchone()
+                row = conn.execute("""
+                    SELECT count(*), count(blob_id) FILTER (WHERE event_kind='observation'),
+                           count(*) FILTER (WHERE event_kind='observation' AND payload_type='text'),
+                           count(*) FILTER (WHERE event_kind='observation' AND payload_type='url'),
+                           count(*) FILTER (WHERE event_kind='observation' AND payload_type='file_paths'),
+                           (SELECT min(observed_at_utc) FROM events), (SELECT max(observed_at_utc) FROM events),
+                           count(*) FILTER (WHERE event_kind='skip'), count(*) FILTER (WHERE event_kind='gap'),
+                           count(*) FILTER (WHERE event_kind='boundary')
+                    FROM events
+                """).fetchone()
             at = now()
             earliest = parse_utc(row[5]).astimezone(ZONE).date().isoformat() if row[5] else None
             put(dict(clipboard=dict(text=f"{row[1] or 0} 条（文字 {row[2] or 0}、链接 {row[3] or 0}、文件列表 {row[4] or 0}），最早 {earliest}" if earliest else "0 条",
@@ -389,16 +410,15 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                 clipboard_sampled_at = at
         attempt("clipboard clipboard_events clipboard_bytes clipboard_temporary", clipboard)
         def dashboards():
-            records, artifacts = dashboard_records()
+            records, artifacts = dashboard_records(changes)
             dates = [parse_utc(row["changed"]) for row in records if row["changed"]]
             panels = sum(row["panels"] for row in records)
             put(dict(dashboards=dict(text=f"{len(records)} 份看板、{panels} 张图", count=len(records), panels=panels)))
             snapshot["event_times"]["dashboards"] = max(dates).isoformat() if dates else None
             snapshot.update(artifacts=artifacts, dashboard_records=records)
         def website_dashboards():
-            website_path = "grafana_provisioning/dashboards/website-computer-status*.json"
-            put(dict(website_dashboards=len(list(ROOT.glob(website_path)))))
-            snapshot["event_times"]["website_dashboards"] = last_change(website_path)
+            put(dict(website_dashboards=len(list(ROOT.glob(WEBSITE)))))
+            snapshot["event_times"]["website_dashboards"] = changes.get(WEBSITE) if changes is not None else last_change(WEBSITE)
         attempt("dashboards", dashboards)
         attempt("website_dashboards", website_dashboards)
         started = time.monotonic()

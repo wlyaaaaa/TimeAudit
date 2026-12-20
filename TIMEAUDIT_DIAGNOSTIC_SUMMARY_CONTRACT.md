@@ -86,7 +86,9 @@ The snapshot reads clipboard and dashboard files independently
 of its bounded database reads. If an individual source fails, each audience
 keeps its own last successful value and timestamp when available. Dashboard and
 viewer definition dates come from the corresponding source files' Git history.
-The project dashboards share a single Git history read per refresh.
+The viewer and both dashboard groups share one Git history read. If it fails,
+the dashboard groups still read independently. Clipboard counts use event
+metadata only, with the first and last event times taken from the existing index.
 Private paths and owner output locations come from ignored `live.local.json`
 (a link to the private companion), or explicit `--live-config <JSON>`.
 No new task or resident collector is installed. The regular diagnostic interface

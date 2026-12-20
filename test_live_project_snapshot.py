@@ -114,7 +114,7 @@ def test_live_snapshot_preserves_other_values_when_sources_are_missing(tmp_path,
         return raw
 
     monkeypatch.setattr(summary, "query_aggregate", headline)
-    monkeypatch.setattr(live, "dashboard_records", lambda: ([], []))
+    monkeypatch.setattr(live, "dashboard_records", lambda dates: ([], []))
     monkeypatch.setattr(live.subprocess, "run", lambda *args, **kwargs: CompletedProcess(
         args=[], returncode=3, stdout="", stderr="psql:<stdin>:1: ERROR:  57014\n"))
     query_database = live.query
