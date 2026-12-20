@@ -1,13 +1,12 @@
 """Bounded, read-only health shared by the UI, diagnostic skill and watchdog."""
 from __future__ import annotations
 import argparse
+import asyncio
 import concurrent.futures
 import datetime as dt
 import json
 import math
 import os
-import re
-import math
 import re
 from pathlib import Path
 import shutil
@@ -84,10 +83,39 @@ def _run(command: list[str], *, sql: str | None = None, timeout: int = 5) -> dic
         return {"status": "unavailable", "reason": "probe_failed_or_timed_out"}
 
 
+def _database_row(sql: str):
+    try:
+        import asyncpg
+        from db_config import local_dsn
+        dsn = local_dsn()
+    except (ImportError, RuntimeError):
+        # Some diagnostic callers lack the collector runtime or its environment.
+        docker = shutil.which("docker.exe") or shutil.which("docker")
+        if not docker:
+            return {"status": "unavailable", "reason": "docker_unavailable"}
+        return _run([docker, "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=2500 -c lock_timeout=500", "audit-postgres", "psql", "-X", "-U", "leyang", "-d", "time_audit", "-At", "-v", "ON_ERROR_STOP=1"], sql=sql)
+
+    async def read():
+        async with asyncio.timeout(5) as deadline:
+            conn = await asyncpg.connect(dsn, timeout=5, server_settings={
+                "default_transaction_read_only": "on", "statement_timeout": "2500", "lock_timeout": "500",
+            })
+            try:
+                raw = await conn.fetchval(sql)
+                value = json.loads(raw) if raw and len(raw) <= 65536 else None
+                await conn.close(timeout=max(0, deadline.when() - asyncio.get_running_loop().time()))
+                return value
+            except (Exception, asyncio.CancelledError):
+                conn.terminate()
+                raise
+
+    try:
+        return asyncio.run(read())
+    except Exception:
+        return None  # Never publish connection details or start another probe.
+
+
 def database_health() -> dict:
-    docker = shutil.which("docker.exe") or shutil.which("docker")
-    if not docker:
-        return {"status": "unavailable", "reason": "docker_unavailable"}
     sql = """SELECT json_build_object('age_seconds', EXTRACT(EPOCH FROM (clock_timestamp()-timestamp)),
       'fps_state', CASE WHEN fps_capture_status IN ('active','gated_idle','starting','waiting_frames','error','source_unavailable') THEN fps_capture_status ELSE 'unknown' END,
       'quality_contract', measurement_quality->>'contract',
@@ -97,12 +125,12 @@ def database_health() -> dict:
       'gpu_hotspot_source', measurement_quality->>'gpu_hotspot_source',
       'disk_latency_available', disk_max_latency_ms IS NOT NULL)
       FROM public.fact_system_hardware ORDER BY timestamp DESC LIMIT 1;"""
-    value = _run([docker, "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=2500 -c lock_timeout=500", "audit-postgres", "psql", "-X", "-U", "leyang", "-d", "time_audit", "-At", "-v", "ON_ERROR_STOP=1"], sql=sql)
+    value = _database_row(sql)
+    if value == {"status": "unavailable", "reason": "docker_unavailable"}:
+        return value
     fields = {"age_seconds", "fps_state", "quality_contract", "cpu_temperature_available", "cpu_power_available", "gpu_hotspot_available", "gpu_hotspot_source", "disk_latency_available"}
     if not isinstance(value, dict) or set(value) != fields or type(value["age_seconds"]) not in (int, float) or not math.isfinite(value["age_seconds"]):
         return {"status": "unavailable", "reason": "database_evidence_unavailable"}
-    if not math.isfinite(value["age_seconds"]):
-        return {"status": "degraded", "reason": "invalid_database_evidence"}
     if value["fps_state"] not in {"active", "gated_idle", "starting", "waiting_frames", "error", "source_unavailable", "unknown"} or value["quality_contract"] not in {None, "2"}:
         return {"status": "degraded", "reason": "invalid_database_evidence"}
     if any(type(value[key]) is not bool for key in fields if key.endswith("available")):

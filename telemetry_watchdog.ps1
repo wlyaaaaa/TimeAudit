@@ -734,7 +734,7 @@ return
 }
 
 function Write-WatchdogOutcome {
-    param([string]$State,[object]$Components,[string]$Reason='',[object]$Grafana)
+    param([string]$State,[object]$Components,[string]$Reason='',[object]$Grafana,[object]$Database)
     if ($State -ne 'healthy') {
         $names = @($Components | Where-Object { $_ -cmatch '^[a-z][a-z_]{0,40}$' }) -join ','
         Log ('watchdog health: started={0:o} status={1} reason={2} components={3}' -f $watchdogStartedAt, $State, $Reason, $names)
@@ -745,6 +745,14 @@ function Write-WatchdogOutcome {
         status=$State; reason=$Reason; degraded_components=@($Components)
     }
     $target=Join-Path $PSScriptRoot 'log\watchdog_outcome.json'
+    if ($Database -and $Database.status -cin @('healthy','stale','degraded','unavailable')) {
+        $payload.database = @{status=$Database.status}
+        $age = $Database.age_seconds
+        if ($age -is [decimal] -or $age -is [double] -or $age -is [long] -or $age -is [int]) { $payload.database.age_seconds = $age }
+        if ($Database.reason -cin @('database_evidence_unavailable','invalid_database_evidence','docker_unavailable','probe_failed')) {
+            $payload.database.reason = $Database.reason
+        }
+    }
     if ($Grafana) { $payload.grafana = @{at=$payload.checked_at_utc; status=$Grafana.status; reason=$Grafana.reason} }
     elseif (Test-Path -LiteralPath $target) { $payload.grafana = (Get-Content -LiteralPath $target -Raw | ConvertFrom-Json).grafana }
     $temporary=$target+'.'+$PID+'.tmp'
@@ -784,7 +792,7 @@ function Confirm-WatchdogHealth {
         $health=$text|ConvertFrom-Json
         if($health.schema -ne 'timeaudit.runtime-health.v1' -or $health.status -notin @('healthy','degraded')){throw 'health_contract_invalid'}
         $failureReason = 'health_receipt_write_failed'
-        Write-WatchdogOutcome $health.status $health.degraded_components -Grafana $health.components.grafana
+        Write-WatchdogOutcome $health.status $health.degraded_components -Grafana $health.components.grafana -Database $health.components.database
         return $health.status -eq 'healthy'
     }catch{
         Write-WatchdogOutcome 'unavailable' @() $failureReason

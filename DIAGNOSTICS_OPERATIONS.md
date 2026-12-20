@@ -43,6 +43,16 @@ watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish
 successful activity persistence. The last watchdog outcome is separate evidence.
 
+The database check reads the latest hardware sample with the collector's local
+PostgreSQL connection settings. Without the driver or connection settings it
+uses the original Docker query. Both reads are read-only and have the same
+five-second budget. The direct probe includes closing the connection in that
+budget and terminates its own connection on failure or cancellation.
+The watchdog receipt records the database status, observed
+age in seconds when available, and a fixed reason code when applicable.
+`stale` means a sample was observed outside the 0–15 second range.
+`unavailable` means the check could not obtain usable evidence.
+
 The watchdog looks up its three temporary restart tasks by exact name in the
 Task Scheduler root folder. Only a confirmed missing task skips the usual
 state check. If the lookup fails, the original cleanup path still runs.

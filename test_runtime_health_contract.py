@@ -17,9 +17,9 @@ def database_row(**changes):
 
 def test_database_requires_finite_age_and_strict_booleans():
     for changes in ({"age_seconds": float("nan")}, {"age_seconds": float("inf")}, {"age_seconds": True}, {"cpu_power_available": 1}, {"fps_state": "made_up"}):
-        with patch.object(health, "_run", return_value=database_row(**changes)), patch.object(health.shutil, "which", return_value="docker"):
+        with patch.object(health, "_database_row", return_value=database_row(**changes)):
             assert health.database_health()["status"] != "healthy"
-    with patch.object(health, "_run", return_value=database_row()), patch.object(health.shutil, "which", return_value="docker"):
+    with patch.object(health, "_database_row", return_value=database_row()):
         assert health.database_health()["status"] == "healthy"
 
 
