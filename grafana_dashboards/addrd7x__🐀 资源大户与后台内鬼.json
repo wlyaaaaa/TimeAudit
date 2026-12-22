@@ -1537,11 +1537,11 @@
     "fiscalYearStartMonth": 0,
     "from": "now-5m",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "🐀 资源大户与后台内鬼",
   "uid": "addrd7x",
   "variables": [],
-  "version": 28
+  "version": 29
 }

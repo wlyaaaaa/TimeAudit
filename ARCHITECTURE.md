@@ -167,6 +167,6 @@ PCConfig 通过 `smooth_history_reader.read_smooth_history()` 一次读取滚动
 
 [容器定义](docker-compose.yml)管理 `audit-postgres`、`audit-ingester`、`audit-grafana`。默认 PostgreSQL 宿主端口 45432、库 time_audit，Grafana 宿主端口 43000；数据目录与版本由该文件维护，不在说明中另存机器快照。数据库口令从 `TIMEAUDIT_DB_PASSWORD` 注入，不写 Git、日志或命令行；宿主端口可用 `TIMEAUDIT_DB_HOST_PORT` 配置。
 
-PostgreSQL 会话时区保持 `Asia/Shanghai`，否则按本地日界计算的功耗看板会偏移。面板与 provisioning 必须使用同一已登记数据源 UID，恢复不引入已退役数据源。性能参数、共享内存和固定镜像版本以 compose 为准，恢复步骤见 [快速部署](快速部署.md)。
+看门狗按 UTC 算心跳、启动宽限和用电更新间隔，等待进程退出和传感器启动用单调计时。Grafana 本机看板和 PostgreSQL 会话时区保持 `Asia/Shanghai`，否则按本地日界计算的功耗看板会偏移。面板与 provisioning 必须使用同一已登记数据源 UID，恢复不引入已退役数据源。性能参数、共享内存和固定镜像版本以 compose 为准，恢复步骤见 [快速部署](快速部署.md)。
 
 跨项目读取入口见 [个人活动接口](PERSONAL_ACTIVITY_READER.md)和[诊断摘要](TIMEAUDIT_DIAGNOSTIC_SUMMARY_CONTRACT.md)；诊断操作见 [DIAGNOSTICS_OPERATIONS.md](DIAGNOSTICS_OPERATIONS.md)。

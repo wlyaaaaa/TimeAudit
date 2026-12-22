@@ -1540,7 +1540,7 @@
     "fiscalYearStartMonth": 0,
     "from": "now-1h",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "🔌 功耗与电费诊断舱",
@@ -1716,5 +1716,5 @@
       }
     }
   ],
-  "version": 25
+  "version": 26
 }

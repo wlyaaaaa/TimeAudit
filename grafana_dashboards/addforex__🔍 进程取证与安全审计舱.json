@@ -2353,11 +2353,11 @@
     "fiscalYearStartMonth": 0,
     "from": "now-6h",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "🔍 进程取证与安全审计舱",
   "uid": "addforex",
   "variables": [],
-  "version": 24
+  "version": 25
 }

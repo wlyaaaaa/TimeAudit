@@ -1628,11 +1628,11 @@
     "fiscalYearStartMonth": 0,
     "from": "now-30m",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "🚀 前台交互与流畅度诊断舱",
   "uid": "addmc8x",
   "variables": [],
-  "version": 66
+  "version": 67
 }

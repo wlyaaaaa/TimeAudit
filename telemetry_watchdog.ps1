@@ -76,7 +76,7 @@ function Find-MainProc {
 function Test-HeartbeatFresh($path, $maxAgeSeconds) {
     $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
     if (-not $item) { return $false }
-    $ageSeconds = ((Get-Date).ToUniversalTime() - $item.LastWriteTimeUtc).TotalSeconds
+    $ageSeconds = ([datetime]::UtcNow - $item.LastWriteTimeUtc).TotalSeconds
     return ($ageSeconds -le $maxAgeSeconds)
 }
 
@@ -94,7 +94,7 @@ function Test-LocalCaptureDuringWriteFailure($process, $since) {
     if ((Get-Content -LiteralPath $failure.FullName -Raw | ConvertFrom-Json).state -ne 'error') { return $false }
 
     # PendingTelemetry names carry UTC sample time. Read only the kind, never the rows.
-    $now = (Get-Date).ToUniversalTime()
+    $now = [datetime]::UtcNow
     $hardware = $activity = $false
     $prefix = [byte[]]::new(11)
     foreach ($minute in $now, $now.AddMinutes(-1)) {
@@ -122,7 +122,7 @@ function Test-AutoStartWithinGrace {
     if (-not $task -or $task.State -ne 'Running') { return $false }
     $info = Get-ScheduledTaskInfo -TaskName 'TimeAudit_AutoStart' -ErrorAction SilentlyContinue
     if (-not $info) { return $false }
-    $ageSeconds = ((Get-Date) - $info.LastRunTime).TotalSeconds
+    $ageSeconds = ([datetime]::UtcNow - $info.LastRunTime.ToUniversalTime()).TotalSeconds
     return ($ageSeconds -ge 0 -and $ageSeconds -le $autoStartMaxGraceSeconds)
 }
 
@@ -163,7 +163,7 @@ function Test-DatabaseQuery {
 function Test-MainWithinStartupGrace($process) {
     if (-not $process -or -not $process.CreationDate) { return $false }
     try {
-        $ageSeconds = ((Get-Date) - ([datetime]$process.CreationDate)).TotalSeconds
+        $ageSeconds = ([datetime]::UtcNow - ([datetime]$process.CreationDate).ToUniversalTime()).TotalSeconds
         return ($ageSeconds -ge 0 -and $ageSeconds -le $mainStartupHeartbeatGraceSeconds)
     } catch {
         return $false
@@ -499,9 +499,9 @@ function Get-LhmLiveProjectProcesses {
 }
 
 function Wait-LhmEndpoint($timeoutSeconds) {
-    $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+    $waitTimer = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-LhmEndpoint)) {
-        $remainingMs = ($deadline - (Get-Date)).TotalMilliseconds
+        $remainingMs = 1000.0 * $timeoutSeconds - $waitTimer.Elapsed.TotalMilliseconds
         if ($remainingMs -le 0) { return $false }
         Start-Sleep -Milliseconds ([Math]::Min(1000.0, [Math]::Ceiling($remainingMs)))
     }
@@ -524,13 +524,13 @@ function Restart-Lhm($reason) {
     if ($task) {
         # Stopping the process and retiring its Windows task instance are asynchronous.
         # A start requested while the old instance is still running is ignored.
-        $retireBy = (Get-Date).AddSeconds(30)
+        $retireTimer = [Diagnostics.Stopwatch]::StartNew()
         while ($task -and $task.State -in 'Running','Queued') {
             if (Test-LhmEndpoint) {
                 Log "RECOVERY OK - LibreHardwareMonitor endpoint fresh without another start"
                 return
             }
-            if ((Get-Date) -ge $retireBy) {
+            if ($retireTimer.Elapsed.TotalSeconds -ge 30) {
                 Log "RECOVERY FAILED - LibreHardwareMonitor previous task instance did not release"
                 return
             }
@@ -562,7 +562,7 @@ function Stop-MainForRestart($reason) {
     # serialized watchdog may replace a stale exact-script process.  This
     # prevents an orphaned watchdog child from making a newly launched
     # collector kill a healthy peer during startup.
-    $deadline = (Get-Date).AddSeconds(8)
+    $stopTimer = [Diagnostics.Stopwatch]::StartNew()
     do {
         $mainProc = Find-MainProc
         if (-not $mainProc) { return $true }
@@ -575,7 +575,7 @@ function Stop-MainForRestart($reason) {
             return $false
         }
         Start-Sleep -Milliseconds 250
-    } while ((Get-Date) -lt $deadline)
+    } while ($stopTimer.Elapsed.TotalSeconds -lt 8)
 
     $remaining = Find-MainProc
     if ($remaining) {
@@ -618,7 +618,7 @@ if (-not $mainProc) {
         Log ("main.py heartbeat stale but live process is within its {0}s startup grace - defer" -f $mainStartupHeartbeatGraceSeconds)
     } else {
         Log ("main.py heartbeat stale - waiting {0}s for startup/resume recovery" -f $heartbeatGraceSeconds)
-        $graceStarted = (Get-Date).ToUniversalTime()
+        $graceStarted = [datetime]::UtcNow
         Start-Sleep -Seconds $heartbeatGraceSeconds
         $mainProc = Find-MainProc
         if (-not $mainProc) {
@@ -807,7 +807,7 @@ $powerReceipt = 'E:\Projects\Tools\TimeAudit\log\power-today.json'
 $powerSql = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; WITH raw AS (SELECT timestamp, (cpu_package_power + gpu_board_power) AS w, COALESCE(EXTRACT(EPOCH FROM (timestamp - LAG(timestamp) OVER (ORDER BY timestamp))), 3.0) AS dt FROM public.fact_system_hardware WHERE timestamp >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') - interval '1 day') AT TIME ZONE 'Asia/Shanghai' AND timestamp <= now()) SELECT (timestamp AT TIME ZONE 'Asia/Shanghai')::date, ROUND(SUM(CASE WHEN dt < 60 THEN w * dt / 3600000.0 ELSE 0 END)::numeric, 3), ROUND(MAX(w)::numeric, 0), COUNT(*) FROM raw GROUP BY 1 ORDER BY 1"
 function Write-PowerToday {
     $existing = Get-Item -LiteralPath $powerReceipt -ErrorAction SilentlyContinue
-    if ($existing -and ((Get-Date) - $existing.LastWriteTime).TotalSeconds -lt 600) { return }
+    if ($existing -and ([datetime]::UtcNow - $existing.LastWriteTimeUtc).TotalSeconds -lt 600) { return }
     $result = Invoke-DockerBounded ('exec audit-postgres psql -U leyang -d time_audit -At -F "|" -v ON_ERROR_STOP=1 -c "' + $powerSql + '"') 15
     if (-not $result.Success) { return }
     $days = @(foreach ($line in ($result.Output -split "`r?`n")) {

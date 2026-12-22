@@ -422,7 +422,7 @@ def _backup_grafana_db(keep, candidates):
     if not os.path.exists(GRAFANA_DB):
         raise FileNotFoundError("required_grafana_database_missing")
     os.makedirs(DB_BACKUP_DIR, exist_ok=True)
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y%m%d_%H%M%S_%f")
     dst = os.path.join(DB_BACKUP_DIR, f"grafana_{ts}.db")
     candidate = dst + ".partial"
     candidates.append((candidate, "grafana.db"))
@@ -444,7 +444,7 @@ def _backup_grafana_db(keep, candidates):
     os.replace(candidate, dst)
     size_mb = round(os.path.getsize(dst) / (1024 * 1024), 2)
     log(f"已复制 grafana.db → {os.path.basename(dst)} ({size_mb} MB)")
-    backups = sorted(glob.glob(os.path.join(DB_BACKUP_DIR, "grafana_*.db")))
+    backups = sorted(glob.glob(os.path.join(DB_BACKUP_DIR, "grafana_*.db")), key=os.path.getctime)
     for old in backups[:-keep] if keep > 0 else []:
         os.remove(old)
         log(f"清理过期二进制备份: {os.path.basename(old)}")

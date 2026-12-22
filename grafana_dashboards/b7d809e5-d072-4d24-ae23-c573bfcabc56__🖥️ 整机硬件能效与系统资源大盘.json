@@ -3907,7 +3907,7 @@
     "fiscalYearStartMonth": 0,
     "from": "now-1h",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "🖥️ 整机硬件能效与系统资源大盘",
@@ -4009,5 +4009,5 @@
       }
     }
   ],
-  "version": 44
+  "version": 45
 }

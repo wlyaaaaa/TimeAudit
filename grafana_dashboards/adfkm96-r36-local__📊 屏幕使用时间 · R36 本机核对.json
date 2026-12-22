@@ -1815,11 +1815,11 @@
     "fiscalYearStartMonth": 0,
     "from": "now-24h",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "📊 屏幕使用时间 · 本机核对版",
   "uid": "adfkm96-r36-local",
   "variables": [],
-  "version": 2
+  "version": 3
 }

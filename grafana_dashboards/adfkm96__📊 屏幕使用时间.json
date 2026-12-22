@@ -1815,11 +1815,11 @@
     "fiscalYearStartMonth": 0,
     "from": "now-24h",
     "hideTimepicker": false,
-    "timezone": "browser",
+    "timezone": "Asia/Shanghai",
     "to": "now"
   },
   "title": "📊 屏幕使用时间",
   "uid": "adfkm96",
   "variables": [],
-  "version": 73
+  "version": 74
 }
