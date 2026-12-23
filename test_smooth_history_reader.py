@@ -1,5 +1,6 @@
 import datetime as dt
 import json
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -10,6 +11,98 @@ import smooth_history_reader as reader
 
 
 class SmoothHistoryTest(unittest.TestCase):
+    def test_frame_spacing_density_and_switch(self):
+        def curve(times, spans):
+            gaps = []
+            rows = {t: [t, 0 if t == 0 else 60, None, None, None, None] for t in times}
+            points = reader.frame_series(rows, spans, gaps)
+            self.assertEqual([p for p in points if p[1] is not None], list(rows.values()))
+            return [p[0] for p in points if p[1] is None], gaps
+        self.assertEqual(curve([0, 1.6, 4.1], [(0, 5)]), ([], []))
+        self.assertEqual(curve([0, 2.500001], [(0, 3)]), ([1], []))
+        self.assertEqual(curve([0, 1.8], [(0, 1), (1.5, 2)]), ([1], []))
+        self.assertEqual(curve([0, 1, 2], [(0, 1), (1.5, 2)]), ([1.5], []))
+        self.assertIn("0 个", curve([], [(0, 60)])[1][0][1])
+        times = [t for t in range(60) if t not in (5, 15, 25, 35, 45)]
+        self.assertEqual(curve(times, [(0, 60)]), ([], []))
+        times.remove(55)
+        breaks, notes = curve(times, [(0, 60)])
+        self.assertEqual(len(breaks), 1)
+        self.assertIn("54", notes[0][1])
+        self.assertEqual(curve(times, [(0, 59.9)]), ([], []))
+
+    def test_live_switch_does_not_reuse_batch_or_call_pending_game_desktop(self):
+        now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
+        early = now - dt.timedelta(seconds=3)
+        focus = dict(pid=7, name="game.exe", path=r"C:\Games\game.exe",
+                     at=(now-dt.timedelta(seconds=1)).isoformat())
+        health = dict(focus_pid=7, focus_active=True, focus_process="game.exe")
+        source = dict(pid=7, exe="game.exe", foreground_match=True)
+        def read(**data):
+            return games.read_live_game_status(now, shared=(now.timestamp(), dict(focus=focus, **data)))
+        def classify(path, parent=None, displayed=False):
+            return ("game", "Game") if displayed else ("non_game", None)
+        with patch.object(games, "read_focus", return_value=(health, now, early)), patch.object(games, "classify", classify):
+            startup = read(fps_capture_detail="startup_counters", fps_capture_status="source_unavailable")
+            self.assertEqual((startup["foreground"]["classification"], startup["fps_reason"]), ("unknown", "starting"))
+            with patch.object(games, "read_focus", return_value=({}, None, None)):
+                self.assertEqual(read(fps_capture_detail="startup_counters")["fps_reason"], "starting")
+            for extra in (dict(fps_identity_pending=True), dict(game_frame_reject_reason="foreground_changed"),
+                          dict(game_frame_histogram=dict(start=early.isoformat(), end=now.isoformat()))):
+                result = read(frame_source=source, game_displayed_fps=78, **extra)
+                self.assertEqual((result["frame"], result["game_fps"], result["fps_reason"]), (None, None, "identity_pending"))
+                self.assertEqual(result["foreground"]["classification"], "unknown")
+            for reason in ("rtss_baseline", "presentmon_baseline", "waiting_frames"):
+                row = read(frame_source=source, game_displayed_fps=None, game_frame_reject_reason=reason)
+                self.assertEqual((row["history"]["played"], row["game_fps"], row["fps_reason"]), (True, None, reason))
+            self.assertEqual(read(frame_source=source, game_displayed_fps=0)["game_fps"], 0)
+
+    def test_bands_in_disposable_offline_postgres(self):
+        # Only the local image, no network, volumes or connection to the installed database.
+        sql = """WITH b AS (SELECT to_timestamp(300) AS e), readings AS (
+          SELECT to_timestamp(t) AS at,'game.exe' AS name,pid,60::float8 AS fps,
+                 60::bigint AS frame_count,1::float8 AS duration,'displayed' AS basis
+          FROM (SELECT t,7 AS pid FROM generate_series(0,119) t
+                WHERE t NOT IN (5,15,25,35,45,65,75,85,95,105,115)
+                UNION ALL VALUES (120,8),(122.5,8),(125.000001,8)) x(t,pid)
+        """ + reader.SQL[reader.SQL.index("), frames AS ("):reader.SQL.index(", durations AS (")] + """
+        SELECT json_agg(json_build_array(pid,sample_count,sparse) ORDER BY s) FROM bands;"""
+        sql += """
+        CREATE TABLE fact_system_hardware(timestamp timestamptz, fps_capture_detail text, measurement_quality jsonb);
+        INSERT INTO fact_system_hardware VALUES
+          (to_timestamp(0),'startup_counters','{}'),
+          (to_timestamp(1),NULL,'{"fps_identity_pending":true}'),
+          (to_timestamp(2),NULL,'{"game_frame_reject_reason":"foreground_changed"}'),
+          (to_timestamp(3),NULL,'{"game_displayed_fps":null,"frame_source":{"pid":7,"exe":"game.exe","foreground_match":true}}');
+        """ + games.FOCUS_PROBE.format(spans=json.dumps([dict(seq=9, os_pid=7, name="game.exe",
+            s="1970-01-01T00:00:00Z", e="1970-01-01T00:00:04Z")])).replace(
+            ":'after_utc'", "to_timestamp(0)").replace(":'until_utc'", "to_timestamp(4)")
+        sql += """
+        ALTER TABLE fact_system_hardware ADD COLUMN collector_instance_id text DEFAULT 'collector',
+            ADD COLUMN fps_capture_status text DEFAULT 'source_unavailable';
+        INSERT INTO fact_system_hardware(timestamp,fps_capture_detail,measurement_quality)
+            VALUES (to_timestamp(4),'startup_counters','{}');
+        CREATE TABLE fact_process_context(timestamp timestamptz,end_timestamp timestamptz,
+            os_pid int,process_key int,is_foreground int);
+        CREATE TABLE dim_process_registry(process_key int,process_name text,executable_path text,parent_process text);
+        """
+        for end in (0, 4):
+            sql += games.CURRENT_SQL.replace(games.FRAME_RATE_SQL, "NULL").replace(
+                ":'after_utc'", "to_timestamp(-10)").replace(":'until_utc'", f"to_timestamp({end})")
+        run = subprocess.run(["docker","run","--rm","--pull=never","--network=none","--user=postgres","-i",
+                              "postgres:15-alpine","sh","-ec", """
+            d=$(mktemp -d)
+            initdb -A trust --no-locale -D "$d" >/dev/null
+            pg_ctl -D "$d" -o "-k /tmp -h ''" -l /tmp/log start >/dev/null
+            psql -h /tmp -XAtq -v ON_ERROR_STOP=1
+        """], input=sql, text=True, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        bands, hits, initial, later = map(json.loads, run.stdout.splitlines())
+        self.assertTrue(initial["frame"]["startup"])
+        self.assertFalse(later["frame"]["startup"])
+        self.assertEqual(bands, [[7,55,False],[7,54,True],[8,2,False],[8,1,False]])
+        self.assertEqual(hits, [9])
+
     def test_game_focus_survives_idle_but_not_lock_or_background(self):
         now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
         at = [(now + dt.timedelta(seconds=i)).isoformat() for i in range(7)]
@@ -50,7 +143,7 @@ class SmoothHistoryTest(unittest.TestCase):
                    game_batches=[[0,t,t+1,70,"rtss",None],[0,t+1,t+2.5,0,"rtss",None],
                                  [0,t+2.5,t+6,125,"presentmon",[[t+2.9,68000],[last_spike.timestamp(),125000]]]],
                    hung=[[t,1,3,"first.exe"],[t,2,4,"second.exe"],[t+3,1,3,"first.exe"]],
-                   sampled=None, bands=[[t,t+6,None,60.0]], apps=None, last_frame=start.isoformat(), recorded=None)
+                   sampled=None, bands=[[t,t+6,None,60.0,"displayed",8,6,False]], apps=None, last_frame=start.isoformat(), recorded=None)
         with (patch.object(games,"query",side_effect=[usage+focus, []]),
               patch.object(games,"classify",return_value=("game","Game")),
               patch.object(games,"read_archive_game_sessions",return_value=[]),
@@ -66,6 +159,8 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertEqual(result["summary"]["program_hangs"],2)
         self.assertFalse(result["summary"]["hang_complete"])
         self.assertIsNone(result["fps"]["sources"][0]["process_name"])
+        source = result["fps"]["sources"][0]
+        self.assertEqual((source["pid"],source["sample_count"],source["coverage_gap"]), (8,6,False))
         history = result["game_history"]
         self.assertEqual((history["game_name"],history["seconds"]), ("Game",6))
         latest, previous = history["latest_session"], history["previous_session"]

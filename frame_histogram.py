@@ -3,6 +3,9 @@ from collections import Counter, deque
 from datetime import timedelta
 import math
 
+# Spacing between observations, separate from the duration of a counter batch.
+FRAME_GAP_SECONDS = 2.5
+
 
 def histogram(start, end, source, seconds, count, bins, timing_error=None):
     batch = dict(start=start.isoformat(), end=end.isoformat(), source=source,

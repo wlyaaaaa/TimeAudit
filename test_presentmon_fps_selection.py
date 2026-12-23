@@ -11,6 +11,23 @@ import hardware_worker
 
 
 class PresentMonFpsSelectionTest(unittest.TestCase):
+    def test_overlay_keeps_identity_through_jitter_but_never_replays_fps(self):
+        import game_overlay
+        worker = self.make_worker()
+        worker._overlay_probe = (100, 77, "game.exe")
+        worker._overlay_sample = None
+        worker._overlay_ready = mock.Mock()
+        worker.stop_event = mock.Mock()
+        worker.stop_event.is_set.side_effect = [False, False, False, True]
+        worker._read_foreground_pid = lambda: 77
+        with (mock.patch.object(game_overlay.mmap, "mmap"), mock.patch.object(game_overlay, "publish"),
+              mock.patch.object(game_overlay, "GameOverlayWindow") as window,
+              mock.patch.object(game_overlay, "is_game", return_value=True),
+              mock.patch.object(game_overlay.time, "monotonic", side_effect=[100, 102.5, 102.501])):
+            game_overlay.run(worker)
+        self.assertEqual(window.return_value.update.call_args_list, [mock.call(77, None)] * 2)
+        window.return_value.close.assert_called_once()
+
     def make_worker(self):
         worker = hardware_worker.HardwareTelemetryWorker.__new__(
             hardware_worker.HardwareTelemetryWorker
@@ -42,6 +59,26 @@ class PresentMonFpsSelectionTest(unittest.TestCase):
             self.assertIsNone(worker._game_frame_histogram(source, None, True))
             worker._record_presentmon_sample(["game.exe", "42", "B", "10090", "10"], header, ft_idx=4)
             self.assertIsNone(worker._game_frame_histogram(source, None, True))
+
+    def test_expired_process_windows_do_not_accumulate_or_cross_switches(self):
+        worker = self.make_worker()
+        header = {"application": 0, "processid": 1, "msbetweenpresents": 2}
+        for pid in range(1, 1001):
+            self.assertTrue(worker._record_presentmon_sample(["game.exe", str(pid), "10"],
+                            header, ft_idx=2, observed_monotonic=pid))
+        self.assertEqual(set(worker.app_windows), set(worker.app_last_update))
+        self.assertLessEqual(len(worker.app_windows), 10)
+        self.assertEqual(worker._select_presentmon_window("game.exe", 1000, 1000), [10])
+        worker._game_rates = hardware_worker.GameRates()
+        worker._game_segment = worker._overlay_observation = ((1000, "game"), True)
+        worker.active_foreground_app = "game.exe"
+        worker.active_foreground_pid = 999
+        quality = {}
+        self.assertFalse(worker._foreground_game(quality, 1000))
+        self.assertTrue(quality["fps_identity_pending"])
+        worker.active_foreground_pid = 1000
+        self.assertTrue(worker._foreground_game({}, 1001))
+        self.assertIsNone(worker._select_presentmon_window("game.exe", 1000, 1001))
 
     def test_samples_are_owned_by_exact_pid_and_application(self):
         worker = self.make_worker()

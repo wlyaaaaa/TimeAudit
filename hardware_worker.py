@@ -152,6 +152,7 @@ class HardwareTelemetryWorker:
     PRESENTMON_FRAME_TIME_MIN_MS = 0.1
     PRESENTMON_FRAME_TIME_MAX_MS = 2000.0
     PRESENTMON_FRAME_FRESH_SECONDS = 5.0
+    _next_window_cleanup = 0.0
     PRESENTMON_STARTING_GRACE_SEC = 10.0
     PRESENTMON_SESSION_CLEANUP_TIMEOUT_SEC = 3.0
     RTSS_SHARED_MEMORY_NAME = "RTSSSharedMemoryV2"
@@ -967,6 +968,12 @@ class HardwareTelemetryWorker:
                         frames.add(parts[chain_idx], at, frame_time)
                 if not self._valid_presentmon_frame_time(frame_time):
                     return False
+                if timestamp >= self._next_window_cleanup:
+                    self._next_window_cleanup = timestamp + self.PRESENTMON_FRAME_FRESH_SECONDS
+                    cutoff = timestamp - self.PRESENTMON_FRAME_FRESH_SECONDS
+                    for stale in [k for k, seen in self.app_last_update.items() if seen < cutoff]:
+                        del self.app_last_update[stale]
+                        self.app_windows.pop(stale, None)
                 window = self.app_windows[key]
                 previous = self.app_last_update.get(key)
                 if (
@@ -1251,6 +1258,8 @@ class HardwareTelemetryWorker:
                     self._mark_presentmon_started()
                     with self.lock:
                         self._presentmon_frames = None
+                        self.app_windows.clear()
+                        self.app_last_update.clear()
                 except Exception as e:
                     if not launch_handed_off:
                         self._finish_presentmon_claim()
@@ -1864,13 +1873,16 @@ class HardwareTelemetryWorker:
         pid, app = self.active_foreground_pid, self.active_foreground_app
         self._overlay_probe = (now, pid, app)
         if not pid or not app:
+            self._game_segment = None
             return False
         key = pid, self._normalize_presentmon_application(app)
         observation = self._overlay_observation
         if not observation or observation[0] != key:
+            self._game_segment = None
             quality["fps_identity_pending"] = True
             return False
         if not observation[1]:
+            self._game_segment = None
             return False
         # A brief switch away and back can leave the same PID at consecutive hardware ticks.
         if self._game_segment is not observation:
@@ -1879,6 +1891,8 @@ class HardwareTelemetryWorker:
             self._game_rates.samples.clear()
             with self.lock:
                 self._presentmon_frames = None
+                self.app_windows.pop(key, None)
+                self.app_last_update.pop(key, None)
         return True
 
     def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):

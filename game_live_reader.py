@@ -39,7 +39,14 @@ SELECT json_build_object('focus', (SELECT row_to_json(f) FROM (
            h.measurement_quality->'game_frame_histogram'->>'start' AS start,
            {frame_rate} AS fps, h.measurement_quality->'frame_source' AS source,
            h.measurement_quality ? 'fps_identity_pending' AS pending,
-           h.measurement_quality->>'game_frame_reject_reason' AS reject, h.fps_capture_status AS status,
+           h.measurement_quality->>'game_frame_reject_reason' AS reject,
+           -- The ten-minute startup sampler also fills isolated later hardware gaps.
+           CASE WHEN h.fps_capture_detail='startup_counters' THEN NOT EXISTS (
+             SELECT 1 FROM public.fact_system_hardware prev
+             WHERE prev.timestamp>=b.s-interval '10 minutes' AND prev.timestamp<h.timestamp
+               AND prev.collector_instance_id=h.collector_instance_id
+               AND prev.fps_capture_detail IS DISTINCT FROM 'startup_counters'
+           ) ELSE false END AS startup, h.fps_capture_status AS status,
            h.measurement_quality ? 'game_displayed_fps' AS displayed
     FROM public.fact_system_hardware h, b WHERE h.timestamp >= b.s AND h.timestamp <= b.e
     ORDER BY h.timestamp DESC LIMIT 1) f));
@@ -51,6 +58,8 @@ DISPLAY_PROBE = """(SELECT h.measurement_quality ? 'game_displayed_fps'
       AND lower(h.measurement_quality->'frame_source'->>'exe')={name} {pid}
     FROM public.fact_system_hardware h WHERE h.timestamp>={span}.s AND h.timestamp<{span}.e {bounds}
       AND NOT coalesce(h.measurement_quality ? 'fps_identity_pending',false)
+      AND h.fps_capture_detail IS DISTINCT FROM 'startup_counters'
+      AND h.measurement_quality->>'game_frame_reject_reason' IS DISTINCT FROM 'foreground_changed'
     ORDER BY h.timestamp LIMIT 1)"""
 
 HISTORY_SQL = """
@@ -165,7 +174,7 @@ def _probe_focus(probes, after, until, deadline, parts, revisions):
         if parts is not None:
             start = int(parse_utc(probe['s']).timestamp()) // 60
             last = parse_utc(probe['e']) - dt.timedelta(microseconds=1)
-            versions = tuple(revisions.get(str(m)) for m in range(start, int(last.timestamp())//60+1))
+            versions = ("focus-v2",) + tuple(revisions.get(str(m)) for m in range(start, int(last.timestamp())//60+1))
             key = (probe['s'], probe['e'], probe['name'], probe['os_pid'], versions)
             keys[probe['seq']] = key
             if key in saved:
@@ -423,7 +432,8 @@ def shared_current(stamp, evidence):
     observed = batch.get("end") or format_utc(dt.datetime.fromtimestamp(stamp, dt.timezone.utc))
     return dict(focus=evidence.get("focus"), frame=dict(at=observed, start=batch.get("start"),
         source=evidence.get("frame_source"), displayed=displayed, fps=None if pending else fps,
-        pending=pending, status=status, reject=evidence.get("game_frame_reject_reason")))
+        pending=pending, status=status, startup=evidence.get("fps_capture_detail") == "startup_counters",
+        reject=evidence.get("game_frame_reject_reason")))
 
 
 def read_game_status(until=None, *, timeout=5, include_history=True, shared=None):
@@ -442,7 +452,7 @@ def read_game_status(until=None, *, timeout=5, include_history=True, shared=None
         except ActivityQueryError:
             current = {}
     observation = current.get("frame") or {}
-    waiting = bool(observation.get("pending"))
+    waiting = bool(observation.get("pending")) or observation.get("reject") == "foreground_changed"
     if sampled:
         focus = current.get("focus") or {}
         pid = health.get("focus_pid")
@@ -464,14 +474,15 @@ def read_game_status(until=None, *, timeout=5, include_history=True, shared=None
     if (source := observation.get("source")) and source.get("exe") and type(source.get("pid")) is int:
         displayed = observation.get("displayed") is True
         process = PureWindowsPath(source["exe"]).name
-        same_game = (displayed and foreground and matches and same_name and not locked_or_off
+        same_game = (displayed and not waiting and foreground and matches and same_name and not locked_or_off
                      and source.get("foreground_match") is True and source["pid"] == pid
                      and process.casefold() == foreground["process_name"].casefold()
                      and observed >= max(since, parse_utc(focus["at"]))
-                     and (not observation.get("start") or parse_utc(observation["start"]) >= since))
+                     and (not observation.get("start") or
+                          parse_utc(observation["start"]) >= max(since, parse_utc(focus["at"]))))
         if displayed and not same_game:
             waiting = True
-        elif until - FRESH < observed <= until:
+        elif not waiting and until - FRESH < observed <= until:
             frame = dict(at=observation["at"], fps=observation["fps"], process_name=process,
                          fps_basis="displayed" if displayed else "mixed_estimate")
         if same_game and frame:
@@ -481,6 +492,12 @@ def read_game_status(until=None, *, timeout=5, include_history=True, shared=None
                     foreground.update(classification=kind,game_name=title,active=True)
             if foreground["classification"] == "game" and foreground["active"] is True:
                 game_fps = frame["fps"]
+    # An unlisted game may need the overlay verdict. A switch or startup sample
+    # cannot settle that question, even when the executable path is known.
+    if (foreground and not locked_or_off and foreground["classification"] == "non_game"
+            and (waiting or observation.get("startup"))
+            and classify(focus.get("path"), focus.get("parent_process"), displayed=True)[0] == "game"):
+        foreground.update(classification="unknown", game_name=None)
     history = {"at": None, "played": None, "complete": False}
     if include_history:
         try:
@@ -490,7 +507,10 @@ def read_game_status(until=None, *, timeout=5, include_history=True, shared=None
     if foreground and foreground["active"] is True and foreground["classification"] == "game":
         history = dict(history, played=True)
     reason = observation.get("reject") or observation.get("status")
-    if not foreground:
+    if observation.get("startup") and until - FRESH < observed <= until and not (
+            foreground and (locked_or_off or foreground["classification"] == "non_game")):
+        reason = "starting"
+    elif not foreground:
         reason = "stale" if health.get("focus_stale") else "focus_unavailable"
     elif locked_or_off or foreground["classification"] == "non_game":
         reason = "non_game"

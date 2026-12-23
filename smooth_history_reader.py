@@ -1,6 +1,6 @@
 """Local observations for the smoothness page, with their original attribution."""
 import datetime as dt
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from hashlib import blake2s
 import json
@@ -9,12 +9,14 @@ from pathlib import Path, PureWindowsPath
 import time
 
 if __package__:
+    from .frame_histogram import FRAME_GAP_SECONDS
     from .game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
                                    read_game_evidence, summarize_game_history)
     from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
     from .runtime_health import HEARTBEAT_FILE
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
+    from frame_histogram import FRAME_GAP_SECONDS
     from game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
                                    read_game_evidence, summarize_game_history)
     from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
@@ -24,6 +26,7 @@ else:
 CST = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.timedelta(days=1)
 HARDWARE_STEP, GAME_WINDOW, HANG_STEP, HANG_THRESHOLD = 1, 3, 3, 5
+MIN_FRAME_SAMPLES = 55
 MICRO, SEVERE = 50, 100
 GAME_EDGE_SECONDS = 2  # AHK confirms foreground every 2s, hardware samples every 1s.
 RECORDING_TAIL_SECONDS = 42  # AHK seals at 30s, checks every 2s, and the ingester polls every 10s.
@@ -197,23 +200,35 @@ SELECT to_regclass('public.fact_window_hang_probe') IS NOT NULL AS ta_has_hang_p
 SQL = GAME_HISTOGRAMS + """
 , readings AS MATERIALIZED (
   SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
-         h.rate AS fps,h.duration,{basis} AS basis, h.measurement_quality->'frame_source'->>'pid' AS pid, ({valid}) AS valid_frame,
+         h.rate AS fps,h.duration,{basis} AS basis, (h.measurement_quality->'frame_source'->>'pid')::bigint AS pid, ({valid}) AS valid_frame,
          h.frame_count,(h.batch->>'stutter_count')::bigint AS stutter_count
   FROM b CROSS JOIN LATERAL public.frame_readings(b.e-interval '1 day',b.e-interval '1 microsecond') h
 ), frames AS (
   SELECT * FROM readings WHERE fps IS NOT NULL
 ), edges AS (
   SELECT *, name IS DISTINCT FROM lag(name) OVER w OR pid IS DISTINCT FROM lag(pid) OVER w
-      OR at - lag(at) OVER w > interval '1.5 seconds' AS changed
+      OR at - lag(at) OVER w > interval '{frame_gap} seconds' AS changed
   FROM frames WINDOW w AS (ORDER BY at)
 ), numbered AS (
   SELECT *, count(*) FILTER (WHERE changed) OVER (ORDER BY at) AS segment FROM edges
+), slotted AS (
+  SELECT *,date_bin('60 seconds',at,min(at) OVER w) AS slot,
+         least(max(at) OVER w + interval '{hardware_step} seconds',(SELECT e FROM b)) AS stop
+  FROM numbered WINDOW w AS (PARTITION BY segment)
+), minutes AS (
+  SELECT segment,name,pid,slot,min(at) AS s,max(at) AS last_at,
+         count(*) AS n,sum(frame_count) AS total,sum(duration) AS elapsed,sum(fps) AS estimated,
+         min(basis) AS first_basis,max(basis) AS last_basis,
+         slot+interval '60 seconds'<=max(stop) AND count(*)<{min_points} AS sparse
+  FROM slotted GROUP BY segment,name,pid,slot
 ), limits AS (
-  SELECT name, min(at) AS s, max(at) + interval '{hardware_step} seconds' AS e, coalesce(sum(frame_count)/sum(duration),avg(fps)) AS fps,
-         CASE WHEN min(basis)=max(basis) THEN min(basis) ELSE 'mixed_estimate' END AS basis
-  FROM numbered GROUP BY segment,name
+  SELECT name,pid,min(s) AS s,max(last_at)+interval '{hardware_step} seconds' AS e,
+         coalesce(sum(total)/sum(elapsed),sum(estimated)/sum(n)) AS fps,sum(n) AS sample_count,sparse,
+         CASE WHEN min(first_basis)=max(last_basis) THEN min(first_basis) ELSE 'mixed_estimate' END AS basis
+  FROM (SELECT *,count(*) FILTER (WHERE sparse) OVER (PARTITION BY segment ORDER BY slot) AS part
+        FROM minutes) m GROUP BY segment,part,sparse,name,pid
 ), bands AS (
-  SELECT name,s,least(e,lead(s) OVER (ORDER BY s),(SELECT e FROM b)) AS e,fps,basis FROM limits
+  SELECT name,s,least(e,lead(s) OVER (ORDER BY s),(SELECT e FROM b)) AS e,fps,basis,pid,sample_count,sparse FROM limits
 ), durations AS (
   SELECT name,sum(extract(epoch FROM e-s)) AS seconds FROM bands WHERE name IS NOT NULL GROUP BY name
 ), app_samples AS (
@@ -290,7 +305,7 @@ SQL = GAME_HISTOGRAMS + """
   ) proof
 )
 SELECT jsonb_build_object(
-  'bands',(SELECT json_agg(json_build_array(extract(epoch FROM s),extract(epoch FROM e),name,fps,basis) ORDER BY s) FROM bands),
+  'bands',(SELECT json_agg(json_build_array(extract(epoch FROM s),extract(epoch FROM e),name,fps,basis,pid,sample_count,sparse) ORDER BY s) FROM bands),
   'last_frame',(SELECT max(at) FROM frames),
   'apps',(SELECT json_agg(apps ORDER BY seconds DESC,process_name) FROM apps),
   {game_fields},
@@ -304,7 +319,8 @@ SELECT jsonb_build_object(
   'recorded',{recorded},'open_foreground',{open_foreground});
 """.replace("{valid}", VALID_FRAME_SQL).replace("{basis}", RATE_BASIS).replace("{hardware_step}",str(HARDWARE_STEP)).replace(
     "{hang_step}", str(HANG_STEP)).replace("{game_fields}", GAME_FIELDS).replace(
-    "{recorded}", RECORDING).replace("{open_foreground}", OPEN_FOREGROUND)
+    "{recorded}", RECORDING).replace("{open_foreground}", OPEN_FOREGROUND).replace(
+    "{frame_gap}", str(FRAME_GAP_SECONDS)).replace("{min_points}", str(MIN_FRAME_SAMPLES))
 
 
 def game_spans(evidence):
@@ -498,20 +514,47 @@ def batch_series(batches, start, end):
                     avg_fps=frames / duration, fps_points=points)
 
 
-def frame_series(readings, spans):
+def frame_series(readings, spans, gaps=None):
     """Use actual observations, with a single break even across a long absence."""
-    if not readings:
-        return []
     gap = [None] * 5
+    ordered = sorted(readings)
+    valid = [at for at in ordered if readings[at][1] is not None]
+    breaks = {}
     for _, end in spans[:-1]:
-        readings[end] = [end, *gap]
+        i = bisect_right(ordered, end)
+        if 0 < i < len(ordered):
+            # A measured batch can end exactly at the switch. Keep that last point.
+            breaks[ordered[i]] = end if ordered[i-1] < end else (end + ordered[i]) / 2
+    for start, end in spans:
+        # A partial minute at either side of a switch has no 55-point requirement.
+        left = bisect_left(valid, start)
+        for i in range(int((end - start) // 60)):
+            a = start + i * 60
+            b = a + 60
+            right = bisect_right(valid, b) if b == end else bisect_left(valid, b)
+            n = right - left
+            if n < MIN_FRAME_SAMPLES:
+                if gaps is not None:
+                    gaps.append([a, f"这一分钟只有 {n} 个有效帧率点，少于 {MIN_FRAME_SAMPLES} 个"])
+                # Real outages already break the line. Mark diffuse losses in
+                # the widest gap without removing a reading.
+                if n >= 2 and valid[left]-a <= FRAME_GAP_SECONDS and b-valid[right-1] <= FRAME_GAP_SECONDS:
+                    j = max(range(left + 1, right), key=lambda k: valid[k] - valid[k-1])
+                    if HARDWARE_STEP < valid[j]-valid[j-1] <= FRAME_GAP_SECONDS:
+                        breaks[valid[j]] = (valid[j-1] + valid[j]) / 2
+            left = right
     points = []
-    for at, point in sorted(readings.items()):
+    for at in ordered:
+        point = readings[at]
         if not points or points[-1][1:] == gap:
             if point[1:] == gap:
                 continue
-        elif at - points[-1][0] > 1.5 * HARDWARE_STEP and point[1:] != gap:
-            points.append([points[-1][0] + HARDWARE_STEP, *gap])
+        elif point[1:] != gap:
+            previous = points[-1][0]
+            if at in breaks and previous < breaks[at]:
+                points.append([breaks[at], *gap])
+            elif at - previous > FRAME_GAP_SECONDS:
+                points.append([previous + HARDWARE_STEP, *gap])
         points.append(point)
     return points
 
@@ -581,9 +624,9 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
         if sources:
             row["fps_basis"] = next(iter(sources)) if len(sources)==1 else "mixed_estimate"
         row["frame_stats_version"] = 2
-        row["fps_gaps"] = sorted(gaps[key])
         row["frame_step_seconds"] = HARDWARE_STEP
-        row["frame_points"] = frame_series(readings[key], row["active_spans"])
+        row["frame_points"] = frame_series(readings[key], row["active_spans"], gaps[key])
+        row["fps_gaps"] = sorted(gaps[key])
         row["low_fps_measured"], row["low_fps_covered_seconds"] = measured_lows.get(key, (None, None))
         if key in lows:
             fps = lows[key]
@@ -881,7 +924,7 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
             indices = [i for i,(s,e,name,*_) in enumerate(games)
                        if name == row['game_name'] and e <= parse_utc(row['end'])]
         identity = [(str(games[i][0]), str(games[i][1]), *games[i][2:], versions[i]) for i in indices]
-        token = blake2s(json.dumps(identity).encode()).hexdigest()
+        token = blake2s(json.dumps([FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, identity]).encode()).hexdigest()
         keep.add(token)
         cached = parts.get(token)
         if cached and cached['row'].get('frame_stats_version') == 2:
@@ -1117,5 +1160,5 @@ def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=No
                         hang_basis="window_probe_receipts_and_activity_samples")),
                 fps=dict(sources_at=data["last_frame"],
                          sources=[dict(start=s,end=e,process_name=PureWindowsPath(name).name if name else None,
-                                       fps=fps,fps_basis=basis[0] if basis else None)
-                                  for s,e,name,fps,*basis in data["bands"] or []],apps=data["apps"] or []))
+                                       fps=fps,fps_basis=basis,pid=pid,sample_count=n,coverage_gap=sparse)
+                                  for s,e,name,fps,basis,pid,n,sparse in data["bands"] or []],apps=data["apps"] or []))

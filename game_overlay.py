@@ -9,6 +9,7 @@ import time
 import psutil
 
 import game_catalog
+from frame_histogram import FRAME_GAP_SECONDS
 from game_overlay_window import GameOverlayWindow
 
 SAMPLE = struct.Struct("<IIdddd")  # existing PID, tick, FPS prefix + UTC endpoint, ten-second rate, low
@@ -70,7 +71,7 @@ def run(worker):
             try:
                 probe = worker._overlay_probe
                 key = None
-                if probe and time.monotonic() - probe[0] < 2 and probe[1] and probe[2]:
+                if probe and time.monotonic() - probe[0] <= FRAME_GAP_SECONDS and probe[1] and probe[2]:
                     pid = worker._read_foreground_pid()
                     if pid == probe[1]:
                         key = pid, worker._normalize_presentmon_application(probe[2])
