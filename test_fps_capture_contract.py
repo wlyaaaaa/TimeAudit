@@ -232,6 +232,42 @@ class FpsCaptureContractTest(unittest.TestCase):
         self.assertIn("TimeAuditPresentMon", command)
         self.assertIn("--terminate_existing_session", command)
 
+    def test_clean_boot_is_idle_and_real_cleanup_errors_remain_visible(self):
+        worker = hardware_worker.HardwareTelemetryWorker.__new__(hardware_worker.HardwareTelemetryWorker)
+        worker._fps_state_lock = threading.Lock()
+        worker._presentmon_path = "PresentMonConsole.exe"
+        worker._presentmon_session_cleanup_done = False
+        worker._presentmon_error = None
+        missing = b"error: no existing sessions found: TimeAuditPresentMon\r\n"
+        with patch.object(hardware_worker.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=7, stderr=b"warning: ignored\r\n" + missing)
+            for _ in range(22):
+                self.assertTrue(worker._cleanup_presentmon_session_once())
+                self.assertIsNone(worker._presentmon_error)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["stderr"], hardware_worker.subprocess.PIPE)
+            for code, message in [(7, b"error: access denied"), (7, missing.replace(b"TimeAudit", b"Other")),
+                                  (1, missing), (7, b"error: unexpected\n" + missing)]:
+                worker._begin_presentmon_active_boundary()
+                run.return_value = SimpleNamespace(returncode=code, stderr=message)
+                with self.assertLogs("PresentMon_Debugger", level="WARNING") as logs:
+                    self.assertFalse(worker._cleanup_presentmon_session_once())
+                    self.assertFalse(worker._cleanup_presentmon_session_once())
+                self.assertEqual(len(logs.output), 1)
+                self.assertEqual(worker._presentmon_error, "presentmon_session_cleanup_failed")
+
+    def test_render_gate_wakes_idle_listener_at_first_busy_sample(self):
+        worker = hardware_worker.HardwareTelemetryWorker.__new__(hardware_worker.HardwareTelemetryWorker)
+        worker._fps_state_lock = threading.Lock()
+        worker._presentmon_process_condition = unittest.mock.MagicMock()
+        worker._gpu_render_source_available = False
+        worker._last_render_ts = 0
+        worker._update_gpu_render_gate("nvml", 18, 100)
+        worker._presentmon_process_condition.notify_all.assert_not_called()
+        worker._update_gpu_render_gate("nvml", 38, 101)
+        worker._update_gpu_render_gate("nvml", 40, 102)
+        worker._presentmon_process_condition.notify_all.assert_called_once()
+
     def test_rtss_entry_parser_returns_fps_and_rejects_stale_samples(self):
         entry = bytearray(12304)
         struct.pack_into("<I", entry, 0, 1234)

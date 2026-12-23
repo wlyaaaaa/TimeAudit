@@ -1,12 +1,32 @@
 # -*- coding: utf-8 -*-
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from activity_worker import ProcessActivityWorker
 
 
 class ActivityCollectionStateLockTest(unittest.TestCase):
+    def test_wddm_skips_unavailable_vram_but_keeps_utilization_and_redetects_after_reset(self):
+        worker = self.make_worker()
+        worker.hardware = SimpleNamespace(gpu_handle=object())
+        worker._driver_model_handle = None
+        with mock.patch("activity_worker.pynvml") as nvml:
+            nvml.NVML_DRIVER_WDDM = 0
+            nvml.nvmlDeviceGetDriverModel.side_effect = [(0, 1), (1, 0)]
+            nvml.nvmlDeviceGetProcessUtilization.return_value = [SimpleNamespace(pid=42, gpuUtil=12)]
+            nvml.nvmlDeviceGetGraphicsRunningProcesses.return_value = [
+                SimpleNamespace(pid=42, usedGpuMemory=2**30)
+            ]
+            for _ in range(2):
+                self.assertEqual(worker._nvml_process_metrics(), ({}, {42: 12}))
+            nvml.nvmlDeviceGetDriverModel.assert_called_once_with(worker.gpu_handle)
+            nvml.nvmlDeviceGetGraphicsRunningProcesses.assert_not_called()
+            worker.hardware.gpu_handle = object()
+            self.assertEqual(worker._nvml_process_metrics(), ({42: 1}, {42: 12}))
+            nvml.nvmlDeviceGetGraphicsRunningProcesses.assert_called_once_with(worker.gpu_handle)
+
     def make_worker(self):
         worker = ProcessActivityWorker.__new__(ProcessActivityWorker)
         worker.collection_state_lock = threading.Lock()

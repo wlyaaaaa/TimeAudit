@@ -538,6 +538,9 @@ class HardwareTelemetryWorker:
                 self._last_render_ts = now
             elif not was_render_active:
                 self._render_gate_started_monotonic = None
+        if not was_render_active and usage > self.RENDER_GPU_THRESHOLD:
+            with self._presentmon_process_condition:
+                self._presentmon_process_condition.notify_all()
 
     def _begin_presentmon_active_boundary(self):
         with self._fps_state_lock:
@@ -577,7 +580,7 @@ class HardwareTelemetryWorker:
                 return self._presentmon_error != "presentmon_session_cleanup_failed"
             self._presentmon_session_cleanup_done = True
 
-        succeeded = False
+        logger = logging.getLogger("PresentMon_Debugger")
         try:
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -586,19 +589,26 @@ class HardwareTelemetryWorker:
                 self._presentmon_terminate_session_command(presentmon_path),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 timeout=self.PRESENTMON_SESSION_CLEANUP_TIMEOUT_SEC,
                 startupinfo=startupinfo,
                 creationflags=subprocess.CREATE_NO_WINDOW,
                 check=False,
             )
-            succeeded = result.returncode == 0
-        except Exception:
-            succeeded = False
-
-        if not succeeded:
-            self._mark_presentmon_error("presentmon_session_cleanup_failed")
-        return succeeded
+            if result.returncode == 0:
+                return True
+            # This bundled console also returns 7 for a clean boot. Match
+            # the specific diagnostic, never treat the exit code alone as OK.
+            detail = result.stderr.decode("utf-8", errors="replace").strip()
+            missing = f"error: no existing sessions found: {self.PRESENTMON_SESSION_NAME}"
+            errors = [line for line in detail.splitlines() if not line.startswith("warning: ")]
+            if result.returncode == 7 and errors == [missing]:
+                return True
+            logger.warning("PresentMon 会话清理失败 (exit=%s): %s", result.returncode, detail)
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("PresentMon 会话清理失败: %s", exc)
+        self._mark_presentmon_error("presentmon_session_cleanup_failed")
+        return False
 
     @staticmethod
     def _rtss_u32(data, offset):
@@ -1206,8 +1216,12 @@ class HardwareTelemetryWorker:
                 # 【门控】非活跃渲染期(桌面/窗口化轻载)不运行 PresentMon：确保其已被杀掉后等待重判。
                 if not self._presentmon_needed():
                     self._stop_owned_presentmon_process()
-                    self._cleanup_presentmon_session_once()
-                    time.sleep(3.0)
+                    if self.presentmon_process is None:
+                        self._cleanup_presentmon_session_once()
+                    with self._presentmon_process_condition:
+                        self._presentmon_process_condition.wait_for(
+                            lambda: self.stop_event.is_set() or self._presentmon_needed(), timeout=3.0
+                        )
                     continue
                 self._begin_presentmon_active_boundary()
                 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2216,6 +2230,7 @@ class HardwareTelemetryWorker:
     def terminate(self):
         with self._presentmon_process_condition:
             self.stop_event.set()
+            self._presentmon_process_condition.notify_all()
         self.dpc_checker.stop()
         if getattr(self, "overlay_thread", None):
             self.overlay_thread.join(timeout=1.0)
@@ -2233,7 +2248,8 @@ class HardwareTelemetryWorker:
             self._stop_owned_presentmon_process(timeout=1.0)
         # A force-killed owner process can leave the named ETW session behind.
         # This helper targets only our session and is idempotent per boundary.
-        self._cleanup_presentmon_session_once()
+        if self.presentmon_process is None:
+            self._cleanup_presentmon_session_once()
         
         if hasattr(self, 'pdh_thread') and self.pdh_thread:
             try:

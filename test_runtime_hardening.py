@@ -197,15 +197,21 @@ def test_watchdog_serializes_recovery_and_replaces_main_explicitly():
     """An orphaned scheduled-task child must not overlap another watchdog run."""
     source = (ROOT / "telemetry_watchdog.ps1").read_text(encoding="utf-8-sig")
 
-    assert "$watchdogMutexName = 'Global\\TimeAuditTelemetryWatchdogMutex'" in source
-    assert "$watchdogMutex.WaitOne(0)" in source
-    assert "function Invoke-TimeAuditWatchdog" in source
+    cycle = source[source.index("function Invoke-TimeAuditWatchdogCycle([string]$watchdogMutexName)"):]
+    assert r"exit (Invoke-TimeAuditWatchdogCycle 'Global\TimeAuditTelemetryWatchdogMutex')" in cycle
+    assert "[System.Threading.Mutex]::new($false, $watchdogMutexName)" in cycle
+    acquire = cycle.index("$watchdogLockAcquired = $watchdogMutex.WaitOne(0)")
+    guard = cycle.index("if ($watchdogLockAcquired) {", acquire)
+    recover = cycle.index("$null = Invoke-TimeAuditWatchdog", guard)
+    assert recover < cycle.index("} else {", guard) < cycle.index("finally {") < cycle.index("$watchdogMutex.ReleaseMutex()")
+    assert source.count("$null = Invoke-TimeAuditWatchdog") == 1
+    assert "function Invoke-TimeAuditWatchdog {" in source
     assert "function Stop-MainForRestart" in source
 
     restart_start = source.index("function Restart-Main")
     restart_end = source.index("# === 2. LibreHardwareMonitor", restart_start)
     restart_main = source[restart_start:restart_end]
-    assert "Stop-MainForRestart $reason" in restart_main
+    assert "if (-not (Stop-MainForRestart $reason)) { return }" in restart_main
     assert restart_main.index("Stop-MainForRestart $reason") < restart_main.index(
         "Restart-ViaTask 'TimeAudit_WatchdogRestart_tmp'"
     )

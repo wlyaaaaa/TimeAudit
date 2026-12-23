@@ -82,7 +82,9 @@ def fetch_system_processes():
         return None
         
     SystemProcessInformation = 5
-    buffer_size = 512 * 1024
+    # This host's process/thread snapshot already exceeds 1 MiB. A short
+    # buffer repeats the kernel walk on both the lifecycle and activity lanes.
+    buffer_size = 2 * 1024 * 1024
     
     while True:
         buffer = ctypes.create_string_buffer(buffer_size)
@@ -230,6 +232,7 @@ class ProcessActivityWorker:
         self.minute_rollup_at = None
         self.first_activity_commit = asyncio.Event()
         self.hardware = hardware
+        self._driver_model_handle = None
         self.gpu_total_vram_gb = 0.0   # NVIDIA 独显整卡显存容量(GB)，每进程专用显存的物理上限
         self.num_cpus = psutil.cpu_count(logical=True) or 1   # 逻辑核数(9950X3D=32)，用于把每进程 CPU 归一化为整机占用%
 
@@ -299,6 +302,37 @@ class ProcessActivityWorker:
         # NVML is process-wide. A second init would keep a lost adapter alive
         # across the hardware sampler's shutdown/reconnect. Borrow under NVML_LOCK.
         return self.hardware.gpu_handle if self.hardware is not None else None
+
+    def _nvml_process_metrics(self):
+        vram, usage = {}, {}
+        with NVML_LOCK:
+            handle = self.gpu_handle
+            if handle is None:
+                return vram, usage
+            # WDDM reports usedGpuMemory=None for every process. Enumerating
+            # them still performs two expensive driver calls under NVML_LOCK.
+            if handle is not self._driver_model_handle:
+                try:
+                    self._wddm = pynvml.nvmlDeviceGetDriverModel(handle)[0] == pynvml.NVML_DRIVER_WDDM
+                    self._driver_model_handle = handle
+                except Exception:
+                    self._driver_model_handle = None
+                    self._wddm = False  # Keep the fallback and retry detection next time.
+            if not self._wddm:
+                try:
+                    for proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(handle):
+                        if proc.usedGpuMemory is not None:
+                            vram[proc.pid] = proc.usedGpuMemory / (1024 ** 3)
+                except Exception:
+                    pass
+            try:
+                for sample in pynvml.nvmlDeviceGetProcessUtilization(handle, 0):
+                    util = getattr(sample, 'gpuUtil', None)
+                    if util is not None and 0 <= util <= 100:
+                        usage[sample.pid] = float(util)
+            except Exception:
+                pass
+        return vram, usage
 
     @staticmethod
     def _pdh_add_counter(pdh, query, path):
@@ -565,27 +599,7 @@ class ProcessActivityWorker:
                 except Exception:
                     pass
 
-            temp_vram_map = {}
-            temp_gpu_util_map = {}
-            with NVML_LOCK:
-                # 【核心修复】：WDDM 模式下 usedGpuMemory 恒为 None，原代码对 None 做除法
-                # 抛出 TypeError 后整轮采集被吞掉，导致显存/GPU 利用率永远为 0。
-                # 此处 NVML 仅作为兜底数据源（TCC/MIG 模式下才有值），并对两个接口分别做异常隔离。
-                if self.gpu_handle is not None:
-                    try:
-                        for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
-                            if nv_proc.usedGpuMemory is not None:
-                                temp_vram_map[nv_proc.pid] = nv_proc.usedGpuMemory / (1024 ** 3)
-                    except Exception:
-                        pass
-                    try:
-                        util_samples = pynvml.nvmlDeviceGetProcessUtilization(self.gpu_handle, 0)
-                        for sample in util_samples:
-                            util = getattr(sample, 'gpuUtil', None)
-                            if util is not None and 0 <= util <= 100:
-                                temp_gpu_util_map[sample.pid] = float(util)
-                    except Exception:
-                        pass
+            temp_vram_map, temp_gpu_util_map = self._nvml_process_metrics()
 
             # PDH (任务管理器同源) 数据优先覆盖 NVML —— GeForce WDDM 下唯一可靠的每进程 GPU 数据源
             temp_vram_map.update(temp_pdh_dedicated_gb)
@@ -657,24 +671,9 @@ class ProcessActivityWorker:
             local_gpu_util_map = dict(self.gpu_util_map_cache)
             system_send_rate, system_recv_rate = self.system_net_rates_kib
 
-        with NVML_LOCK:
-            if not local_vram_map and self.gpu_handle is not None:
-                try:
-                    for nv_proc in pynvml.nvmlDeviceGetGraphicsRunningProcesses(self.gpu_handle):
-                        if nv_proc.usedGpuMemory is not None:
-                            local_vram_map[nv_proc.pid] = nv_proc.usedGpuMemory / (1024 ** 3)
-                except Exception:
-                    pass
-                try:
-                    util_samples = pynvml.nvmlDeviceGetProcessUtilization(self.gpu_handle, 0)
-                    fallback_gpu_util = {}
-                    for sample in util_samples:
-                        util = getattr(sample, 'gpuUtil', None)
-                        if util is not None and 0 <= util <= 100:
-                            fallback_gpu_util[sample.pid] = float(util)
-                    local_gpu_util_map = {**fallback_gpu_util, **local_gpu_util_map}
-                except Exception:
-                    pass
+        if not local_vram_map:
+            local_vram_map, fallback_gpu_util = self._nvml_process_metrics()
+            local_gpu_util_map = {**fallback_gpu_util, **local_gpu_util_map}
 
         hang_scan_at = time.time()
         local_hung_pids = self._scan_hung_pids()
