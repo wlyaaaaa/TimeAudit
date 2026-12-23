@@ -200,11 +200,70 @@ SELECT to_regclass('public.fact_window_hang_probe') IS NOT NULL AS ta_has_hang_p
 """
 
 SQL = GAME_HISTOGRAMS + """
-, readings AS MATERIALIZED (
-  SELECT h.timestamp AS at, lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
-         h.rate AS fps,h.duration,{basis} AS basis, (h.measurement_quality->'frame_source'->>'pid')::bigint AS pid, ({valid}) AS valid_frame,
-         h.frame_count,(h.batch->>'stutter_count')::bigint AS stutter_count
-  FROM b CROSS JOIN LATERAL public.frame_readings(b.e-interval '1 day',b.e-interval '1 microsecond') h
+, hw_raw AS (
+  SELECT h.timestamp AS at,
+         lower(nullif(h.measurement_quality->'frame_source'->>'exe','')) AS name,
+         (h.measurement_quality->'frame_source'->>'pid')::bigint AS pid,
+         {basis} AS basis,
+         ({valid}) AS valid_frame,
+         h.current_fps, h.average_fps, h.frametime_jitter, h.fps_capture_status,
+         h.measurement_quality ?| ARRAY['fps_identity_pending','game_displayed_fps','game_frame_reject_reason','game_frame_histogram'] AS has_game_flags,
+         (h.measurement_quality->>'fps_average_frames')::int AS avg_frames,
+         (h.measurement_quality ? 'fps_average_frames') AS has_avg_frames,
+         h.measurement_quality->'game_frame_histogram' AS hist,
+         (h.fps_capture_status='active' AND h.measurement_quality IS NOT NULL AND NOT (h.measurement_quality ? 'fps_identity_pending')) AS ev_eligible,
+         (h.measurement_quality ? 'game_displayed_fps' AND h.measurement_quality->>'game_displayed_fps' IS NULL) AS disp_null,
+         (h.measurement_quality ? 'game_frame_reject_reason' AND h.measurement_quality#>>'{frame_source,foreground_match}'='true') AS try_fse,
+         h.measurement_quality#>>'{frame_source,pid}' AS pid_txt,
+         h.measurement_quality#>>'{frame_source,exe}' AS exe_txt
+  FROM b JOIN public.fact_system_hardware h
+    ON h.timestamp BETWEEN b.e-interval '1 day' AND b.e-interval '1 microsecond'
+), hw_ev AS MATERIALIZED (
+  SELECT r.at, r.name, r.pid, r.basis, r.valid_frame,
+         r.current_fps, r.average_fps, r.frametime_jitter, r.fps_capture_status,
+         r.has_game_flags, r.avg_frames, r.has_avg_frames,
+         CASE WHEN r.ev_eligible AND s2.hist_ok THEN (r.hist->>'start')::timestamptz
+              WHEN r.ev_eligible AND NOT s2.hist_ok AND r.try_fse AND f.sampled_at IS NOT NULL THEN f.started_at END AS x_start,
+         CASE WHEN r.ev_eligible AND s2.hist_ok THEN (r.hist->>'end')::timestamptz
+              WHEN r.ev_eligible AND NOT s2.hist_ok AND r.try_fse AND f.sampled_at IS NOT NULL THEN f.ended_at END AS x_end,
+         CASE WHEN r.ev_eligible AND s2.hist_ok THEN (r.hist->>'frame_count')::bigint
+              WHEN r.ev_eligible AND NOT s2.hist_ok AND r.try_fse AND f.sampled_at IS NOT NULL THEN cardinality(f.submissions)::bigint END AS x_fc,
+         CASE WHEN r.ev_eligible AND s2.hist_ok THEN s1.hist_sec
+              WHEN r.ev_eligible AND NOT s2.hist_ok AND r.try_fse AND f.sampled_at IS NOT NULL THEN extract(epoch FROM f.ended_at - f.started_at)::float8 END AS x_dur,
+         CASE WHEN r.ev_eligible AND s2.hist_ok THEN (r.hist->>'stutter_count')::bigint END AS x_stut,
+         (r.ev_eligible AND (s2.hist_ok OR (r.try_fse AND f.sampled_at IS NOT NULL))) AS has_x
+  FROM hw_raw r
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN r.hist ? 'seconds' THEN (r.hist->>'seconds')::float8
+                ELSE extract(epoch FROM (r.hist->>'end')::timestamptz - (r.hist->>'start')::timestamptz)::float8 END AS hist_sec
+  ) s1
+  CROSS JOIN LATERAL (
+    SELECT (r.hist IS NOT NULL
+            AND s1.hist_sec BETWEEN 0.5 AND 2
+            AND (r.hist->>'frame_count')::bigint >= 0
+            AND r.hist->>'source' IN ('rtss','presentmon')
+            AND (r.hist->>'end')::timestamptz > (r.hist->>'start')::timestamptz
+            AND NOT (r.hist ? 'seconds' AND r.disp_null)) AS hist_ok
+  ) s2
+  LEFT JOIN public.frame_submission_evidence f
+    ON r.ev_eligible AND NOT s2.hist_ok AND r.try_fse
+   AND f.sampled_at = r.at AND f.pid::text = r.pid_txt AND f.exe = r.exe_txt
+), hw_accepted AS (
+  SELECT at, (public.frame_take(x_start, x_end) OVER (ORDER BY x_start, x_end, at ROWS UNBOUNDED PRECEDING))[2] AS finish
+  FROM hw_ev, b
+  WHERE has_x AND x_start >= b.e-interval '1 day' AND x_end <= b.e-interval '1 microsecond'
+), readings AS MATERIALIZED (
+  SELECT r.at, r.name,
+         CASE WHEN a.finish IS NOT NULL THEN r.x_fc / r.x_dur
+              WHEN NOT r.has_x AND NOT r.has_game_flags AND r.fps_capture_status='active' AND r.average_fps > 0
+                   AND (CASE WHEN r.has_avg_frames THEN r.avg_frames >= 2
+                             ELSE r.frametime_jitter > 0 AND r.current_fps > 0 AND r.average_fps <> r.current_fps END)
+              THEN r.average_fps::double precision END AS fps,
+         CASE WHEN a.finish IS NOT NULL THEN r.x_dur END AS duration,
+         r.basis, r.pid, r.valid_frame,
+         CASE WHEN a.finish IS NOT NULL THEN r.x_fc END AS frame_count,
+         CASE WHEN a.finish IS NOT NULL THEN r.x_stut END AS stutter_count
+  FROM hw_ev r LEFT JOIN hw_accepted a ON r.at = a.at AND a.finish IS NOT NULL
 ), frames AS (
   SELECT * FROM readings WHERE fps IS NOT NULL
 ), edges AS (
