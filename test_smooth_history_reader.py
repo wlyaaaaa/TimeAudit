@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import subprocess
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -306,6 +307,45 @@ class SmoothHistoryTest(unittest.TestCase):
         self.assertFalse(history["played"])
         self.assertEqual(history["seconds"],0)
         self.assertEqual(result["summary"]["game_events"],0)
+
+    def test_archive_retries_only_unmeasured_sessions_before_caching_hour(self):
+        now = dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc)
+        cutoff = now - 30 * reader.DAY
+        first = cutoff - dt.timedelta(seconds=1)
+        second = first - reader.DAY
+        evidence = [(s, s+dt.timedelta(seconds=3), 7, "game.exe", "game", "Game")
+                    for s in (first, second)]
+        anchors = [(reader.format_utc(second-reader.DAY), None, "game.exe", 7, "game.exe", None, True)]
+        bucket = int((now-7*reader.DAY).timestamp()) // games.ARCHIVE_BUCKET_SECONDS
+        batch = [int(cutoff.timestamp()*1e6), int((cutoff.timestamp()+1)*1e6), 72, 1]
+        data = dict(games=[[0, cutoff.timestamp(), 10, cutoff.isoformat(), 72, 1]],
+                    frame_readings=[["0", cutoff.timestamp()+1, [72, None, 10, None, "displayed", None], batch]])
+        timeout = reader.ActivityQueryError("query_timeout", "query", TimeoutError())
+        history = dict(at=reader.format_utc(now))
+
+        def read():
+            return games.read_archive_game_sessions(bucket, timeout=20, measure=lambda rows, spans:
+                reader.measure_archive(rows, spans, time.monotonic()+20, history))
+
+        with (patch.object(games, "_archive_cache", (None, ())), patch.object(reader, "_archive_parts", {}),
+              patch.object(games, "catalogs", return_value=(None, {}, {}, {})),
+              patch.object(games, "query", return_value=anchors) as query,
+              patch.object(games, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "read_game_batches", side_effect=[data, timeout, dict(games=[])]) as batches):
+            measured, failed = read()
+            self.assertEqual((measured["avg_fps"], measured["frame_points"][0][1]), (72, 72))
+            self.assertEqual(failed["fps_reason"], "frame_history_read_failed")
+            self.assertTrue(history["_archive_timeout"])
+            self.assertIsNone(games._archive_cache[0])
+            complete = read()
+            self.assertEqual(complete[0], measured)
+            self.assertEqual(complete[0]["_cutoff_batches"], [batch])
+            self.assertEqual(complete[1]["fps_reason"], "no_frame_samples")
+            self.assertIsNone(complete[1]["avg_fps"])
+            self.assertIs(read(), complete)
+            self.assertEqual(query.call_count, 2)
+            self.assertEqual([(call.args[2], call.args[3]) for call in batches.call_args_list],
+                             [(s, s+dt.timedelta(seconds=5)) for s in (first, second, second)])
 
     def test_verified_archive_cache_survives_an_exhausted_refresh_budget(self):
         cutoff = dt.datetime(2026, 11, 21, tzinfo=dt.timezone.utc)

@@ -27,6 +27,8 @@ CST = dt.timezone(dt.timedelta(hours=8))
 DAY = dt.timedelta(days=1)
 HARDWARE_STEP, GAME_WINDOW, HANG_STEP, HANG_THRESHOLD = 1, 3, 3, 5
 MIN_FRAME_SAMPLES = 55
+FRAME_STATS_VERSION = 2
+_archive_parts = {}
 MICRO, SEVERE = 50, 100
 GAME_EDGE_SECONDS = 2  # AHK confirms foreground every 2s, hardware samples every 1s.
 RECORDING_TAIL_SECONDS = 42  # AHK seals at 30s, checks every 2s, and the ingester polls every 10s.
@@ -623,7 +625,7 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             sources.add("batch_estimate")
         if sources:
             row["fps_basis"] = next(iter(sources)) if len(sources)==1 else "mixed_estimate"
-        row["frame_stats_version"] = 2
+        row["frame_stats_version"] = FRAME_STATS_VERSION
         row["frame_step_seconds"] = HARDWARE_STEP
         row["frame_points"] = frame_series(readings[key], row["active_spans"], gaps[key])
         row["fps_gaps"] = sorted(gaps[key])
@@ -634,23 +636,53 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
 
 
 def measure_archive(rows, evidence, deadline, history):
-    sessions = {str(i): row for i, row in enumerate(rows)}
     games = game_spans(evidence)
+    until = parse_utc(history["at"])
+    cutoff = (until-30*DAY).timestamp()
+    # Keep successful work across retries, but allow historical corrections on refresh.
+    now = time.monotonic()
+    for token, (expires, _) in list(_archive_parts.items()):
+        if expires <= now:
+            _archive_parts.pop(token, None)
+    complete = True
+    for row in rows:
+        spans = row["active_spans"]
+        a, b = spans[0][0], spans[-1][1]
+        local = [g for g in games if g[2] == row["game_name"] and a <= g[0].timestamp() < g[1].timestamp() <= b]
+        crossing = a <= cutoff+3600 and cutoff < b
+        token = (row["game_name"], row["start"], tuple(map(tuple, spans)), tuple(local),
+                 FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, FRAME_STATS_VERSION, crossing)
+        cached = _archive_parts.get(token)
+        if cached:
+            row.update(cached[1])
+            continue
+        if time.monotonic() >= deadline:
+            history["_archive_timeout"] = True
+        else:
+            try:
+                _measure_archive_row(row, local, deadline, crossing)
+            except ActivityQueryError as error:
+                note_archive_timeout(history, error)
+            else:
+                if b < until.timestamp() - RECORDING_TAIL_SECONDS:
+                    _archive_parts[token] = (now + 3600, dict(row))
+                continue
+        complete = False
+        row.update(avg_fps=None, low_fps=None, game_events=None, sample_count=0, bucket_seconds=GAME_WINDOW,
+                   low_fps_measured=None, low_fps_covered_seconds=None,
+                   game_events_measured=None, game_events_covered_seconds=None, game_event_spans=None,
+                   fps_basis=None, fps_source=None, frame_count=None, covered_seconds=None,
+                   fps_points=[], frame_points=[], frame_step_seconds=HARDWARE_STEP,
+                   fps_reason="frame_history_read_failed", low_fps_reason="frame_history_read_failed",
+                   game_events_reason="frame_history_read_failed")
+    return complete
+
+
+def _measure_archive_row(row, games, deadline, crossing):
+    sessions = {"0": row}
     start = min(a for a, *_ in games)
     end = max(b for _,b,*_ in games) + dt.timedelta(seconds=GAME_EDGE_SECONDS)
-    try:
-        data = read_game_batches(games, sessions, start, end, deadline)
-    except ActivityQueryError as error:
-        note_archive_timeout(history, error)
-        for row in rows:
-            row.update(avg_fps=None, low_fps=None, game_events=None, sample_count=0, bucket_seconds=GAME_WINDOW,
-                       low_fps_measured=None, low_fps_covered_seconds=None,
-                       game_events_measured=None, game_events_covered_seconds=None, game_event_spans=None,
-                       fps_basis=None, fps_source=None, frame_count=None, covered_seconds=None,
-                       fps_points=[], frame_points=[], frame_step_seconds=HARDWARE_STEP,
-                       fps_reason="frame_history_read_failed", low_fps_reason="frame_history_read_failed",
-                       game_events_reason="frame_history_read_failed")
-        return False
+    data = read_game_batches(games, sessions, start, end, deadline)
     windows = [(s.timestamp(),e.timestamp()) for s,e,*_ in games]
     samples, coverage, peaks, batch_peaks, _, isolated = game_frame_evidence(windows, data.get("game_batches") or (), data["games"] or ())
     events = Counter(seq for seq, at in peaks if (seq, at-GAME_WINDOW) not in peaks)
@@ -658,12 +690,8 @@ def measure_archive(rows, evidence, deadline, history):
     measure_sessions(sessions, games, data, samples, events, coverage, batch_peaks, isolated)
     # Only sessions that could cross the rolling cutoff during the archive cache hour
     # need per-batch counts. No extra database read, no duplicate payload on the wire.
-    cutoff = (parse_utc(history["at"])-30*DAY).timestamp()
-    for key, _, _, batch in data.get("frame_readings") or ():
-        row = sessions[key]
-        if batch and row.get("frame_count") is not None and row["active_spans"][0][0] <= cutoff+3600 and cutoff < row["active_spans"][-1][1]:
-            row.setdefault("_cutoff_batches", []).append(batch)
-    return True
+    if crossing and row.get("frame_count") is not None:
+        row["_cutoff_batches"] = [batch for *_, batch in data.get("frame_readings") or () if batch]
 
 
 def remember_low_fps_date(history):
@@ -927,7 +955,7 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
         token = blake2s(json.dumps([FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, identity]).encode()).hexdigest()
         keep.add(token)
         cached = parts.get(token)
-        if cached and cached['row'].get('frame_stats_version') == 2:
+        if cached and cached['row'].get('frame_stats_version') == FRAME_STATS_VERSION:
             row.update({k:v for k,v in cached['row'].items() if k not in row})
             replay(indices, cached)
         else:
