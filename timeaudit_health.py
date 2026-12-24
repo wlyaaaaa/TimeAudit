@@ -145,6 +145,17 @@ def database_health() -> dict:
     return value
 
 
+def grafana_paused() -> bool:
+    """A profiled service may never have been created. Probe failure isn't a pause."""
+    try:
+        result = subprocess.run([shutil.which("docker.exe") or "docker", "ps", "-a",
+                                 "--filter", "name=^/audit-grafana$", "--format", "{{.State}}"],
+                                capture_output=True, timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return result.returncode == 0 and result.stdout.strip() in (b"", b"created", b"exited")
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def docker_memory_health() -> dict:
     """Read cgroup v2 counters in the existing nightly run."""
     docker = shutil.which("docker.exe") or shutil.which("docker")
@@ -152,6 +163,8 @@ def docker_memory_health() -> dict:
         return {"status": "unavailable", "reason": "docker_unavailable"}
 
     def sample(service: str, warning_mib: int) -> dict:
+        if service == "audit-grafana" and grafana_paused():
+            return {"status": "healthy", "reason": "paused_on_demand"}
         row = _run([docker, "exec", service, "sh", "-ec", CGROUP_MEMORY_PROBE], timeout=8)
         fields = ("current_bytes", "peak_bytes", "oom", "oom_kill", "inactive_file_bytes")
         if not isinstance(row, dict) or any(type(row.get(key)) is not int or row[key] < 0 for key in fields):
@@ -202,6 +215,8 @@ def lhm_health() -> dict:
 
 def grafana_health() -> dict:
     """Read only Grafana's unauthenticated health metadata, never dashboards."""
+    if grafana_paused():
+        return {"status": "healthy", "reason": "paused_on_demand"}
     try:
         with urllib.request.urlopen("http://127.0.0.1:43000/api/health", timeout=3) as response:
             data = response.read(4097)

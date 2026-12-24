@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS public.frame_submission_evidence (
     recording text NOT NULL, chain text NOT NULL, submissions numeric[] NOT NULL,
     CHECK (ended_at-started_at BETWEEN interval '0.5s' AND interval '2s')
 );
-SELECT to_regprocedure('public.frame_seconds(jsonb)') IS NULL AS refresh_windows \gset
+-- First install of this peak policy invalidates the old slots. Rerunning
+-- this file after an interruption only fills outstanding half-hour batches.
+SELECT to_regprocedure('public.frame_seconds(jsonb)') IS NULL
+    OR to_regprocedure('public.frame_wallpaper(jsonb)') IS NULL AS refresh_windows \gset
 CREATE OR REPLACE FUNCTION public.frame_seconds(batch jsonb)
 RETURNS double precision LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
     SELECT seconds FROM (
@@ -131,10 +134,20 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
         ELSE false END
 $$;
 
+-- frame_valid also gates low FPS and the legacy FPS averages. Only exclude
+-- wallpaper in the peak path shared by frame_add_sample and frame_slot_stats.
+CREATE OR REPLACE FUNCTION public.frame_wallpaper(q jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT (q->>'frame_peak_excluded' = 'desktop_renderer' OR
+        (lower(q#>>'{frame_source,exe}') IN ('wallpaper32.exe','wallpaper64.exe')
+         AND NOT (q ? 'game_displayed_fps' AND q @> '{"frame_source":{"foreground_match":true}}'))) IS TRUE
+$$;
+
 -- Historical bins retain tenths of a millisecond. No frames means no peak.
 CREATE OR REPLACE FUNCTION public.frame_peak_ms(q jsonb, last_ms real)
 RETURNS real LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN (q->'game_frame_histogram') ? 'timing_reject_reason' OR q ? 'game_frame_reject_reason' THEN NULL
+    SELECT CASE WHEN public.frame_wallpaper(q) THEN NULL
+        WHEN (q->'game_frame_histogram') ? 'timing_reject_reason' OR q ? 'game_frame_reject_reason' THEN NULL
         WHEN jsonb_typeof(q->'game_frame_histogram'->'bins')='array' THEN
         (SELECT max((bin->>0)::real)/1000 FROM jsonb_array_elements(q->'game_frame_histogram'->'bins') bin)
         ELSE last_ms END
@@ -169,7 +182,7 @@ DECLARE
     b timestamptz;
     previous_end timestamptz;
 BEGIN
-    IF slot < date_trunc('minute', statement_timestamp()) - interval '8 days' THEN RETURN NULL; END IF;
+    IF slot < date_trunc('minute', statement_timestamp()) - interval '30 days' THEN RETURN NULL; END IF;
     ok := public.frame_valid(NEW.current_fps, NEW.average_fps, NEW.frametime_ms,
                             NEW.fps_capture_status, NEW.fps_capture_detail, NEW.measurement_quality);
     has_avg := ok AND NEW.average_fps BETWEEN 0.5 AND 1000;
@@ -218,7 +231,7 @@ CREATE OR REPLACE FUNCTION public.frame_prune() RETURNS trigger LANGUAGE plpgsql
 BEGIN
     DELETE FROM public.frame_submission_evidence e WHERE NOT EXISTS (SELECT FROM public.fact_system_hardware h WHERE h.timestamp=e.sampled_at);
     DELETE FROM public.hardware_frame_minute
-    WHERE m < date_trunc('minute', statement_timestamp()) - interval '8 days';
+    WHERE m < date_trunc('minute', statement_timestamp()) - interval '30 days';
     RETURN NULL;
 END $$;
 
@@ -306,13 +319,14 @@ $$;
 
 -- Reserve the history before attaching. Include the next minute for clock rollover.
 INSERT INTO public.hardware_frame_minute (m, ready)
-SELECT generate_series(date_trunc('minute', statement_timestamp()) - interval '8 days',
+SELECT generate_series(date_trunc('minute', statement_timestamp()) - interval '30 days',
                        date_trunc('minute', statement_timestamp()) + interval '1 minute', interval '1 minute'), false
 ON CONFLICT DO NOTHING;
 
 \if :refresh_windows
 UPDATE public.hardware_frame_minute SET ready=false
-WHERE m <= date_trunc('minute', statement_timestamp());
+WHERE ready AND m BETWEEN date_trunc('minute', statement_timestamp()) - interval '30 days'
+            AND date_trunc('minute', statement_timestamp());
 \endif
 LOCK TABLE public.fact_system_hardware, public.fact_window_hang_probe IN SHARE ROW EXCLUSIVE MODE NOWAIT;
 CREATE OR REPLACE TRIGGER frame_add AFTER INSERT ON public.fact_system_hardware

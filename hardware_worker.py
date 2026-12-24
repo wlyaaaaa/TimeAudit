@@ -1825,7 +1825,7 @@ class HardwareTelemetryWorker:
             pass
         return 0.0
 
-    def _game_frame_histogram(self, source, rtss_fps, is_presentmon, quality=None):
+    def _game_frame_histogram(self, source, rtss_fps, is_presentmon, quality=None, game=False):
         def reject(reason):
             if quality is not None:
                 quality["game_frame_reject_reason"] = reason
@@ -1834,9 +1834,12 @@ class HardwareTelemetryWorker:
         app = self._normalize_presentmon_application(self.active_foreground_app)
         source_app = self._normalize_presentmon_application(source['exe']) if source else ""
         foreground_match = source and source['foreground_match'] and app and app == source_app
-        desktop_renderer = (source and not is_presentmon
-                            and (source['exe'] or '').casefold() in self.RTSS_DESKTOP_RENDERERS)
-        key = (source['pid'], source_app) if foreground_match or desktop_renderer else None
+        desktop_renderer = source and (source['exe'] or '').casefold() in self.RTSS_DESKTOP_RENDERERS
+        # Wallpaper pauses across switches. Preserve FPS evidence, but neither
+        # the ring nor the last-frame reciprocal can supply a reliable peak.
+        if desktop_renderer and not game and quality is not None:
+            quality["frame_peak_excluded"] = "desktop_renderer"
+        key = (source['pid'], source_app) if foreground_match or (desktop_renderer and not is_presentmon) else None
         ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
         previous = self._rtss_frame_boundary
         self._rtss_frame_boundary = (key, wall, qpc, ring[:2]) if ring else None
@@ -2073,7 +2076,7 @@ class HardwareTelemetryWorker:
             len(frametimes) if frametimes else (rtss_fps or {}).get("fps_average_frames", 0))
         measurement_quality['frame_source'] = frame_source
         use_presentmon = bool(frametimes) or (game and not rtss_fps)
-        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, use_presentmon, measurement_quality)
+        game_histogram = self._game_frame_histogram(frame_source, rtss_fps, use_presentmon, measurement_quality, game)
         if game:
             if self._game_segment is not self._overlay_observation:
                 game_histogram = None

@@ -432,10 +432,15 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         for view in (snapshot, owner):
             format_headline(view)
         if "dashboard_records" in owner:
-            grafana = config["grafana_url"].rstrip("/")
-            owner["dashboard_records"] = [dict(row, local_open=dict(row["local_open"], value=f"{grafana}/d/{row['uid']}"))
-                for row in owner["dashboard_records"]]
-            owner["dashboard_open"] = [dict(row, href=row["local_open"]["value"]) for row in owner["dashboard_records"]]
+            service = snapshot["automatic_results"].get("23", {})
+            if service.get("reason") == "paused_on_demand":
+                owner["dashboard_records"] = [dict(row, state_text=service["detail"]) for row in owner["dashboard_records"]]
+                owner["dashboard_open"] = []
+            else:
+                grafana = config["grafana_url"].rstrip("/")
+                owner["dashboard_records"] = [dict(row, local_open=dict(row["local_open"], value=f"{grafana}/d/{row['uid']}"))
+                    for row in owner["dashboard_records"]]
+                owner["dashboard_open"] = [dict(row, href=row["local_open"]["value"]) for row in owner["dashboard_records"]]
             owner["metrics"]["dashboard_open"] = owner["dashboard_open"]
             owner["times"]["dashboard_open"] = owner["times"]["dashboards"]
             owner["scopes"]["dashboard_open"] = owner["scopes"]["dashboards"]

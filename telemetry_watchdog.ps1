@@ -29,7 +29,8 @@ $docker = 'C:\Program Files\Docker\Docker\resources\bin\docker.exe'
 $dockerRecoveryState = Join-Path $PSScriptRoot 'log\docker_engine_recovery.json'
 $dockerHostLog = Join-Path $env:LOCALAPPDATA 'Docker\log\host\com.docker.backend.exe.log'
 $compose = 'E:\Projects\Tools\TimeAudit\docker-compose.yml'
-$grafanaHealthUrl = 'http://127.0.0.1:43000/api/health'
+# timeaudit_health.py reports http://127.0.0.1:43000/api/health or paused_on_demand.
+# Only Start-GrafanaOnDemand.ps1 controls that container.
 $dbHost = '127.0.0.1'
 $dbHostPort = 45432
 $configuredDbHostPort = 0
@@ -199,13 +200,6 @@ function Invoke-DockerBounded([string]$Arguments, [int]$TimeoutSeconds = 8) {
     } catch {
         return @{ Success = $false; Output = ''; TimedOut = $false }
     } finally { $process.Dispose() }
-}
-
-function Test-GrafanaEndpoint {
-    try {
-        $response = Invoke-RestMethod -Uri $grafanaHealthUrl -TimeoutSec 3 -ErrorAction Stop
-        return $response.database -eq 'ok'
-    } catch { return $false }
 }
 
 function Get-DockerDesktopState {
@@ -394,35 +388,13 @@ function Restore-TimeAuditDependencies {
         return $false
     }
     $null = Restore-UnavailableDocker 'healthy'
-    $grafanaStartAttempted = $false
-    foreach ($name in 'audit-postgres','audit-grafana') {
-        $state = Invoke-DockerBounded ('inspect --format {{.State.Status}} ' + $name)
-        if (-not $state.Success) {
-            Log ("Dependency {0} state unavailable - preserve data and defer" -f $name)
-            continue
-        }
-        if ($state.Output -in @('created','exited')) {
-            if ($name -eq 'audit-grafana') { $grafanaStartAttempted = $true }
-            Log ("Dependency {0} stopped - starting existing container" -f $name)
-            $result = Invoke-DockerBounded ('start ' + $name) 30
-            if (-not $result.Success) { Log ("Dependency {0} start not confirmed; next cycle inspects state" -f $name) }
-        }
-    }
-    if ($grafanaStartAttempted) { return $true }
-    if (-not (Test-GrafanaEndpoint)) {
-        $started = Invoke-DockerBounded 'inspect --format {{.State.StartedAt}} audit-grafana'
-        $startedAt = [DateTimeOffset]::MinValue
-        if (-not $started.Success -or -not [DateTimeOffset]::TryParse($started.Output, [ref]$startedAt) -or
-            ([DateTimeOffset]::UtcNow - $startedAt).TotalSeconds -lt 120) { return $true }
-        Start-Sleep -Seconds $sidecarGraceSeconds
-        if (-not (Test-GrafanaEndpoint)) {
-            $state = Invoke-DockerBounded 'inspect --format {{.State.Status}} audit-grafana'
-            if ($state.Success -and $state.Output -eq 'running') {
-                Log 'Grafana health unavailable after startup grace - restarting only audit-grafana'
-                $result = Invoke-DockerBounded 'restart audit-grafana' 30
-                if (-not $result.Success) { Log 'Grafana restart not confirmed; next cycle inspects state' }
-            }
-        }
+    $state = Invoke-DockerBounded 'inspect --format {{.State.Status}} audit-postgres'
+    if (-not $state.Success) {
+        Log 'Dependency audit-postgres state unavailable - preserve data and defer'
+    } elseif ($state.Output -in @('created','exited')) {
+        Log 'Dependency audit-postgres stopped - starting existing container'
+        $result = Invoke-DockerBounded 'start audit-postgres' 30
+        if (-not $result.Success) { Log 'Dependency audit-postgres start not confirmed; next cycle inspects state' }
     }
     return $true
 }
