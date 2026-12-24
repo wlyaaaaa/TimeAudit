@@ -366,6 +366,7 @@ def fill_archive_game_sessions(history, lower, deadline, *, measure=None, recent
         history["archive_state"] = "failed"
         return
     if archive is None:
+        history["_archive_timeout"] = True
         history["archive_state"] = "budget"
         return
     history["archive_state"] = "ok"
