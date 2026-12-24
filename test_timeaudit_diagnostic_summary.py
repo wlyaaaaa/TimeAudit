@@ -191,6 +191,15 @@ class TimeAuditDiagnosticSummaryTests(unittest.TestCase):
         with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired([], 10)):
             with self.assertRaisesRegex(RuntimeError, "query_timeout"):
                 summary.query_aggregate(AFTER, UNTIL, docker_executable="docker.exe")
+        for message, reason in (
+            ("57014: canceling statement due to statement timeout", "query_timeout"),
+            ("55P03: canceling statement due to lock timeout", "query_timeout"),
+            ("57014: canceling statement due to user request", "query_failed"),
+        ):
+            failed = subprocess.CompletedProcess([], 3, "", f"ERROR:  {message}\nLOCATION:  postgres.c\n")
+            with mock.patch("subprocess.run", return_value=failed):
+                with self.assertRaisesRegex(RuntimeError, f"^{reason}$"):
+                    summary.query_aggregate(AFTER, UNTIL, docker_executable="docker.exe")
         bad = subprocess.CompletedProcess(args=[], returncode=0, stdout="not-json", stderr="")
         with mock.patch("subprocess.run", return_value=bad):
             with self.assertRaisesRegex(RuntimeError, "query_output_invalid"):
@@ -235,7 +244,7 @@ class TimeAuditDiagnosticSummaryTests(unittest.TestCase):
             summary, "query_aggregate", return_value=aggregate_fixture()
         ) as query:
             with redirect_stdout(output):
-                exit_code = summary.main(["--hours", "3"])
+                exit_code = summary.main(["--hours", "3", "--json"])
         result = json.loads(output.getvalue())
         requested = summary.parse_utc(result["window"]["until_inclusive_utc"]) - summary.parse_utc(
             result["window"]["after_exclusive_utc"]

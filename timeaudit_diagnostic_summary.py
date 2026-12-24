@@ -110,14 +110,21 @@ hardware_summary AS (
     return r"""
 hardware_raw AS (
   SELECT
-    h."timestamp", h.current_fps, h.average_fps,
+    h."timestamp", h.current_fps,
     h.one_percent_low_fps, h.frametime_ms,
     h.cpu_total_usage, h.cpu_package_temp, h.cpu_package_power,
     h.system_dpc_latency, h.gpu_usage, h.gpu_core_temp,
     h.gpu_hotspot_temp, h.gpu_board_power, h.system_ram_usage_pct,
     h.disk_max_latency_ms, h.network_ping_ms, h.is_packet_loss,
-    h.fps_capture_status, h.measurement_quality, h.collector_instance_id,
-    public.frame_evidence(h.timestamp,h.measurement_quality,h.fps_capture_status) AS batch,b.t_from,b.t_to,
+    h.fps_capture_status, h.collector_instance_id,
+    h.measurement_quality IS NULL AS legacy,
+    h.measurement_quality ? 'game_frame_reject_reason' AS rejected,
+    CASE WHEN jsonb_typeof(h.measurement_quality->'main_cpu_core_pct') = 'number'
+         THEN (h.measurement_quality->>'main_cpu_core_pct')::float8 END AS main_cpu,
+    CASE WHEN jsonb_typeof(h.measurement_quality->'main_working_set_mib') = 'number'
+         THEN (h.measurement_quality->>'main_working_set_mib')::float8 END AS memory_mib,
+    CASE WHEN h.fps_capture_status='active' THEN
+      public.frame_evidence(h.timestamp,h.measurement_quality,h.fps_capture_status) END AS batch,
     public.frame_window(h.measurement_quality,h.average_fps,h.fps_capture_status,h.current_fps,h.frametime_jitter) AS estimate,
     ({valid_frame}) OR (h.fps_capture_status='active' AND h.fps_capture_detail IN
        ('rtss_shared_memory_frame','presentmon_foreground_frame') AND h.frametime_ms BETWEEN 0.1 AND 2000
@@ -127,35 +134,42 @@ hardware_raw AS (
   OFFSET 0
 ),
 hardware_windows AS (
-  SELECT h.*, (batch->>'start')::timestamptz AS a,(batch->>'end')::timestamptz AS z
+  -- Project before either sort. frame_evidence already validates durations
+  -- and supplies the endpoints for recovered submission counts.
+  SELECT "timestamp", current_fps, one_percent_low_fps, frametime_ms,
+         cpu_total_usage, cpu_package_temp, cpu_package_power, system_dpc_latency,
+         gpu_usage, gpu_core_temp, gpu_hotspot_temp, gpu_board_power, system_ram_usage_pct,
+         disk_max_latency_ms, network_ping_ms, is_packet_loss, fps_capture_status,
+         collector_instance_id, legacy, main_cpu, memory_mib, estimate, valid_frame,
+         rejected OR (batch ? 'timing_reject_reason') AS timing_rejected,
+         (batch->>'start')::timestamptz AS a, (batch->>'end')::timestamptz AS z,
+         (batch->>'frame_count')::bigint AS frames, (batch->>'seconds')::float8 AS seconds
   FROM hardware_raw h
+  OFFSET 0
+),
+ordered_samples AS (
+  SELECT w.*, "timestamp" - lag("timestamp") OVER (ORDER BY "timestamp") AS sample_gap
+  FROM hardware_windows w
 ),
 hardware AS (
-  SELECT assessed.*, CASE WHEN taken IS NOT NULL THEN public.frame_batch_rate(batch)
-                 WHEN batch IS NULL THEN estimate END AS rate
+  SELECT assessed.*, CASE WHEN taken IS NOT NULL THEN frames / duration
+                 WHEN frames IS NULL THEN estimate END AS rate
   FROM (
-    SELECT w.*, (public.frame_take(CASE WHEN a>=t_from AND z<=t_to THEN a END,z) OVER (ORDER BY a,z,timestamp ROWS UNBOUNDED PRECEDING))[2] AS taken
-    FROM hardware_windows w
+    SELECT w.*, coalesce(seconds, extract(epoch FROM z-a)::float8) AS duration,
+           CASE WHEN a>=t_from AND z<=t_to THEN
+             (public.frame_take(a,z) FILTER (WHERE a>=t_from AND z<=t_to)
+              OVER (ORDER BY a,z,timestamp ROWS UNBOUNDED PRECEDING))[2] END AS taken
+    FROM ordered_samples w, bounds b
   ) assessed
-),
-hardware_gaps AS (
-  SELECT
-         EXTRACT(EPOCH FROM (
-           h."timestamp" - LAG(h."timestamp") OVER (ORDER BY h."timestamp")
-         )) AS gap_seconds
-  FROM public.fact_system_hardware h, bounds b
-  WHERE h."timestamp" > b.t_from AND h."timestamp" <= b.t_to
-),
-gap_summary AS (
-  SELECT COUNT(*) FILTER (WHERE gap_seconds < 0.8)::bigint AS rapid_sample_count,
-         ROUND(COALESCE(MAX(gap_seconds), 0)::numeric, 3) AS max_internal_gap_seconds
-  FROM hardware_gaps
+  OFFSET 0
 ),
 hardware_summary AS (
   SELECT
-    AVG(CASE WHEN jsonb_typeof(measurement_quality->'main_cpu_core_pct') = 'number' THEN (measurement_quality->>'main_cpu_core_pct')::double precision END) AS main_cpu_core_pct_avg,
-    MAX(CASE WHEN jsonb_typeof(measurement_quality->'main_cpu_core_pct') = 'number' THEN (measurement_quality->>'main_cpu_core_pct')::double precision END) AS main_cpu_core_pct_max,
-    MAX(CASE WHEN jsonb_typeof(measurement_quality->'main_working_set_mib') = 'number' THEN (measurement_quality->>'main_working_set_mib')::double precision END) AS main_working_set_mib_max,
+    COUNT(*) FILTER (WHERE sample_gap < INTERVAL '0.8 seconds') AS rapid_sample_count,
+    ROUND(COALESCE(EXTRACT(EPOCH FROM MAX(sample_gap)), 0), 3) AS max_internal_gap_seconds,
+    AVG(main_cpu) AS main_cpu_core_pct_avg,
+    MAX(main_cpu) AS main_cpu_core_pct_max,
+    MAX(memory_mib) AS main_working_set_mib_max,
     COUNT(*)::bigint AS hardware_sample_count,
     COUNT(DISTINCT date_trunc('second', "timestamp"))::bigint AS distinct_sample_seconds,
     COUNT(DISTINCT collector_instance_id)::bigint AS collector_instance_count,
@@ -163,7 +177,7 @@ hardware_summary AS (
     COUNT(*) FILTER (WHERE cpu_package_power IS NULL)::bigint AS cpu_power_missing_samples,
     COUNT(*) FILTER (WHERE gpu_hotspot_temp IS NULL)::bigint AS gpu_hotspot_missing_samples,
     COUNT(*) FILTER (WHERE disk_max_latency_ms IS NULL)::bigint AS disk_missing_samples,
-    COUNT(*) FILTER (WHERE measurement_quality IS NULL)::bigint AS legacy_quality_samples,
+    COUNT(*) FILTER (WHERE legacy)::bigint AS legacy_quality_samples,
     MIN("timestamp")::text AS first_sample_utc,
     MAX("timestamp")::text AS last_sample_utc,
 
@@ -195,17 +209,16 @@ hardware_summary AS (
 
     COUNT(*) FILTER (WHERE current_fps > 0 OR rate > 0)::bigint AS fps_positive_sample_count,
     COUNT(rate) AS fps_sample_count,
-    COUNT(rate) FILTER (WHERE batch IS NULL) AS fps_estimated_samples,
+    COUNT(rate) FILTER (WHERE frames IS NULL) AS fps_estimated_samples,
     COUNT(*) FILTER (WHERE current_fps>0 AND rate IS NULL) AS fps_rejected_samples,
-    SUM(public.frame_seconds(batch)) FILTER (WHERE taken IS NOT NULL) AS fps_covered_seconds,
-    SUM((batch->>'frame_count')::bigint) FILTER (WHERE taken IS NOT NULL) AS fps_frame_count,
-    COALESCE(SUM((batch->>'frame_count')::bigint) FILTER (WHERE taken IS NOT NULL)
-          / SUM(public.frame_seconds(batch)) FILTER (WHERE taken IS NOT NULL),AVG(estimate)) AS fps_avg,
+    SUM(duration) FILTER (WHERE taken IS NOT NULL) AS fps_covered_seconds,
+    SUM(frames) FILTER (WHERE taken IS NOT NULL) AS fps_frame_count,
+    COALESCE(SUM(frames) FILTER (WHERE taken IS NOT NULL)
+          / SUM(duration) FILTER (WHERE taken IS NOT NULL),AVG(estimate)) AS fps_avg,
     MIN(rate) AS fps_min,
     ROUND(AVG(one_percent_low_fps) FILTER (
-      WHERE valid_frame AND NOT coalesce(batch ? 'timing_reject_reason',false)
-        AND (batch->>'frame_count')::bigint IS DISTINCT FROM 0
-        AND NOT coalesce(measurement_quality ? 'game_frame_reject_reason',false) AND one_percent_low_fps BETWEEN 0.1 AND 1000
+      WHERE valid_frame AND NOT coalesce(timing_rejected,false)
+        AND frames IS DISTINCT FROM 0 AND one_percent_low_fps BETWEEN 0.1 AND 1000
     )::numeric, 3) AS fps_one_percent_low_avg,
     ROUND((percentile_cont(0.95) WITHIN GROUP (ORDER BY frametime_ms)
       FILTER (WHERE valid_frame))::numeric, 3) AS frametime_p95_ms,
@@ -252,13 +265,12 @@ hardware_summary AS (
 
 def build_aggregate_sql(*, live: bool = False) -> str:
     """Use the same bounds and interval unions for both projections."""
-    columns = "s.collection_gap_seconds" if live else "g.*, s.*,\n         c.recorded_coverage_seconds"
+    columns = "s.collection_gap_seconds" if live else "s.*,\n         c.recorded_coverage_seconds"
     overlap = "" if live else """,
          GREATEST(
            s.summed_state_seconds - c.recorded_coverage_seconds,
            0
          )::bigint AS cross_state_overlap_seconds"""
-    gap_join = "" if live else "\n  CROSS JOIN gap_summary g"
     return f"""
 WITH bounds AS NOT MATERIALIZED (
   SELECT :'after_utc'::timestamptz AS t_from,
@@ -370,7 +382,7 @@ FROM (
              - c.recorded_coverage_seconds,
            0
          )::bigint AS uncovered_seconds{overlap}
-  FROM hardware_summary h{gap_join}
+  FROM hardware_summary h
   CROSS JOIN state_summary s
   CROSS JOIN coverage_summary c
   CROSS JOIN bounds b
@@ -402,12 +414,18 @@ def query_aggregate(
     docker = docker_executable or shutil.which("docker.exe") or shutil.which("docker")
     if not docker:
         raise RuntimeError("docker_unavailable")
+    # Connection-local: keep seven days of scalar rows in memory and let
+    # parallel index scans share the per-sample frame validation.
+    sort_options = "" if live else (
+        " -c work_mem=192MB -c jit=off -c max_parallel_workers_per_gather=4"
+        " -c min_parallel_index_scan_size=32kB -c parallel_tuple_cost=0.015"
+    )
     command = [
         docker,
         "exec",
         "-i",
         "-e",
-        f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={statement_seconds*1000} -c lock_timeout=1000",
+        f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={statement_seconds*1000} -c lock_timeout=1000{sort_options}",
         CONTAINER_NAME,
         "psql",
         "-X",
@@ -419,12 +437,12 @@ def query_aggregate(
         "-v",
         "ON_ERROR_STOP=1",
         "-v",
+        "VERBOSITY=verbose",
+        "-v",
         f"after_utc={format_utc(after_utc)}",
         "-v",
         f"until_utc={format_utc(until_utc)}",
     ]
-    if live:
-        command.extend(["-v", "VERBOSITY=verbose"])
     try:
         completed = subprocess.run(
             command,
@@ -444,8 +462,10 @@ def query_aggregate(
     except OSError:
         raise RuntimeError("query_unavailable") from None
     if completed.returncode != 0:
-        if live and any(line.endswith(LIVE_PG_TIMEOUTS) for line in completed.stderr.splitlines()):
-            raise TimeoutError
+        if any(line.endswith(LIVE_PG_TIMEOUTS) for line in completed.stderr.splitlines()):
+            if live:
+                raise TimeoutError
+            raise RuntimeError("query_timeout")
         raise RuntimeError("query_failed")
     return _decode_aggregate(completed.stdout.strip(), after_utc, until_utc, live)
 
@@ -694,6 +714,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--after-utc")
     parser.add_argument("--until-utc")
     parser.add_argument("--hours", type=float)
+    parser.add_argument("--json", action="store_true", help="JSON is already the default output")
     parser.add_argument("--live-output")
     parser.add_argument("--live-config")
     parser.add_argument("--live-static", action="store_true")
