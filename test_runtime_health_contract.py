@@ -48,6 +48,7 @@ def test_heartbeat_requires_recent_valid_state_and_bounded_counters(tmp_path):
     assert "private" not in json.dumps(value)
 
 
+@patch.object(health, "grafana_paused", lambda: False)
 def test_grafana_requires_health_database_ok_and_does_not_expose_response():
     for payload in ({}, {"database": "failing"}, [], {"database": "ok", "padding": "x"*4096}):
         with patch.object(health.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
@@ -68,6 +69,7 @@ def test_grafana_failure_is_in_watchdog_core_health():
     assert report["degraded_components"] == ["grafana"]
 
 
+@patch.object(health, "grafana_paused", lambda: False)
 def test_docker_memory_reports_drift_oom_and_growth_separately():
     def probe(command, **kwargs):
         if "psql" in command:

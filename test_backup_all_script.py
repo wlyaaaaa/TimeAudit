@@ -49,6 +49,7 @@ def test_daily_receipt_retains_database_diagnostic_and_exit_code(tmp_path):
     script = script.replace(r"E:\Projects\Tools\TimeAudit", str(tmp_path))
     # Real orchestration/logging, synthetic child commands: no database or GUI.
     fixture = """
+function docker { $global:LASTEXITCODE = 0; 'running' }
 function powershell {
     $global:LASTEXITCODE = 2
     '{"status":"failed","mode":"backup","reason":"backup_command_failed","stage":"pg_dump","exit_code":2,"error_summary":"server unavailable"}'
@@ -81,6 +82,7 @@ def test_last_run_receipt(tmp_path, shell, db_exit, grafana_exit, local, cloud, 
     script = script.replace(r"E:\Projects\Tools\TimeAudit", str(tmp_path))
     grafana = json.dumps({"mode": "grafana", "status": "failed" if grafana_exit else "complete", **extra})
     fixture = f"function powershell {{ $global:LASTEXITCODE = {db_exit}; '{{\"mode\":\"backup\",\"status\":\"failed\",\"reason\":\"backup_command_failed\"}}' }}\n"
+    fixture += "function docker { $global:LASTEXITCODE = 0; 'running' }\n"
     fixture += f"function py {{ $global:LASTEXITCODE = {grafana_exit}; '{grafana}' }}\n"
     entry = tmp_path / "last-run-fixture.ps1"
     entry.write_text(fixture + script, encoding="utf-8-sig")
@@ -104,6 +106,23 @@ def test_last_run_receipt(tmp_path, shell, db_exit, grafana_exit, local, cloud, 
     started, completed = (datetime.fromisoformat(receipt[key]) for key in ("started_at", "completed_at"))
     assert receipt["schema"] == "timeaudit.backup-run.v1" and started.tzinfo and completed.tzinfo
     assert entry.stat().st_mtime <= started.timestamp() <= completed.timestamp() <= datetime.now(timezone.utc).timestamp()
+
+
+@pytest.mark.parametrize("db_exit", [0, 2])
+def test_paused_backup_skips_dashboard_only(tmp_path, db_exit):
+    import timeaudit_health
+    script = Path(__file__).with_name("backup_all.ps1").read_text(encoding="utf-8-sig")
+    fixture = f"function powershell {{ $global:LASTEXITCODE = {db_exit} }}\n"
+    fixture += "function docker { $global:LASTEXITCODE = 0; 'exited' }\nfunction py { exit 99 }\n"
+    entry = tmp_path / "paused.ps1"
+    entry.write_text(fixture + script.replace(r"E:\Projects\Tools\TimeAudit", str(tmp_path)), encoding="utf-8-sig")
+    result = subprocess.run(["powershell", "-NoProfile", "-File", str(entry)], capture_output=True, timeout=20)
+    assert result.returncode == db_exit, result.stderr
+    run = json.loads((tmp_path / "log/backup-last-run.json").read_text(encoding="utf-8"))
+    assert run["cloud_sync_status"] == "paused_on_demand" and "按需停用" in run["summary"]
+    log = tmp_path / "log/backup.log"
+    assert "paused_on_demand" in log.read_text(encoding="utf-8-sig")
+    assert timeaudit_health.daily_backup_receipt(log)["daily_backup_status"] == ("failed" if db_exit else "complete")
 
 
 @pytest.mark.parametrize("shell", tuple(filter(None, map(shutil.which, ("pwsh", "powershell")))))

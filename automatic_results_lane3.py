@@ -39,8 +39,11 @@ def automatic_results(log=LOG, pending=PENDING):
         if results["22"]["state"] == "error":
             results["22"]["detail"] = f"还有 {ingester['pending_files']} 份没入库" if ingester["pending_files"] else "程序没记下原因"
     if grafana := watchdog.get("grafana"):
-        results["23"] = dict(state="ok" if grafana["status"] == "healthy" else "error", at=grafana["at"])
-        if results["23"]["state"] == "error":
+        paused = "paused_on_demand" in (grafana["status"], grafana.get("reason"))
+        results["23"] = dict(state="ok" if paused or grafana["status"] == "healthy" else "error", at=grafana["at"])
+        if paused:
+            results["23"].update(reason="paused_on_demand", detail="已为省内存按需停用")
+        elif results["23"]["state"] == "error":
             results["23"]["detail"] = "打不开"
     try:
         count = sum(p.is_file() and p.suffix == ".json" for p in pending.iterdir())

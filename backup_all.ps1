@@ -91,9 +91,17 @@ if ($dbExit -ne 0) {
 }
 
 # 2) Grafana 仪表盘 —— 用系统级 py 启动器，免疫 PATH 顺序/uv shim 问题
-"[backup-all] 2/2 备份 Grafana 仪表盘(导出JSON + git提交 + grafana.db)..." | Out-File $log -Append -Encoding utf8
 $grafanaReceipt = $null
-$grafanaExit = Invoke-LoggedCommand -Receipt ([ref]$grafanaReceipt) -Command { py "E:\Projects\Tools\TimeAudit\backup_grafana.py" }
+$grafanaState = docker ps -a --filter 'name=^/audit-grafana$' --format '{{.State}}'
+$paused = $? -and $LASTEXITCODE -eq 0 -and [string]$grafanaState -in @('', 'created', 'exited')
+if ($paused) {
+    "[backup-all] 2/2 Grafana 已为省内存按需停用，跳过看板备份" | Out-File $log -Append -Encoding utf8
+    $grafanaReceipt = @{ mode='grafana'; status='paused_on_demand' }
+    $grafanaExit = 0
+} else {
+    "[backup-all] 2/2 备份 Grafana 仪表盘(导出JSON + git提交 + grafana.db)..." | Out-File $log -Append -Encoding utf8
+    $grafanaExit = Invoke-LoggedCommand -Receipt ([ref]$grafanaReceipt) -Command { py "E:\Projects\Tools\TimeAudit\backup_grafana.py" }
+}
 $grafanaStatus = if ($grafanaExit -eq 0) { 'pass' } else { 'failed' }
 if ($grafanaExit -ne 0) {
     "[backup-all] Grafana 备份失败，exit=$grafanaExit" | Out-File $log -Append -Encoding utf8
@@ -112,7 +120,7 @@ $receipt = [ordered]@{
 # Keep the last-run receipt independent of child diagnostics and backup exit status.
 $localStatus = if ($receipt.file_warnings.Count -gt 0 -or $grafanaReceipt.retained_previous_backup -or $grafanaReceipt.local_snapshot_status -eq 'retained_previous') { 'retained_previous' } else { 'complete' }
 if ($dbExit -ne 0 -or ($grafanaExit -ne 0 -and $grafanaReceipt.local_snapshot_status -notin @('complete','retained_previous'))) { $localStatus = 'failed' }
-$cloudStatus = if ($grafanaReceipt.cloud_sync_status -in @('complete','failed')) { $grafanaReceipt.cloud_sync_status } elseif ($grafanaExit -eq 0 -and -not $grafanaReceipt.retained_previous_backup) { 'complete' } else { $null }
+$cloudStatus = if ($paused) { 'paused_on_demand' } elseif ($grafanaReceipt.cloud_sync_status -in @('complete','failed')) { $grafanaReceipt.cloud_sync_status } elseif ($grafanaExit -eq 0 -and -not $grafanaReceipt.retained_previous_backup) { 'complete' } else { $null }
 $databaseReasons = @(
     'backup_command_failed','backup_command_timed_out','backup_command_unavailable','docker_unavailable',
     'insufficient_destination_space','antivirus_blocked','antivirus_removed',
@@ -127,7 +135,7 @@ $summary = switch ($localStatus) {
     'retained_previous' { '此前本地快照已保留' }
     default { '本地快照失败' }
 }
-$summary += if ($cloudStatus -eq 'complete') { '、云端同步已完成' } elseif ($cloudStatus -eq 'failed') { '、云端推送失败' } else { '、云端同步未尝试或无结果' }
+$summary += if ($paused) { '；Grafana 已为省内存按需停用，跳过看板备份与同步' } elseif ($cloudStatus -eq 'complete') { '、云端同步已完成' } elseif ($cloudStatus -eq 'failed') { '、云端推送失败' } else { '、云端同步未尝试或无结果' }
 $spaceSkipped = @($receipt.file_warnings | Where-Object reason -eq 'insufficient_destination_space')
 if ($spaceSkipped.Count) { $summary += '。备份盘空间不足，已跳过：' + ($spaceSkipped.relative_path -join '、') }
 if ($dbExit -ne 0 -and $databaseReceipt.completed_archives_preserved) { $summary += '。此前已完成的数据库导出已保留' }

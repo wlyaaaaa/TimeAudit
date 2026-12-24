@@ -41,7 +41,6 @@ function Stop-Process {
     if ($InputObject.Id -eq $script:deniedPid) { throw 'access denied' }
     $script:killed.Add($InputObject.Id)
 }
-function Test-GrafanaEndpoint { $script:grafanaHealthy }
 function Invoke-DockerBounded([string]$Arguments, [int]$TimeoutSeconds=8) {
     $script:commands.Add($Arguments)
     if ($Arguments -eq 'version --format {{.Server.Version}}') { return @{Success=$script:engine; Output='version'; TimedOut=$script:engineTimeout} }
@@ -53,7 +52,6 @@ function Invoke-DockerBounded([string]$Arguments, [int]$TimeoutSeconds=8) {
         $name = ($Arguments -split ' ')[-1]
         return @{Success=$script:states.ContainsKey($name); Output=$script:states[$name]}
     }
-    if ($Arguments -match 'StartedAt') { return @{Success=$true; Output=$script:grafanaStarted} }
     return @{Success=(-not $script:mutationTimeout); Output=''; TimedOut=$script:mutationTimeout}
 }
 function Reset-Scenario {
@@ -68,8 +66,7 @@ function Reset-Scenario {
     $script:layerFaultAt=0L
     $script:engine=$true; $script:engineTimeout=$false; $script:desktop=$true; $script:taskState='Ready'
     $script:states=@{'audit-postgres'='running';'audit-grafana'='running'}
-    $script:grafanaHealthy=$true; $script:mutationTimeout=$false
-    $script:grafanaStarted=[DateTimeOffset]::UtcNow.AddMinutes(-10).ToString('o')
+    $script:mutationTimeout=$false
 }
 function Assert-Equal($actual, $expected, $label) {
     if (($actual -join '|') -ne ($expected -join '|')) { throw "$label : got $actual expected $expected" }
@@ -97,19 +94,13 @@ Assert-Equal @($commands | Where-Object {$_ -match '^(start|restart)'}) @() 'hea
 
 Reset-Scenario
 $script:states=@{'audit-postgres'='exited';'audit-grafana'='exited'}
-$script:grafanaHealthy=$false; $script:mutationTimeout=$true
+$script:mutationTimeout=$true
 $null=Restore-TimeAuditDependencies
-Assert-Equal @($commands | Where-Object {$_ -match '^(start|restart)'}) @('start audit-postgres','start audit-grafana') 'only existing stopped dependencies started; unknown result not replayed'
+Assert-Equal @($commands | Where-Object {$_ -match '^(start|restart)'}) @('start audit-postgres') 'only stopped database restarted'
 
 Reset-Scenario
-$script:grafanaHealthy=$false
 $null=Restore-TimeAuditDependencies
-Assert-Equal @($commands | Where-Object {$_ -match '^restart'}) @('restart audit-grafana') 'only unhealthy Grafana restarted'
-
-Reset-Scenario
-$script:grafanaHealthy=$false; $script:grafanaStarted=[DateTimeOffset]::UtcNow.ToString('o')
-$null=Restore-TimeAuditDependencies
-Assert-Equal @($commands | Where-Object {$_ -match '^restart'}) @() 'fresh Grafana receives startup grace'
+Assert-Equal @($commands | Where-Object {$_ -match 'grafana'}) @() 'Grafana has no automatic recovery'
 
 Reset-Scenario
 $script:states=@{}
