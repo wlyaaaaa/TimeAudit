@@ -26,7 +26,8 @@ _idle = {}
 _slots = None
 IDLE_TTL_SECONDS = 90
 _options = re.compile(r"(?i)^\s*SET\s+(jit\s*=\s*off|work_mem\s*=\s*'\d+MB')\s*;")
-_safe_head = re.compile(r"(?is)^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*(?:SELECT|WITH)\b")
+_safe_head = re.compile(r"(?is)^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/|\()*(?:SELECT|WITH)\b")
+_comment_only = re.compile(r"(?is)^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*\Z")
 
 
 def _split_statements(sql):
@@ -49,9 +50,12 @@ def _split_statements(sql):
             if depth: return None
             buf.append(sql[i:j]); i = j
         elif ch in ("'", '"'):
+            esc = ch == "'" and i > 0 and sql[i - 1] in ("e", "E") and (i == 1 or not (sql[i - 2].isalnum() or sql[i - 2] == "_"))
             j = i + 1
             while j < n:
-                if sql[j] == ch:
+                if esc and sql[j] == "\\" and j + 1 < n:
+                    j += 2
+                elif sql[j] == ch:
                     if j + 1 < n and sql[j + 1] == ch: j += 2
                     else: j += 1; break
                 else: j += 1
@@ -68,12 +72,12 @@ def _split_statements(sql):
                 buf.append(ch); i += 1
         elif ch == ";":
             stmt = "".join(buf).strip()
-            if stmt: parts.append(stmt)
+            if stmt and not _comment_only.match(stmt): parts.append(stmt)
             buf = []; i += 1
         else:
             buf.append(ch); i += 1
     tail = "".join(buf).strip()
-    if tail: parts.append(tail)
+    if tail and not _comment_only.match(tail): parts.append(tail)
     if not parts: return None
     for stmt in parts:
         if re.search(r"(?im)^\s*\\", stmt) or not _safe_head.match(stmt):

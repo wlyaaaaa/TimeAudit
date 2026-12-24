@@ -275,11 +275,12 @@ class ActivityTests(unittest.TestCase):
     def test_reader_pg_splits_readonly_multistatement_and_blocks_unsafe(self):
         import reader_pg
         stmts = reader_pg._split_statements(
-            "SELECT json_build_object('panel','a','s','x;y');\nWITH t AS (SELECT 1) SELECT json_build_object('panel','b');"
+            "SELECT json_build_object('panel','a','s',E'x\\';y');\n(SELECT 1) UNION ALL (SELECT 2);\nWITH t AS (SELECT 1) SELECT json_build_object('panel','b'); -- trailing note"
         )
-        self.assertEqual(len(stmts), 2)
-        self.assertIn("'x;y'", stmts[0])
-        self.assertTrue(stmts[1].startswith("WITH t"))
+        self.assertEqual(len(stmts), 3)
+        self.assertIn("E'x\\';y'", stmts[0])
+        self.assertTrue(stmts[1].startswith("(SELECT 1)"))
+        self.assertTrue(stmts[2].startswith("WITH t"))
         self.assertIsNone(reader_pg._split_statements("SELECT 1 \\gset"))
         self.assertIsNone(reader_pg._split_statements("SELECT :'disk_rank_cutoff'"))
         self.assertIsNone(reader_pg._split_statements("SELECT 1; SET work_mem='1MB'; SELECT 2"))
