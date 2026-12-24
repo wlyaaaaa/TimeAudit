@@ -1,0 +1,169 @@
+"""Bounded, read-only local sessions shared by synchronous TimeAudit readers."""
+import asyncio
+from contextlib import suppress
+from functools import lru_cache
+import re
+import shutil
+import subprocess
+import threading
+import time
+
+if __package__:
+    from .db_config import local_dsn
+else:
+    from db_config import local_dsn
+
+
+class QueryFailure(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.sqlstate = code
+
+
+_lock = threading.Lock()
+_loop = None
+_idle = {}
+_slots = None
+_options = re.compile(r"(?i)^\s*SET\s+(jit\s*=\s*off|work_mem\s*=\s*'\d+MB')\s*;")
+
+
+@lru_cache(maxsize=1)
+def _driver():
+    try:
+        import asyncpg
+        return asyncpg
+    except (ImportError, OSError):
+        return None
+
+
+def prepare_driver():
+    """Import only the optional driver during the access check; no credentials or I/O to PG."""
+    global _loop
+    with _lock:
+        if _loop is None:
+            # Some Windows hosts select a loop without subprocess pipe support.
+            _loop = getattr(asyncio, "ProactorEventLoop", asyncio.new_event_loop)()
+            _loop.call_soon(_driver)
+            threading.Thread(target=_loop.run_forever, daemon=True, name="timeaudit-pg").start()
+    return _loop
+
+
+def _close(conn):
+    _idle.pop(conn, None)
+    if isinstance(conn, asyncio.subprocess.Process):
+        conn.stdin.close()
+        with suppress(ProcessLookupError):
+            conn.kill()
+    else:
+        conn.terminate()
+
+
+async def _psql(conn, setup, sql, marker, limit):
+    # The marker follows rollback, so no request can inherit transaction settings.
+    script = f"{setup}\n{sql.rstrip().removesuffix(';')}\n;\nROLLBACK;\n\\echo {marker}\n"
+    conn.stdin.write(script.encode())
+    await conn.stdin.drain()
+    rows, size = [], 0
+    while True:
+        try:
+            line = await conn.stdout.readline()
+        except ValueError:  # asyncio's single-line buffer limit
+            raise RuntimeError("query_output_too_large") from None
+        if not line:
+            raise ConnectionError
+        if line.strip() == marker.encode():
+            return rows
+        size += len(line)
+        if size > limit:
+            raise RuntimeError("query_output_too_large")
+        if line.strip():
+            error = re.match(rb"(?:psql:[^ ]+:\s*)?(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5}): (.*)", line)
+            if error:
+                raise QueryFailure(error[1].decode(), error[2].decode(errors="replace"))
+            rows.append(line.decode())
+
+
+async def _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options):
+    global _slots
+    if _slots is None:
+        _slots = asyncio.Semaphore(6)
+    async with _slots:
+        if deadline <= time.monotonic():
+            raise TimeoutError
+        asyncpg = _driver()
+        try:
+            dsn = local_dsn() if asyncpg else None
+        except RuntimeError:
+            dsn = None
+        use_psql = dsn is None
+        conn = None
+        for item, (kind, timer) in list(_idle.items()):
+            if kind == use_psql:
+                timer.cancel()
+                del _idle[item]
+                if (item.returncode is None if kind else not item.is_closed()):
+                    conn = item
+                    break
+        if conn is None:
+            if use_psql:
+                docker = shutil.which("docker.exe") or shutil.which("docker")
+                if not docker:
+                    return None
+                conn = await asyncio.create_subprocess_exec(
+                    docker, "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
+                    "audit-postgres", "psql", "-XAtq", "-U", "leyang", "-d", "time_audit",
+                    "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose", "-v", "SHOW_CONTEXT=never",
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    limit=limit, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                try:
+                    conn = await asyncpg.connect(dsn, timeout=min(1, deadline-time.monotonic()),
+                        server_settings={"default_transaction_read_only": "on", "timezone": "Asia/Shanghai"})
+                except (OSError, asyncpg.PostgresError, TimeoutError):
+                    return None
+        try:
+            ms = max(1, min(statement_ms, int((deadline-time.monotonic())*1000)))
+            setup = (f"BEGIN READ ONLY; SET LOCAL application_name='{name}'; SET LOCAL timezone='Asia/Shanghai';"
+                     f" SET LOCAL statement_timeout={ms}; SET LOCAL lock_timeout={min(ms, lock_ms)};{options}")
+            if use_psql:
+                rows = await _psql(conn, setup, sql, name, limit)
+            else:
+                try:
+                    await conn.execute(setup)
+                    data = await conn.fetch(sql)
+                    await conn.execute("ROLLBACK")
+                except asyncpg.PostgresConnectionError:
+                    return None
+                except asyncpg.PostgresError as exc:
+                    raise QueryFailure(exc.sqlstate, exc.message) from None
+                rows = [str(row[0]) for row in data if row[0] is not None]
+                if sum(len(row.encode())+1 for row in rows) > limit:
+                    raise RuntimeError("query_output_too_large")
+            _idle[conn] = (use_psql, asyncio.get_running_loop().call_later(30, _close, conn))
+            return rows
+        finally:
+            if conn not in _idle:
+                _close(conn)
+
+
+def local_rows(sql, window, deadline, statement_ms, lock_ms, name, *, limit=32*1024*1024):
+    """Return None to use the original one-shot psql path, never replay a SQL error."""
+    sql = sql.strip().removeprefix(r"\set QUIET 1").strip()
+    options = ""
+    while match := _options.match(sql):
+        options += " SET LOCAL " + match[1] + ";"
+        sql = sql[match.end():].strip()
+    if re.search(r"(?im)^\s*(?:\\|BEGIN\b|SET\b)|\\gset|;\s*(?:SELECT|WITH)\b", sql) or ":'disk_rank_" in sql:
+        return None
+    for key, value in zip(("after_utc", "until_utc"), window):
+        sql = sql.replace(f":'{key}'", "'" + value.isoformat().replace("'", "''") + "'")
+    loop = prepare_driver()
+    job = asyncio.run_coroutine_threadsafe(
+        _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options), loop)
+    try:
+        return job.result(timeout=max(0, deadline-time.monotonic()))
+    except TimeoutError:
+        job.cancel()
+        raise
+    except OSError:
+        return None

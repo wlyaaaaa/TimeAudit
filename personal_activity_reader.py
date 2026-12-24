@@ -7,10 +7,12 @@ Raw titles and command lines are never selected.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from collections import defaultdict
 import datetime as dt
 import importlib.util
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import re
@@ -23,9 +25,11 @@ import time
 import uuid
 
 if __package__:
+    from .reader_pg import QueryFailure, local_rows, prepare_driver
     from .timeaudit_diagnostic_summary import STATE_NAMES, parse_utc, format_utc
     from .timeaudit_backup import error_summary
 else:
+    from reader_pg import QueryFailure, local_rows, prepare_driver
     from timeaudit_diagnostic_summary import STATE_NAMES, parse_utc, format_utc
     from timeaudit_backup import error_summary
 
@@ -38,18 +42,15 @@ STATEMENT_LIMIT = re.compile(r"(?im)^SET statement_timeout\s*=\s*([1-9]\d*);")
 
 SQL = r"""
 WITH b AS (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e)
-SELECT json_build_object('source','foreground','id',
-  json_build_object('timestamp',c.timestamp,'process_key',c.process_key,'os_pid',c.os_pid),
-  'start',c.timestamp,'end',c.end_timestamp,'duration_ms',c.duration_ms,
-  'process_name',r.process_name,'window_mode',c.window_mode)
+SELECT json_build_array('foreground',c.timestamp,c.end_timestamp,r.process_name,
+                        c.process_key,c.os_pid,c.duration_ms,c.window_mode)
 FROM public.fact_process_context c LEFT JOIN public.dim_process_registry r USING(process_key), b
 WHERE c.is_foreground=1 AND c.timestamp < b.e
   AND (c.end_timestamp > b.s OR (c.timestamp >= b.s AND
        (c.end_timestamp IS NULL OR c.end_timestamp <= c.timestamp)))
 UNION ALL
-SELECT json_build_object('source','ahk','id',json_build_object('id',a.id),
-  'start',a.start_time,'end',a.start_time + a.duration_seconds * interval '1 second',
-  'process_name',a.process_name)
+SELECT json_build_array('ahk',a.start_time,a.start_time + a.duration_seconds * interval '1 second',
+                        a.process_name,a.id)
 FROM public.app_usage_logs a, b
 WHERE a.start_time < b.e AND
   (a.start_time + a.duration_seconds * interval '1 second' > b.s OR
@@ -140,18 +141,57 @@ def _run_query(command, sql, timeout):
     return result
 
 
+def _decode_rows(sql, lines):
+    values = (json.loads(line) for line in lines if line.strip())
+    if sql != SQL:
+        return list(values)
+    # Transport each native field only once, retaining the original evidence keys.
+    rows = []
+    for source, start, end, process, key, *extra in values:
+        row = dict(source=source, start=start, end=end, process_name=process)
+        if source == "foreground":
+            pid, duration, mode = extra
+            row.update(id=dict(timestamp=start, process_key=key, os_pid=pid),
+                       duration_ms=duration, window_mode=mode)
+        else:
+            row["id"] = {"id": key}
+        rows.append(row)
+    return rows
+
+
 def query(sql, after, until, *, timeout=25):
     timeout = min(25, timeout)
     if timeout <= 0:
         raise ActivityQueryError("docker_unavailable", "docker_exec", subprocess.TimeoutExpired("docker", timeout))
-    docker = shutil.which("docker.exe") or shutil.which("docker")
-    if not docker:
-        raise ActivityQueryError("docker_unavailable", "docker_exec", FileNotFoundError("Docker executable not found"))
     statement_ms = max(1, min(20000, int(timeout * 800)))
     # Keep a caller's shorter prelude limit inside the source deadline.
     statement_ms = min([statement_ms, *(int(cap) for cap in STATEMENT_LIMIT.findall(sql))])
     sql = STATEMENT_LIMIT.sub("", sql)
     query_id = "timeaudit-reader-" + uuid.uuid4().hex
+    deadline = time.monotonic()+timeout
+    try:
+        rows = local_rows(sql, (after, until), deadline, statement_ms, 5000, query_id,
+                          limit=MAX_QUERY_BYTES)
+        if rows is not None:
+            return _decode_rows(sql, rows)
+    except QueryFailure as exc:
+        stage = "lock_wait" if exc.sqlstate == "55P03" else "execute_sql"
+        reason = "query_timeout" if exc.sqlstate == "57014" and "statement timeout" in str(exc) else "query_failed"
+        raise ActivityQueryError(reason, stage, exc, sqlstate=exc.sqlstate,
+            query_id=query_id, statement_timeout_ms=statement_ms,
+            after_utc=format_utc(after), until_utc=format_utc(until),
+            query_kind="retention_bounds" if sql == RANGE_SQL else "activity") from None
+    except TimeoutError as exc:
+        raise ActivityQueryError("docker_unavailable", "connection", exc, query_id=query_id,
+                                 statement_timeout_ms=statement_ms) from None
+    except ValueError as exc:
+        raise ActivityQueryError("query_failed", "serialization", exc) from None
+    timeout = deadline-time.monotonic()
+    if timeout <= 0:
+        raise ActivityQueryError("docker_unavailable", "connection", TimeoutError())
+    docker = shutil.which("docker.exe") or shutil.which("docker")
+    if not docker:
+        raise ActivityQueryError("docker_unavailable", "docker_exec", FileNotFoundError("Docker executable not found"))
     command = [docker, "exec", "-i", "-e",
                f"PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout={statement_ms} -c lock_timeout={min(5000, statement_ms)}",
                "-e", f"PGAPPNAME={query_id}", "audit-postgres",
@@ -208,7 +248,7 @@ SELECT set_config('statement_timeout', greatest(1, least(
             after_utc=format_utc(after), until_utc=format_utc(until),
             query_kind="retention_bounds" if sql == RANGE_SQL else "activity") from None
     try:
-        return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        return _decode_rows(sql, result.stdout.splitlines())
     except ValueError as exc:
         raise ActivityQueryError("query_failed", "serialization", exc) from None
 
@@ -378,7 +418,11 @@ def merge(intervals):
 
 
 def seconds(intervals):
-    return round(sum((end - start).total_seconds() for start, end in merge(intervals)), 6)
+    return _duration(merge(intervals))
+
+
+def _duration(united):
+    return round(sum((end - start).total_seconds() for start, end in united), 6)
 
 
 def intersect(left, right):
@@ -397,8 +441,12 @@ def intersect(left, right):
 
 
 def missing(intervals, start, end):
+    return _gaps(merge(intervals), start, end)
+
+
+def _gaps(united, start, end):
     result, cursor = [], start
-    for s, e in merge(intervals):
+    for s, e in united:
         if s > cursor:
             result.append((cursor, s))
         cursor = max(cursor, e)
@@ -511,6 +559,35 @@ def check_personal_access():
         raise RuntimeError("personal_access_blocked:invalid_result")
     if result.get("status") != "pass":
         raise PersonalDataAccessBlocked(result)
+    return result.get("expires_at_unix")
+
+
+def _access_revision():
+    # The authority atomically replaces its state on lock. Metadata can invalidate
+    # an existing decision, never grant access. No private state content is read.
+    try:
+        registry = Path(r"C:\ProgramData\PCConfig\AuthorityHost\registries\secret_broker.json")
+        runtime = json.loads(registry.read_text(encoding="utf-8-sig"))["runtime"]
+        path = runtime.get("personal_environment_state_path")
+        state = (Path(os.path.expandvars(path)) if path else
+                 Path(os.path.expandvars(runtime["authority_state_path"])).with_name("personal-environment-state.json"))
+        stat = state.stat()
+        return state, stat.st_ino, stat.st_mtime_ns, stat.st_size
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _summary_guard():
+    prepare_driver()
+    revision = _access_revision()
+    expires = check_personal_access()
+
+    def verify():
+        # Keep the original checks on adapters without a usable revocation signal.
+        if revision is None or type(expires) is not int or time.time() >= expires or _access_revision() != revision:
+            check_personal_access()
+
+    return verify
 
 
 def read_activity(after, until, *, automation=(), query_fn=query):
@@ -590,8 +667,8 @@ def read_activity(after, until, *, automation=(), query_fn=query):
 def _coverage(parts, after, until, row_count):
     """Report recorded interval unions; absence is an uncovered source window."""
     united = merge(parts)
-    gaps = missing(united, after, until)
-    observed = seconds(united)
+    gaps = _gaps(united, after, until)
+    observed = _duration(united)
     return {
         "row_count": row_count,
         "recorded_union_seconds": observed,
@@ -614,6 +691,15 @@ def _beijing_days(after, until):
         cursor = end
 
 
+def _state_totals(states, coverage):
+    united = {state: merge(parts) for state, parts in sorted(states.items())}
+    coverage["explicit_collection_gap_seconds"] = _duration(united.get("collection_gap", []))
+    coverage["non_gap_recorded_seconds"] = seconds(
+        [part for state, parts in united.items() if state != "collection_gap" for part in parts])
+    return {state: {"recorded_union_seconds": _duration(parts), "interval_count": len(parts)}
+            for state, parts in united.items()}
+
+
 def _period_summary(rows, after, until, automation, top_n):
     sources = defaultdict(list)
     states = defaultdict(list)
@@ -621,6 +707,7 @@ def _period_summary(rows, after, until, automation, top_n):
     row_counts = defaultdict(int)
     anomalies = defaultdict(int)
     day_windows = list(_beijing_days(after, until))
+    day_ends = [end for _, _, end in day_windows]
     daily = [{"date_beijing": date, "after_utc": format_utc(start),
               "until_utc": format_utc(end), "window_seconds": round((end-start).total_seconds(), 6),
               "source_parts": defaultdict(list), "state_parts": defaultdict(list),
@@ -654,7 +741,11 @@ def _period_summary(rows, after, until, automation, top_n):
             app = apps[(source, process)]
             app["parts"].append(part)
             app["row_count"] += 1
-        for item, (_, day_start, day_end) in zip(daily, day_windows):
+        for index in range(bisect_right(day_ends, part[0]), len(daily)):
+            item = daily[index]
+            _, day_start, day_end = day_windows[index]
+            if day_start >= part[1]:
+                break
             s, e = max(part[0], day_start), min(part[1], day_end)
             if e > s:
                 item["source_parts"][source].append((s, e))
@@ -664,21 +755,20 @@ def _period_summary(rows, after, until, automation, top_n):
 
     coverage = {source: _coverage(sources[source], after, until, row_counts[source])
                 for source in ("foreground", "ahk")}
-    coverage["ahk"]["explicit_collection_gap_seconds"] = seconds(states.get("collection_gap", []))
-    coverage["ahk"]["non_gap_recorded_seconds"] = seconds(
-        [part for state, parts in states.items() if state != "collection_gap" for part in parts])
+    totals = _state_totals(states, coverage["ahk"])
     coverage["ahk"]["cross_state_overlap_seconds"] = round(
-        sum(seconds(parts) for parts in states.values())-seconds(sources["ahk"]), 6)
+        sum(totals[state]["recorded_union_seconds"] for state in states)-coverage["ahk"]["recorded_union_seconds"], 6)
     app_output = {}
     for source in ("foreground", "ahk"):
         ranked = []
         for (app_source, name), info in apps.items():
             if app_source == source:
                 parts = info["parts"]
+                observed = seconds(parts)
                 ranked.append({"process_name": name, "row_count": info["row_count"],
-                               "observed_union_seconds": seconds(parts),
-                               "overlapping_row_seconds": round(sum((e-s).total_seconds() for s,e in parts)-seconds(parts), 6),
-                               "known_automation_overlap_seconds": seconds(intersect(parts, automation_parts))})
+                               "observed_union_seconds": observed,
+                               "overlapping_row_seconds": round(sum((e-s).total_seconds() for s,e in parts)-observed, 6),
+                               "known_automation_overlap_seconds": seconds(intersect(parts, automation_parts)) if automation_parts else 0})
         ranked.sort(key=lambda item: (-item["observed_union_seconds"], item["process_name"]))
         app_output[source] = {"total_application_count": len(ranked), "top_n": top_n,
                               "other_application_count": max(0, len(ranked)-top_n),
@@ -699,18 +789,11 @@ def _period_summary(rows, after, until, automation, top_n):
                 "largest_gap_seconds": full["largest_gap_seconds"],
                 "overlapping_row_seconds": full["overlapping_row_seconds"],
             }
-        item["coverage"]["ahk"]["explicit_collection_gap_seconds"] = seconds(state_parts.get("collection_gap", []))
-        item["coverage"]["ahk"]["non_gap_recorded_seconds"] = seconds(
-            [part for state, parts in state_parts.items() if state != "collection_gap" for part in parts])
-        item["states"] = {state: {"recorded_union_seconds": seconds(parts),
-                                   "interval_count": len(merge(parts))}
-                          for state, parts in sorted(state_parts.items())}
+        item["states"] = _state_totals(state_parts, item["coverage"]["ahk"])
         days.append(item)
     return {"period": {"window_seconds": round((until-after).total_seconds(), 6),
                        "coverage": coverage,
-                       "states": {state: {"recorded_union_seconds": seconds(parts),
-                                           "interval_count": len(merge(parts))}
-                                  for state, parts in sorted(states.items())},
+                       "states": totals,
                        "applications": app_output, "anomalies": dict(anomalies)},
             "days": days}
 
@@ -737,7 +820,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
             raise ValueError("invalid_automation_window")
     started = time.monotonic()
     sql_seconds = 0.0
-    check_personal_access()
+    verify = _summary_guard()
     tick = time.monotonic()
     retention = query_fn(RANGE_SQL, after, until)[0]
     sql_seconds += time.monotonic()-tick
@@ -746,7 +829,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
 
     def read_batch(start, end):
         nonlocal sql_seconds, batch_count
-        check_personal_access()
+        verify()
         tick = time.monotonic()
         try:
             batch = query_fn(SQL, start, end)
@@ -761,7 +844,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
         sql_seconds += time.monotonic()-tick
         batch_count += 1
         for row in batch:
-            key = (row["source"], json.dumps(row["id"], sort_keys=True, ensure_ascii=False))
+            key = (row["source"], tuple(sorted(row["id"].items())))
             if key not in seen:
                 seen.add(key)
                 yield row
@@ -774,7 +857,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
             cursor = end
 
     summary = _period_summary(iter_rows(), after, until, automation, top_n)
-    check_personal_access()
+    verify()
     return {"schema": SUMMARY_SCHEMA, "status": "ok", "after_utc": format_utc(after),
             "until_utc": format_utc(until),
             "observation": {"queried_at_utc": format_utc(dt.datetime.now(UTC)),

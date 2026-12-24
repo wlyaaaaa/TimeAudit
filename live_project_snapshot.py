@@ -7,13 +7,16 @@ import sqlite3
 import subprocess
 import sys
 import time
+import uuid
 from urllib.parse import quote
 
 if __package__:
+    from .reader_pg import QueryFailure, local_rows
     from .automatic_results_lane3 import automatic_results
     from .personal_activity_reader import seconds
     from .timeaudit_diagnostic_summary import LIVE_PG_TIMEOUTS, parse_utc
 else:
+    from reader_pg import QueryFailure, local_rows
     from automatic_results_lane3 import automatic_results
     from personal_activity_reader import seconds
     from timeaudit_diagnostic_summary import LIVE_PG_TIMEOUTS, parse_utc
@@ -41,54 +44,19 @@ def write(path, value):
 
 
 def _local_rows(sql, timeout, deadline, *, window=(), lock_ms=500):
-    phase, started = "client_import", time.monotonic()
+    started = time.monotonic()
     try:
-        import asyncio
-        import asyncpg
-        if __package__:
-            from .db_config import local_dsn
-        else:
-            from db_config import local_dsn
-        dsn = local_dsn()
-    except (ImportError, RuntimeError):
-        return None  # Use the original container reader when the collector runtime is unavailable.
-
-    if window:
-        sql = sql.replace(":'after_utc'", "$1").replace(":'until_utc'", "$2")
-    result = None
-    async def read():
-        nonlocal result, phase, started
-        async with asyncio.timeout(deadline-time.monotonic()):
-            if time.monotonic() >= deadline:
-                raise TimeoutError
-            phase, started = "client_connect", time.monotonic()
-            conn = await asyncpg.connect(dsn, timeout=deadline-time.monotonic(), server_settings={
-                "default_transaction_read_only": "on", "statement_timeout": str(timeout*1000),
-                "lock_timeout": str(lock_ms), "timezone": "Asia/Shanghai",
-            })
-            try:
-                phase, started = "client_fetch", time.monotonic()
-                rows = await conn.fetch(sql, *window)
-                result = [row[0] for row in rows if row[0] is not None]
-                await conn.close(timeout=max(0, deadline-time.monotonic()))
-            except (Exception, asyncio.CancelledError):
-                conn.terminate()
-                raise
-
-    try:
-        asyncio.run(read())
-    except Exception as error:
-        if result is not None:
-            return result  # Closing a short-lived connection cannot invalidate rows already read.
-        if isinstance(error, asyncpg.PostgresError) and f"{error.sqlstate}: {error.message}" in LIVE_PG_TIMEOUTS:
+        return local_rows(sql, window, deadline, int(timeout*1000), lock_ms,
+                          "timeaudit-live-"+uuid.uuid4().hex)
+    except QueryFailure as error:
+        if f"{error.sqlstate}: {error}" in LIVE_PG_TIMEOUTS:
             raise TimeoutError("pg_lock" if error.sqlstate == "55P03" else "pg_statement") from None
-        if isinstance(error, TimeoutError):
-            raise TimeoutError(phase, started) from None
         raise RuntimeError("query_failed") from None
-    return result
+    except TimeoutError:
+        raise TimeoutError("client_fetch", started) from None
 
 
-def query(sql, timeout=12, *, direct=False, window=()):
+def query(sql, timeout=12, *, direct=True, window=()):
     deadline = time.monotonic()+timeout+5
     if direct:
         rows = _local_rows(sql, timeout, deadline, window=window)

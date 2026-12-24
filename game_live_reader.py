@@ -7,18 +7,15 @@ from functools import lru_cache
 import json
 import logging
 from pathlib import Path, PureWindowsPath
-from queue import Empty, Queue
-import subprocess
-from threading import Thread
 import time
 
 if __package__:
     from .game_catalog import NON_GAME_STEMS, catalogs, classify
-    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query as _query, seconds
     from .timeaudit_diagnostic_summary import FRAME_RATE_SQL, format_utc, parse_utc
 else:
     from game_catalog import NON_GAME_STEMS, catalogs, classify
-    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query as _query, seconds
     from timeaudit_diagnostic_summary import FRAME_RATE_SQL, format_utc, parse_utc
 
 ROOT = Path(__file__).resolve().parent
@@ -30,80 +27,26 @@ AWAY = LOCKED_OR_OFF | {"system_idle"}
 ARCHIVE_SETUP = r"\set QUIET 1" + "\nSET jit=off;\n"
 ARCHIVE_BUCKET_SECONDS = 3600
 _archive_cache = (None, ())
-_history_queries = ContextVar("history_queries", default=None)
-_single_query = query
+_history_deadline = ContextVar("history_deadline", default=None)
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
 def history_connection(timeout):
-    """One read-only psql attachment for this refresh, including its many small index probes."""
-    requests, replies = Queue(), Queue()
-
-    def serve():
-        command = ["docker", "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
-                   "audit-postgres", "timeout", "-s", "INT", "-k", "1", str(timeout),
-                   "psql", "-XAtq", "-U", "leyang", "-d", "time_audit", "-v", "ON_ERROR_STOP=1"]
-        try:
-            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as client:
-                while (request := requests.get()) is not None:
-                    sql, after, until, deadline = request
-                    ms = max(1, int((deadline-time.monotonic())*800))
-                    prefix = (f"\\set after_utc {format_utc(after)}\n\\set until_utc {format_utc(until)}\n"
-                              f"SET statement_timeout={ms}; SET lock_timeout={min(ms,5000)};\n")
-                    client.stdin.write((prefix + sql + "\n\\echo TA_DONE\n").encode())
-                    client.stdin.flush()
-                    rows, size = [], 0
-                    for line in client.stdout:
-                        if line.strip() == b"TA_DONE":
-                            replies.put(rows)
-                            break
-                        size += len(line)
-                        if size > 32*1024*1024:
-                            raise ActivityQueryError("query_output_too_large", "serialization", ValueError())
-                        if line.strip():
-                            try:
-                                rows.append(json.loads(line))
-                            except ValueError as exc:
-                                reason = "query_timeout" if b"statement timeout" in line else "query_failed"
-                                raise ActivityQueryError(reason, "execute_sql", exc, message=line.decode(errors="replace"))
-                    else:
-                        raise ActivityQueryError("query_failed", "connection", EOFError())
-        except Exception as error:
-            replies.put(error)
-
-    worker = Thread(target=serve, daemon=True)
-    token = _history_queries.set((requests, replies, worker))
+    """Keep the overall history budget while sharing idle sessions with live probes."""
+    token = _history_deadline.set(time.monotonic()+timeout)
     try:
         yield
     finally:
-        requests.put(None)
-        _history_queries.reset(token)
-        if worker.ident is not None:
-            worker.join(.3)
+        _history_deadline.reset(token)
 
 
 def query(sql, after, until, *, timeout=25):
-    session = _history_queries.get()
-    if not session:
-        return _single_query(sql, after, until, timeout=timeout)
-    requests, replies, thread = session
-    timeout = min(timeout, 25)
-    if thread.ident is None:
-        thread.start()
-    requests.put((sql, after, until, time.monotonic()+timeout))
-    try:
-        result = replies.get(timeout=max(0, timeout))
-    except Empty:
-        result = ActivityQueryError("query_timeout", "execute_sql", TimeoutError())
-    if isinstance(result, Exception):
-        requests.put(None)
-        _history_queries.set(None)
-        if isinstance(result, ActivityQueryError):
-            raise result
-        raise ActivityQueryError("docker_unavailable", "docker_exec", result)
-    return result
+    deadline = _history_deadline.get()
+    if deadline is not None:
+        timeout = min(timeout, deadline-time.monotonic())
+    return _query(sql, after, until, timeout=timeout)
+
 
 CURRENT_SQL = """
 WITH b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),

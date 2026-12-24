@@ -18,7 +18,8 @@ def row(source, start, end, process="Example.exe", key=1):
 
 
 class ActivityTests(unittest.TestCase):
-    def test_query_failures_keep_diagnostics_without_success_output(self):
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_query_failures_keep_diagnostics_without_success_output(self, direct):
         cases = [(3, 'ERROR: 55P03: canceling statement due to lock timeout\nDETAIL: private-detail\nLINE 1: private-sql', 'private-stdout', 'lock_wait'),
                  (2, 'psql: FATAL: 53300: too many clients already', '', 'connection'),
                  (1, 'Error response from daemon: container stopped', '', 'docker_exec'),
@@ -47,7 +48,8 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output.getvalue())['diagnostic'], error.diagnostic)
 
-    def test_query_distinguishes_docker_exec_timeout_from_sql_timeout(self):
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_query_distinguishes_docker_exec_timeout_from_sql_timeout(self, direct):
         with patch.object(reader.shutil, "which", return_value="docker"), \
              patch.object(reader, "_run_query") as run:
             run.side_effect = reader.subprocess.TimeoutExpired("docker", 25)
@@ -60,13 +62,15 @@ class ActivityTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "^query_timeout$"):
                 reader.query(reader.SQL, BASE, BASE+dt.timedelta(hours=1))
 
-    def test_query_budget_caps_client_server_and_skips_exhausted_budget(self):
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_query_budget_caps_client_server_and_skips_exhausted_budget(self, direct):
         with patch.object(reader.shutil, 'which', return_value='docker'), \
              patch.object(reader, '_run_query', return_value=reader.subprocess.CompletedProcess([], 0, '{}', '')) as run:
             for budget, expected, statement_ms in ((25, 25, 20000), (100, 25, 20000), (0.125, 0.125, 100)):
                 reader.query('SELECT 1', BASE, BASE, timeout=budget)
                 command, sql, actual = run.call_args.args
-                self.assertEqual(actual, expected)
+                self.assertGreater(actual, 0)
+                self.assertLessEqual(actual, expected)
                 self.assertTrue(any(f'statement_timeout={statement_ms}' in x for x in command))
                 self.assertIn('timeout', command)
                 self.assertTrue(any(x.startswith('PGAPPNAME=timeaudit-reader-') for x in command))
@@ -76,7 +80,8 @@ class ActivityTests(unittest.TestCase):
                     reader.query('SELECT 1', BASE, BASE, timeout=budget)
             run.assert_not_called()
 
-    def test_disk_rank_reads_boundary_and_data_in_one_read_only_snapshot(self):
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_disk_rank_reads_boundary_and_data_in_one_read_only_snapshot(self, direct):
         source = "SELECT sum(disk_sample_count)\nFROM public.activity_process_stats(1, 2, 3600)"
         completed = reader.subprocess.CompletedProcess([], 0, '{"samples": 3}', '')
         with patch.object(reader.shutil, 'which', return_value='docker'), \
@@ -85,7 +90,7 @@ class ActivityTests(unittest.TestCase):
                 sql = reader.rank_history_sql(source, disk=disk)
                 self.assertEqual(reader.query("SET statement_timeout=10000;\n"+sql, BASE, BASE), [{"samples": 3}])
                 command, script, timeout = run.call_args.args
-                self.assertEqual(timeout, 25)
+                self.assertLessEqual(timeout, 25)
                 self.assertIn("PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=10000 -c lock_timeout=5000", command)
                 if disk:
                     self.assertLess(script.index("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"),
@@ -225,6 +230,47 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(len(result["chunks"]), 2)
         self.assertEqual(result["chunks"][0]["until_utc"], result["chunks"][1]["after_utc"])
         self.assertEqual(access.call_count, 4)
+
+    @patch.object(reader, "_access_revision", return_value=1)
+    @patch.object(reader, "check_personal_access", return_value=4102444800)
+    def test_summary_reuses_only_its_own_grant(self, access, revision):
+        def query(sql, start, end):
+            return [{}] if sql == reader.RANGE_SQL else []
+        reader.read_activity_summary(BASE, BASE+dt.timedelta(days=9), query_fn=query)
+        access.assert_called_once_with()
+        access.side_effect = reader.PersonalDataAccessBlocked({"reason": "locked"})
+        with self.assertRaisesRegex(reader.PersonalDataAccessBlocked, "locked"):
+            reader.read_activity_summary(BASE, BASE+dt.timedelta(days=1), query_fn=self.fail)
+
+    @patch.object(reader, "_access_revision", side_effect=[1, 1, 2])
+    @patch.object(reader, "check_personal_access", side_effect=[4102444800, RuntimeError("locked")])
+    def test_summary_lock_during_query_discards_result(self, access, revision):
+        with self.assertRaisesRegex(RuntimeError, "locked"):
+            reader.read_activity_summary(BASE, BASE+dt.timedelta(days=1),
+                query_fn=lambda sql, *_: [{}] if sql == reader.RANGE_SQL else [])
+        self.assertEqual(access.call_count, 2)
+
+    @patch.object(reader, "_access_revision", return_value=1)
+    @patch.object(reader, "check_personal_access", side_effect=[1, RuntimeError("expired")])
+    def test_summary_expiry_stops_next_batch(self, access, revision):
+        query = unittest.mock.Mock(return_value=[{}])
+        with self.assertRaisesRegex(RuntimeError, "expired"):
+            reader.read_activity_summary(BASE, BASE+dt.timedelta(days=1), query_fn=query)
+        query.assert_called_once_with(reader.RANGE_SQL, BASE, BASE+dt.timedelta(days=1))
+
+    @patch.object(reader, "local_rows")
+    def test_direct_activity_rows_and_timeout_are_not_replayed(self, direct):
+        direct.return_value = ['["foreground","start",null,"test",7,8,null,2]',
+                               '["ahk","start","end","test",9]']
+        with patch.object(reader, "_run_query") as docker:
+            rows = reader.query(reader.SQL, BASE, BASE)
+            self.assertEqual(rows[0]["id"], dict(timestamp="start", process_key=7, os_pid=8))
+            self.assertEqual(rows[0]["window_mode"], 2)
+            self.assertEqual(rows[1]["id"], {"id": 9})
+            direct.side_effect = reader.QueryFailure("57014", "canceling statement due to statement timeout")
+            with self.assertRaisesRegex(reader.ActivityQueryError, "query_timeout"):
+                reader.query(reader.SQL, BASE, BASE)
+            docker.assert_not_called()
 
     @patch.object(reader, "check_personal_access")
     def test_week_summary_crosses_beijing_midnight_without_losing_days(self, access):
