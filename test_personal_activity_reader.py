@@ -272,6 +272,19 @@ class ActivityTests(unittest.TestCase):
                 reader.query(reader.SQL, BASE, BASE)
             docker.assert_not_called()
 
+    def test_reader_pg_splits_readonly_multistatement_and_blocks_unsafe(self):
+        import reader_pg
+        stmts = reader_pg._split_statements(
+            "SELECT json_build_object('panel','a','s','x;y');\nWITH t AS (SELECT 1) SELECT json_build_object('panel','b');"
+        )
+        self.assertEqual(len(stmts), 2)
+        self.assertIn("'x;y'", stmts[0])
+        self.assertTrue(stmts[1].startswith("WITH t"))
+        self.assertIsNone(reader_pg._split_statements("SELECT 1 \\gset"))
+        self.assertIsNone(reader_pg._split_statements("SELECT :'disk_rank_cutoff'"))
+        self.assertIsNone(reader_pg._split_statements("SELECT 1; SET work_mem='1MB'; SELECT 2"))
+        self.assertIsNone(reader_pg._split_statements("BEGIN; SELECT 1"))
+
     @patch.object(reader, "check_personal_access")
     def test_week_summary_crosses_beijing_midnight_without_losing_days(self, access):
         after = reader.parse_utc("2026-09-01T15:00:00Z")

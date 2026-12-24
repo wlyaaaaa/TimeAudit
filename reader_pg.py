@@ -24,7 +24,61 @@ _lock = threading.Lock()
 _loop = None
 _idle = {}
 _slots = None
+IDLE_TTL_SECONDS = 90
 _options = re.compile(r"(?i)^\s*SET\s+(jit\s*=\s*off|work_mem\s*=\s*'\d+MB')\s*;")
+_safe_head = re.compile(r"(?is)^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/)*(?:SELECT|WITH)\b")
+
+
+def _split_statements(sql):
+    """Split top-level semicolon-separated read-only queries, returning None if unsupported."""
+    if ":'disk_rank_" in sql or re.search(r"(?i)\\gset\b", sql):
+        return None
+    parts, buf, i, n = [], [], 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            end = sql.find("\n", i + 2)
+            end = n if end < 0 else end + 1
+            buf.append(sql[i:end]); i = end
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if sql[j:j + 2] == "/*": depth += 1; j += 2
+                elif sql[j:j + 2] == "*/": depth -= 1; j += 2
+                else: j += 1
+            if depth: return None
+            buf.append(sql[i:j]); i = j
+        elif ch in ("'", '"'):
+            j = i + 1
+            while j < n:
+                if sql[j] == ch:
+                    if j + 1 < n and sql[j + 1] == ch: j += 2
+                    else: j += 1; break
+                else: j += 1
+            else: return None
+            buf.append(sql[i:j]); i = j
+        elif ch == "$":
+            tag = re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])
+            if tag:
+                end = sql.find(tag[0], i + len(tag[0]))
+                if end < 0: return None
+                end += len(tag[0])
+                buf.append(sql[i:end]); i = end
+            else:
+                buf.append(ch); i += 1
+        elif ch == ";":
+            stmt = "".join(buf).strip()
+            if stmt: parts.append(stmt)
+            buf = []; i += 1
+        else:
+            buf.append(ch); i += 1
+    tail = "".join(buf).strip()
+    if tail: parts.append(tail)
+    if not parts: return None
+    for stmt in parts:
+        if re.search(r"(?im)^\s*\\", stmt) or not _safe_head.match(stmt):
+            return None
+    return parts
 
 
 @lru_cache(maxsize=1)
@@ -83,7 +137,7 @@ async def _psql(conn, setup, sql, marker, limit):
             rows.append(line.decode())
 
 
-async def _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options):
+async def _fetch(stmts, deadline, statement_ms, lock_ms, name, limit, options):
     global _slots
     if _slots is None:
         _slots = asyncio.Semaphore(6)
@@ -126,11 +180,13 @@ async def _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options):
             setup = (f"BEGIN READ ONLY; SET LOCAL application_name='{name}'; SET LOCAL timezone='Asia/Shanghai';"
                      f" SET LOCAL statement_timeout={ms}; SET LOCAL lock_timeout={min(ms, lock_ms)};{options}")
             if use_psql:
-                rows = await _psql(conn, setup, sql, name, limit)
+                rows = await _psql(conn, setup, ";\n".join(stmts), name, limit)
             else:
                 try:
                     await conn.execute(setup)
-                    data = await conn.fetch(sql)
+                    data = []
+                    for stmt in stmts:
+                        data.extend(await conn.fetch(stmt))
                     await conn.execute("ROLLBACK")
                 except asyncpg.PostgresConnectionError:
                     return None
@@ -139,7 +195,7 @@ async def _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options):
                 rows = [str(row[0]) for row in data if row[0] is not None]
                 if sum(len(row.encode())+1 for row in rows) > limit:
                     raise RuntimeError("query_output_too_large")
-            _idle[conn] = (use_psql, asyncio.get_running_loop().call_later(30, _close, conn))
+            _idle[conn] = (use_psql, asyncio.get_running_loop().call_later(IDLE_TTL_SECONDS, _close, conn))
             return rows
         finally:
             if conn not in _idle:
@@ -153,13 +209,17 @@ def local_rows(sql, window, deadline, statement_ms, lock_ms, name, *, limit=32*1
     while match := _options.match(sql):
         options += " SET LOCAL " + match[1] + ";"
         sql = sql[match.end():].strip()
-    if re.search(r"(?im)^\s*(?:\\|BEGIN\b|SET\b)|\\gset|;\s*(?:SELECT|WITH)\b", sql) or ":'disk_rank_" in sql:
+    stmts = _split_statements(sql)
+    if stmts is None:
         return None
-    for key, value in zip(("after_utc", "until_utc"), window):
-        sql = sql.replace(f":'{key}'", "'" + value.isoformat().replace("'", "''") + "'")
+    bound = []
+    for stmt in stmts:
+        for key, value in zip(("after_utc", "until_utc"), window):
+            stmt = stmt.replace(f":'{key}'", "'" + value.isoformat().replace("'", "''") + "'")
+        bound.append(stmt)
     loop = prepare_driver()
     job = asyncio.run_coroutine_threadsafe(
-        _fetch(sql, deadline, statement_ms, lock_ms, name, limit, options), loop)
+        _fetch(bound, deadline, statement_ms, lock_ms, name, limit, options), loop)
     try:
         return job.result(timeout=max(0, deadline-time.monotonic()))
     except TimeoutError:

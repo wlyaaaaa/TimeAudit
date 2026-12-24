@@ -38,7 +38,7 @@ SCHEMA = "timeaudit.personal-activity.v1"
 SUMMARY_SCHEMA = "timeaudit.personal-activity-summary.v1"
 BEIJING = dt.timezone(dt.timedelta(hours=8))
 MAX_QUERY_BYTES = 32 * 1024 * 1024
-STATEMENT_LIMIT = re.compile(r"(?im)^SET statement_timeout\s*=\s*([1-9]\d*);")
+STATEMENT_LIMIT = re.compile(r"(?im)^\s*SET\s+statement_timeout\s*=\s*([1-9]\d*)\s*;")
 
 SQL = r"""
 WITH b AS (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e)
