@@ -273,7 +273,7 @@ class ActivityTests(unittest.TestCase):
             docker.assert_not_called()
 
     def test_reader_pg_splits_readonly_multistatement_and_blocks_unsafe(self):
-        import reader_pg
+        import time, reader_pg
         stmts = reader_pg._split_statements(
             "SELECT json_build_object('panel','a','s',E'x\\';y');\n(SELECT 1) UNION ALL (SELECT 2);\nWITH t AS (SELECT 1) SELECT json_build_object('panel','b'); -- trailing note"
         )
@@ -285,6 +285,20 @@ class ActivityTests(unittest.TestCase):
         self.assertIsNone(reader_pg._split_statements("SELECT :'disk_rank_cutoff'"))
         self.assertIsNone(reader_pg._split_statements("SELECT 1; SET work_mem='1MB'; SELECT 2"))
         self.assertIsNone(reader_pg._split_statements("BEGIN; SELECT 1"))
+        # Nested callers (e.g. budgeted wrapper + read_panel) can stack \set QUIET 1 and SET options.
+        captured = {}
+        async def fake_fetch(stmts, deadline, statement_ms, lock_ms, name, limit, options):
+            captured.update(stmts=stmts, options=options)
+            return ["1"]
+        with patch.object(reader_pg, "_fetch", side_effect=fake_fetch):
+            rows = reader_pg.local_rows(
+                "\\set QUIET 1\n\\set QUIET 1\nSET jit=off;\nSET work_mem='128MB';\n(SELECT 1);",
+                (BASE, BASE), time.monotonic() + 5, 5000, 1000, "test",
+            )
+        self.assertEqual(rows, ["1"])
+        self.assertEqual(captured["stmts"], ["(SELECT 1)"])
+        self.assertIn("SET LOCAL jit=off;", captured["options"])
+        self.assertIn("SET LOCAL work_mem='128MB';", captured["options"])
 
     @patch.object(reader, "check_personal_access")
     def test_week_summary_crosses_beijing_midnight_without_losing_days(self, access):

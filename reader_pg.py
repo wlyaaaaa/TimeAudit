@@ -208,11 +208,18 @@ async def _fetch(stmts, deadline, statement_ms, lock_ms, name, limit, options):
 
 def local_rows(sql, window, deadline, statement_ms, lock_ms, name, *, limit=32*1024*1024):
     """Return None to use the original one-shot psql path, never replay a SQL error."""
-    sql = sql.strip().removeprefix(r"\set QUIET 1").strip()
+    sql = sql.strip()
     options = ""
-    while match := _options.match(sql):
-        options += " SET LOCAL " + match[1] + ";"
-        sql = sql[match.end():].strip()
+    while True:
+        if sql.startswith(r"\set QUIET 1"):
+            sql = sql.removeprefix(r"\set QUIET 1").strip()
+            continue
+        match = _options.match(sql)
+        if match:
+            options += " SET LOCAL " + match[1] + ";"
+            sql = sql[match.end():].strip()
+            continue
+        break
     stmts = _split_statements(sql)
     if stmts is None:
         return None
