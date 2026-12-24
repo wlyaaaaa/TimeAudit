@@ -8,8 +8,20 @@ Set shell = CreateObject("WScript.Shell")
 ' loopback RDP session (client name = this computer) that is logged off after
 ' use and would kill this start (0x40010004). Skip it.
 If InAiChildSession() Then WScript.Quit 0
+StartBootCounters
 exitCode = shell.Run("cmd.exe /c """ & here & "\start_all.bat""", 0, True)
 WScript.Quit exitCode
+
+' Cover Python cold start with native Windows counters. Only main.py submits samples.
+Sub StartBootCounters()
+    Dim bootFile, env
+    On Error Resume Next
+    If Not fso.FolderExists(here & "\log") Then fso.CreateFolder here & "\log"
+    bootFile = here & "\log\boot-" & fso.GetTempName
+    Set env = shell.Environment("PROCESS")
+    env("TIMEAUDIT_BOOT_FILE") = bootFile
+    shell.Run "%ComSpec% /d /c """"%SystemRoot%\System32\typeperf.exe"" ""\Memory\Available Bytes"" ""\Processor(_Total)\% Processor Time"" -sc 120 >""" & bootFile & """""", 0, False
+End Sub
 
 ' The computer MCP's AI background desktop is a loopback RDP session whose client
 ' name is this computer. Windows runs logon tasks there too and logs it off after
@@ -18,6 +30,7 @@ WScript.Quit exitCode
 Function InAiChildSession()
     Dim process, client, seen, i, line, match
     InAiChildSession = False
+    If LCase(shell.ExpandEnvironmentStrings("%SESSIONNAME%")) = "console" Then Exit Function
     seen = False
     On Error Resume Next
     For Each process In GetObject("winmgmts:\\.\root\cimv2").ExecQuery( _

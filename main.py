@@ -21,12 +21,37 @@ from collections import deque
 _startup_samples = deque()
 
 
+def _boot_samples(path, total_ram, first):
+    # typeperf CSV timestamps use local wall time. Ignore its header, partial lines and overlap.
+    try:
+        with open(path, encoding="ascii", errors="ignore") as source:
+            for line in source:
+                if not line.endswith('"\n'):
+                    continue
+                try:
+                    stamp, free, cpu = line.strip().strip('"').split('","')
+                    date, clock = stamp.split()
+                    month, day, year = date.split("/")
+                    at = datetime.datetime.fromisoformat(f"{year}-{month}-{day}T{clock}").astimezone(datetime.timezone.utc)
+                    ram = round(100 * (1 - float(free) / total_ram), 1)
+                    usage = float(cpu) if cpu.strip() else None
+                except ValueError:
+                    continue
+                if (first-at).total_seconds() >= .75 and 0 <= ram <= 100:
+                    yield at, usage if usage is not None and 0 <= usage <= 100 else None, ram
+    except OSError:
+        pass
+
+
 def _sample_startup(seconds=600):
     kernel = ctypes.windll.kernel32
     idle, system, user = (ctypes.c_ulonglong() for _ in range(3))
     memory = (ctypes.c_ulonglong * 8)()  # MEMORYSTATUSEX: length/load, total and available physical bytes.
     memory[0] = ctypes.sizeof(memory)
     previous = None
+    boot = os.environ.pop("TIMEAUDIT_BOOT_FILE", None)
+    first_sample = True
+    cleanup = time.monotonic() + 130
     until = time.monotonic() + seconds
     while time.monotonic() < until:
         at = datetime.datetime.now(datetime.timezone.utc)
@@ -38,6 +63,15 @@ def _sample_startup(seconds=600):
             previous = total, idle.value
         if kernel.GlobalMemoryStatusEx(ctypes.byref(memory)) and memory[1]:
             ram = round(100 * (1 - memory[2] / memory[1]), 1)
+            if boot and first_sample:
+                _startup_samples.extend(_boot_samples(boot, memory[1], at))
+        first_sample = False
+        if boot and time.monotonic() >= cleanup:
+            try:
+                os.remove(boot)
+                boot = None
+            except OSError:
+                cleanup = time.monotonic() + 130
         if cpu is not None or ram is not None:
             _startup_samples.append((at, cpu, ram))
         time.sleep(1)

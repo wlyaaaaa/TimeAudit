@@ -770,6 +770,21 @@ class DatabasePoolRecoveryTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CollectorCadenceWiringTest(unittest.TestCase):
+    def test_native_boot_samples_keep_wall_time_and_leave_gaps(self):
+        read = _extract_function(_module_tree(), "_boot_samples")
+        first = datetime.datetime(2026, 12, 23, 12, 40, 32).astimezone(datetime.timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "boot.csv")
+            path.write_text('"(PDH-CSV 4.0)","Available Bytes","Processor Time"\n'
+                            '"12/23/2026 12:39:33.000","100","80"\n'
+                            '"12/23/2026 12:39:35.000","200"," "\n'
+                            '"12/23/2026 12:40:31.900","250","30"\n'
+                            '"12/23/2026 12:40:32.000","250","3')
+            samples = list(read(path, 400, first))
+            self.assertEqual(samples, [(first-datetime.timedelta(seconds=59), 80, 75),
+                                       (first-datetime.timedelta(seconds=57), None, 50)])
+            self.assertEqual(list(read(path.with_suffix(".missing"), 400, first)), [])
+
     def setUp(self):
         self.tree = _module_tree()
         self.collector = next(

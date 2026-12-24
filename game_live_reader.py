@@ -1,9 +1,15 @@
 """Foreground and frame evidence for trusted local live consumers."""
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 import datetime as dt
 from functools import lru_cache
 import json
+import logging
 from pathlib import Path, PureWindowsPath
+from queue import Empty, Queue
+import subprocess
+from threading import Thread
 import time
 
 if __package__:
@@ -24,6 +30,80 @@ AWAY = LOCKED_OR_OFF | {"system_idle"}
 ARCHIVE_SETUP = r"\set QUIET 1" + "\nSET jit=off;\n"
 ARCHIVE_BUCKET_SECONDS = 3600
 _archive_cache = (None, ())
+_history_queries = ContextVar("history_queries", default=None)
+_single_query = query
+logger = logging.getLogger(__name__)
+
+
+@contextmanager
+def history_connection(timeout):
+    """One read-only psql attachment for this refresh, including its many small index probes."""
+    requests, replies = Queue(), Queue()
+
+    def serve():
+        command = ["docker", "exec", "-i", "-e", "PGOPTIONS=-c default_transaction_read_only=on",
+                   "audit-postgres", "timeout", "-s", "INT", "-k", "1", str(timeout),
+                   "psql", "-XAtq", "-U", "leyang", "-d", "time_audit", "-v", "ON_ERROR_STOP=1"]
+        try:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as client:
+                while (request := requests.get()) is not None:
+                    sql, after, until, deadline = request
+                    ms = max(1, int((deadline-time.monotonic())*800))
+                    prefix = (f"\\set after_utc {format_utc(after)}\n\\set until_utc {format_utc(until)}\n"
+                              f"SET statement_timeout={ms}; SET lock_timeout={min(ms,5000)};\n")
+                    client.stdin.write((prefix + sql + "\n\\echo TA_DONE\n").encode())
+                    client.stdin.flush()
+                    rows, size = [], 0
+                    for line in client.stdout:
+                        if line.strip() == b"TA_DONE":
+                            replies.put(rows)
+                            break
+                        size += len(line)
+                        if size > 32*1024*1024:
+                            raise ActivityQueryError("query_output_too_large", "serialization", ValueError())
+                        if line.strip():
+                            try:
+                                rows.append(json.loads(line))
+                            except ValueError as exc:
+                                reason = "query_timeout" if b"statement timeout" in line else "query_failed"
+                                raise ActivityQueryError(reason, "execute_sql", exc, message=line.decode(errors="replace"))
+                    else:
+                        raise ActivityQueryError("query_failed", "connection", EOFError())
+        except Exception as error:
+            replies.put(error)
+
+    worker = Thread(target=serve, daemon=True)
+    token = _history_queries.set((requests, replies, worker))
+    try:
+        yield
+    finally:
+        requests.put(None)
+        _history_queries.reset(token)
+        if worker.ident is not None:
+            worker.join(.3)
+
+
+def query(sql, after, until, *, timeout=25):
+    session = _history_queries.get()
+    if not session:
+        return _single_query(sql, after, until, timeout=timeout)
+    requests, replies, thread = session
+    timeout = min(timeout, 25)
+    if thread.ident is None:
+        thread.start()
+    requests.put((sql, after, until, time.monotonic()+timeout))
+    try:
+        result = replies.get(timeout=max(0, timeout))
+    except Empty:
+        result = ActivityQueryError("query_timeout", "execute_sql", TimeoutError())
+    if isinstance(result, Exception):
+        requests.put(None)
+        _history_queries.set(None)
+        if isinstance(result, ActivityQueryError):
+            raise result
+        raise ActivityQueryError("docker_unavailable", "docker_exec", result)
+    return result
 
 CURRENT_SQL = """
 WITH b AS NOT MATERIALIZED (SELECT :'after_utc'::timestamptz AS s, :'until_utc'::timestamptz AS e),
@@ -308,7 +388,7 @@ def summarize_game_history(evidence, until, *, sessions_from=None):
         previous_session=sessions[1] if len(sessions) > 1 else None)
 
 
-def read_archive_game_sessions(bucket, *, timeout, measure):
+def read_archive_game_sessions(bucket, *, timeout, measure, index=None):
     """Find older sessions from indexed usage anchors and the ordinary identity evidence."""
     global _archive_cache
     cached_bucket, cached = _archive_cache
@@ -324,8 +404,12 @@ def read_archive_game_sessions(bucket, *, timeout, measure):
     hints.update(nvidia)
     values = json.dumps(sorted(hints), ensure_ascii=False).replace("'", "''")
     # Share the existing deadline with the evidence and measurement queries.
-    anchors = query(ARCHIVE_ANCHORS_SQL.replace("{hints}", values), until - DAY, until,
-                    timeout=(deadline-time.monotonic()) / 2)
+    anchors = index.get("anchors") if index and index.get("bucket") == bucket and index.get("hints") == values else None
+    if anchors is None:
+        anchors = query(ARCHIVE_ANCHORS_SQL.replace("{hints}", values), until - DAY, until,
+                        timeout=(deadline-time.monotonic()) / 2)
+        if index is not None:
+            index.update(bucket=bucket, hints=values, anchors=anchors)
     # The indexed anchors identify executables, not the dates or number of sessions to return.
     names = {name for _, _, name, _, path, parent, displayed in anchors
              if displayed or classify(path, parent)[0] == "game"}
@@ -357,19 +441,25 @@ def note_archive_timeout(history, error):
         history["_archive_timeout"] = True
 
 
-def fill_archive_game_sessions(history, lower, deadline, *, measure=None, recent=()):
+def archive_before(lower, deadline, measure, index=None):
+    bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
+    return read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure, index=index)
+
+
+def fill_archive_game_sessions(history, lower, deadline, *, measure=None, recent=(), pending=None):
+    history.update(completed_count=len(history.get("sessions", ())), failed_count=0)
     try:
-        bucket = int(lower.timestamp()) // ARCHIVE_BUCKET_SECONDS + 1
-        archive = read_archive_game_sessions(bucket, timeout=deadline-time.monotonic(), measure=measure)
+        archive = pending.result() if pending else archive_before(lower, deadline, measure)
     except ActivityQueryError as error:
         note_archive_timeout(history, error)
-        history["archive_state"] = "failed"
+        history["archive_state"] = "budget" if history.get("_archive_timeout") else "failed"
+        logger.warning("archive_lookup_failed reason=%s stage=%s remaining=%.3f", error,
+                       error.diagnostic.get("stage"), deadline-time.monotonic())
         return
     if archive is None:
         history["_archive_timeout"] = True
         history["archive_state"] = "budget"
         return
-    history["archive_state"] = "ok"
     sessions = history.setdefault("sessions", [])
     first = {row["game_name"]: row for row in sessions}
     joined, slices = [], []
@@ -404,6 +494,14 @@ def fill_archive_game_sessions(history, lower, deadline, *, measure=None, recent
             sessions.append(row)
     if joined and measure:
         measure(joined, slices)
+    failed = sum(row.get("fps_reason") == "frame_history_read_failed" for row in sessions)
+    history.update(failed_count=failed, completed_count=len(sessions)-failed)
+    if failed or history.get("_archive_timeout"):
+        history["archive_state"] = "budget"
+        logger.warning("archive_incomplete failed_count=%d completed_count=%d timeout=%s",
+                       failed, len(sessions)-failed, bool(history.get("_archive_timeout")))
+    else:
+        history["archive_state"] = "ok"
     sessions.sort(key=lambda row: row["end"], reverse=True)
     for key, row in zip(("latest_session", "previous_session"), sessions):
         history[key] = row

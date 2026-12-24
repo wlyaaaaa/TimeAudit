@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -327,7 +328,8 @@ class SmoothHistoryTest(unittest.TestCase):
             return games.read_archive_game_sessions(bucket, timeout=20, measure=lambda rows, spans:
                 reader.measure_archive(rows, spans, time.monotonic()+20, history))
 
-        with (patch.object(games, "_archive_cache", (None, ())), patch.object(reader, "_archive_parts", {}),
+        with (TemporaryDirectory() as cache, patch.object(reader, "FRAME_CACHE", Path(cache)),
+              patch.object(games, "_archive_cache", (None, ())),
               patch.object(games, "catalogs", return_value=(None, {}, {}, {})),
               patch.object(games, "query", return_value=anchors) as query,
               patch.object(games, "read_game_evidence", return_value=evidence),
@@ -335,17 +337,59 @@ class SmoothHistoryTest(unittest.TestCase):
             measured, failed = read()
             self.assertEqual((measured["avg_fps"], measured["frame_points"][0][1]), (72, 72))
             self.assertEqual(failed["fps_reason"], "frame_history_read_failed")
+            self.assertIn("frame_evidence", failed)
+            self.assertNotIn("frame_verified_at", failed)
+            self.assertEqual(len(list(Path(cache).glob("*.json"))), 1)
             self.assertTrue(history["_archive_timeout"])
             self.assertIsNone(games._archive_cache[0])
             complete = read()
             self.assertEqual(complete[0], measured)
             self.assertEqual(complete[0]["_cutoff_batches"], [batch])
             self.assertEqual(complete[1]["fps_reason"], "no_frame_samples")
+            self.assertEqual(complete[1]["frame_evidence"], failed["frame_evidence"])
             self.assertIsNone(complete[1]["avg_fps"])
             self.assertIs(read(), complete)
             self.assertEqual(query.call_count, 2)
             self.assertEqual([(call.args[2], call.args[3]) for call in batches.call_args_list],
                              [(s, s+dt.timedelta(seconds=5)) for s in (first, second, second)])
+
+    def test_incomplete_archive_never_claims_success(self):
+        now = dt.datetime(2026, 12, 20, tzinfo=dt.timezone.utc)
+        archive = [dict(game_name="A", end=reader.format_utc(now-i*reader.DAY), fps_reason=reason)
+                   for i, reason in enumerate((None, "no_frame_samples", "frame_history_read_failed"), 10)]
+        for timeout, rows, failures in ((False, archive, 1), (True, archive[:2], 0)):
+            history = dict(_archive_timeout=timeout)
+            with patch.object(games, "read_archive_game_sessions", return_value=rows):
+                games.fill_archive_game_sessions(history, now-7*reader.DAY, time.monotonic()+5)
+            self.assertEqual((history["archive_state"], history["failed_count"], history["completed_count"]),
+                             ("budget", failures, 2))
+
+    def test_archive_proof_survives_process_restart_and_changes_with_pid(self):
+        script = """
+import datetime as dt, json, sys, time
+from pathlib import Path
+from unittest.mock import patch
+import smooth_history_reader as s
+from game_live_reader import summarize_game_history
+s.FRAME_CACHE = Path(sys.argv[1])
+now = dt.datetime(2026,12,20,tzinfo=dt.timezone.utc)
+start = now-10*s.DAY
+spans = [(start, start+dt.timedelta(seconds=2), int(sys.argv[2]), "a.exe", "game", "A")]
+h = summarize_game_history(spans, now, sessions_from=now-11*s.DAY)
+with patch.object(s, "read_game_batches", return_value={"games":[]}) as query:
+    s.measure_archive(h["sessions"], spans, time.monotonic()+5, h)
+row, = h["sessions"]
+print(json.dumps([query.call_count, row["frame_evidence"], row["frame_verified_at"], row["fps_reason"]]))
+"""
+        with TemporaryDirectory() as cache:
+            def read(pid):
+                return json.loads(subprocess.check_output([sys.executable, "-B", "-c", script, cache, str(pid)],
+                                                           cwd=Path(__file__).parent))
+            cold, hot, changed = read(1), read(1), read(2)
+            self.assertEqual([cold[0], hot[0], changed[0]], [1, 0, 1])
+            self.assertEqual(cold[1:], hot[1:])
+            self.assertEqual(hot[-1], "no_frame_samples")
+            self.assertNotEqual(hot[1], changed[1])
 
     def test_verified_archive_cache_survives_an_exhausted_refresh_budget(self):
         cutoff = dt.datetime(2026, 11, 21, tzinfo=dt.timezone.utc)

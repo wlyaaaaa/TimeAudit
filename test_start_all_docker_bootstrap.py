@@ -93,7 +93,8 @@ def test_engine_elevates_before_runtime_imports_and_preserves_arguments():
              patch.object(ctypes, "windll", shell, create=True), patch("subprocess.call", return_value=11) as launch:
             namespace = {"__name__": "__main__", "__file__": str(ROOT / "main.py")}
             if admin:
-                exec(prefix, namespace)
+                with patch("threading.Thread.start"):
+                    exec(prefix, namespace)
                 launch.assert_not_called()
             else:
                 with pytest.raises(SystemExit) as result:

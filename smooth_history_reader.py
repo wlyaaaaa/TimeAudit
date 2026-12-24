@@ -2,24 +2,27 @@
 import datetime as dt
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import blake2s
 import json
+import logging
 from math import ceil
 from pathlib import Path, PureWindowsPath
+from tempfile import NamedTemporaryFile
 import time
 
 if __package__:
     from .frame_histogram import FRAME_GAP_SECONDS
     from .game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
-                                   read_game_evidence, summarize_game_history)
-    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+                                   read_game_evidence, summarize_game_history, history_connection, archive_before, query)
+    from .personal_activity_reader import ActivityQueryError, intersect, merge, missing, seconds
     from .runtime_health import HEARTBEAT_FILE
     from .timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 else:
     from frame_histogram import FRAME_GAP_SECONDS
     from game_live_reader import (ARCHIVE_SETUP, FRESH, fill_archive_game_sessions, note_archive_timeout, read_focus,
-                                   read_game_evidence, summarize_game_history)
-    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, query, seconds
+                                   read_game_evidence, summarize_game_history, history_connection, archive_before, query)
+    from personal_activity_reader import ActivityQueryError, intersect, merge, missing, seconds
     from runtime_health import HEARTBEAT_FILE
     from timeaudit_diagnostic_summary import VALID_FRAME_SQL, format_utc, parse_utc
 
@@ -28,7 +31,8 @@ DAY = dt.timedelta(days=1)
 HARDWARE_STEP, GAME_WINDOW, HANG_STEP, HANG_THRESHOLD = 1, 3, 3, 5
 MIN_FRAME_SAMPLES = 55
 FRAME_STATS_VERSION = 2
-_archive_parts = {}
+FRAME_CACHE = Path(__file__).resolve().with_name("log") / "game-frame-sessions"
+logger = logging.getLogger(__name__)
 MICRO, SEVERE = 50, 100
 GAME_EDGE_SECONDS = 2  # AHK confirms foreground every 2s, hardware samples every 1s.
 RECORDING_TAIL_SECONDS = 42  # AHK seals at 30s, checks every 2s, and the ingester polls every 10s.
@@ -218,6 +222,7 @@ SQL = GAME_HISTOGRAMS + """
          h.measurement_quality#>>'{frame_source,exe}' AS exe_txt
   FROM b JOIN public.fact_system_hardware h
     ON h.timestamp BETWEEN b.e-interval '1 day' AND b.e-interval '1 microsecond'
+  OFFSET 0  -- Evaluate JSON fields once per sample, before the repeated histogram checks.
 ), hw_ev AS MATERIALIZED (
   SELECT r.at, r.name, r.pid, r.basis, r.valid_frame,
          r.current_fps, r.average_fps, r.frametime_jitter, r.fps_capture_status,
@@ -235,7 +240,7 @@ SQL = GAME_HISTOGRAMS + """
   FROM hw_raw r
   CROSS JOIN LATERAL (
     SELECT CASE WHEN r.hist ? 'seconds' THEN (r.hist->>'seconds')::float8
-                ELSE extract(epoch FROM (r.hist->>'end')::timestamptz - (r.hist->>'start')::timestamptz)::float8 END AS hist_sec
+                ELSE extract(epoch FROM (r.hist->>'end')::timestamptz - (r.hist->>'start')::timestamptz)::float8 END AS hist_sec OFFSET 0
   ) s1
   CROSS JOIN LATERAL (
     SELECT (r.hist IS NOT NULL
@@ -243,7 +248,7 @@ SQL = GAME_HISTOGRAMS + """
             AND (r.hist->>'frame_count')::bigint >= 0
             AND r.hist->>'source' IN ('rtss','presentmon')
             AND (r.hist->>'end')::timestamptz > (r.hist->>'start')::timestamptz
-            AND NOT (r.hist ? 'seconds' AND r.disp_null)) AS hist_ok
+            AND NOT (r.hist ? 'seconds' AND r.disp_null)) AS hist_ok OFFSET 0
   ) s2
   LEFT JOIN public.frame_submission_evidence f
     ON r.ev_eligible AND NOT s2.hist_ok AND r.try_fse
@@ -694,27 +699,75 @@ def measure_sessions(sessions, games, data, samples, events, coverage, batch_pea
             row.update(low_fps=fps, low_fps_reason=None if fps is not None else "frame_histogram_coverage_gap")
 
 
+def _frame_key(row, local, crossing=False, versions=None):
+    proof = [row["game_name"], row["start"], row["end"], row["active_spans"], sorted(local),
+             FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, FRAME_STATS_VERSION, crossing, versions]
+    row["frame_evidence"] = blake2s(json.dumps(proof, default=str).encode()).hexdigest()
+    return row["frame_evidence"]
+
+
+def _frame_file(row, recent=False):
+    slot = json.dumps([row["game_name"], row["end"], recent]).encode()
+    return FRAME_CACHE / (blake2s(slot).hexdigest() + ".json")
+
+
+def _cached(path, token):
+    try:
+        value = json.loads(path.read_bytes())
+        row = value["row"]
+        if (row["frame_evidence"] == token and row.get("frame_verified_at")
+                and row.get("fps_reason") != "frame_history_read_failed"):
+            return value
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.warning("game_cache_read_failed slot=%s", path.name)
+
+
+def _save(path, proof):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            tmp.write(json.dumps(proof, separators=(",", ":")).encode())
+        Path(tmp.name).replace(path)
+    except OSError:
+        logger.warning("game_cache_write_failed slot=%s", path.name, exc_info=True)
+
+
 def measure_archive(rows, evidence, deadline, history):
     games = game_spans(evidence)
+    if len(rows) < 4:
+        return _measure_group(rows, games, deadline, history)
+    # Keep the longest cold reads on separate connections. Warm groups never start psql.
+    groups = [[], [], []]
+    for row in sorted(rows, key=lambda r: -r["seconds"]):
+        min(groups, key=lambda group: sum(r["seconds"] for r in group)).append(row)
+
+    def read(group):
+        with history_connection(max(.01, deadline-time.monotonic())):
+            return _measure_group(group, games, deadline, history)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(read, group) for group in groups[1:]]
+        complete = _measure_group(groups[0], games, deadline, history)
+        return all([job.result() for job in jobs]) and complete
+
+
+def _measure_group(rows, games, deadline, history):
     until = parse_utc(history["at"])
     cutoff = (until-30*DAY).timestamp()
-    # Keep successful work across retries, but allow historical corrections on refresh.
-    now = time.monotonic()
-    for token, (expires, _) in list(_archive_parts.items()):
-        if expires <= now:
-            _archive_parts.pop(token, None)
     complete = True
     for row in rows:
         spans = row["active_spans"]
         a, b = spans[0][0], spans[-1][1]
         local = [g for g in games if g[2] == row["game_name"] and a <= g[0].timestamp() < g[1].timestamp() <= b]
         crossing = a <= cutoff+3600 and cutoff < b
-        token = (row["game_name"], row["start"], tuple(map(tuple, spans)), tuple(local),
-                 FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, FRAME_STATS_VERSION, crossing)
-        cached = _archive_parts.get(token)
-        if cached:
-            row.update(cached[1])
+        token = _frame_key(row, local, crossing)
+        path = _frame_file(row)
+        if cached := _cached(path, token):
+            row.update(cached["row"])
             continue
+        reason = "deadline"
         if time.monotonic() >= deadline:
             history["_archive_timeout"] = True
         else:
@@ -722,11 +775,16 @@ def measure_archive(rows, evidence, deadline, history):
                 _measure_archive_row(row, local, deadline, crossing)
             except ActivityQueryError as error:
                 note_archive_timeout(history, error)
+                reason = (str(error), error.diagnostic.get("stage"), error.diagnostic.get("sqlstate"))
             else:
+                row["frame_verified_at"] = format_utc(dt.datetime.now(dt.timezone.utc))
                 if b < until.timestamp() - RECORDING_TAIL_SECONDS:
-                    _archive_parts[token] = (now + 3600, dict(row))
+                    _save(path, dict(row=row))
                 continue
         complete = False
+        logger.warning("archive_frame_failed game=%s start=%s end=%s reason=%s remaining=%.3f",
+                       row["game_name"], row["start"], row["end"], reason, deadline-time.monotonic())
+        row.pop("frame_verified_at", None)
         row.update(avg_fps=None, low_fps=None, game_events=None, sample_count=0, bucket_seconds=GAME_WINDOW,
                    low_fps_measured=None, low_fps_covered_seconds=None,
                    game_events_measured=None, game_events_covered_seconds=None, game_event_spans=None,
@@ -1010,11 +1068,11 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
             # The rolling cutoff may hide the actual start of the oldest game.
             indices = [i for i,(s,e,name,*_) in enumerate(games)
                        if name == row['game_name'] and e <= parse_utc(row['end'])]
-        identity = [(str(games[i][0]), str(games[i][1]), *games[i][2:], versions[i]) for i in indices]
-        token = blake2s(json.dumps([FRAME_GAP_SECONDS, MIN_FRAME_SAMPLES, identity]).encode()).hexdigest()
+        token = _frame_key(row, [games[i] for i in indices], versions=[versions[i] for i in indices])
         keep.add(token)
-        cached = parts.get(token)
+        cached = parts.get(token) or _cached(_frame_file(row, True), token)
         if cached and cached['row'].get('frame_stats_version') == FRAME_STATS_VERSION:
+            parts[token] = cached
             row.update({k:v for k,v in cached['row'].items() if k not in row})
             replay(indices, cached)
         else:
@@ -1043,6 +1101,7 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
             last[seq] = max(last.get(seq,0), parse_utc(stamp).timestamp())
         offset = 0
         for key,row,indices,token in group:
+            row["frame_verified_at"] = format_utc(dt.datetime.now(dt.timezone.utc))
             local_ids = range(offset, offset+len(indices))
             proof = dict(row=dict(row), through=max((last.get(i,0) for i in local_ids),default=0),
                          coverage=[[i-offset,spans[i]] for i in local_ids if i in spans],
@@ -1054,6 +1113,7 @@ def read_game_parts(games, sessions, lower, until, deadline, parts):
             replay(indices, proof)
             if row['start'] and parse_utc(row['end']) < until-dt.timedelta(seconds=RECORDING_TAIL_SECONDS):
                 parts[token] = proof
+                _save(_frame_file(row, True), proof)
             offset += len(indices)
     return coverage, peaks, batch_peaks, untimed, isolated, through
 
@@ -1082,6 +1142,11 @@ def _read_smooth_totals(sql, lower, until, deadline):
 
 def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=None):
     """Read game sessions plus observed events for 24 hours and seven Beijing calendar days."""
+    with history_connection(timeout), ThreadPoolExecutor(max_workers=1) as pool:
+        return _read_smooth_history(until, timeout, parts, evidence_parts, pool)
+
+
+def _read_smooth_history(until, timeout, parts, evidence_parts, pool):
     until = until or dt.datetime.now(dt.timezone.utc)
     if until.utcoffset() is None:
         raise ValueError("until must include a timezone")
@@ -1090,9 +1155,27 @@ def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=No
     midnight = until.astimezone(CST).replace(hour=0, minute=0, second=0, microsecond=0)
     week = midnight - 6 * DAY
     lower = until - 7 * DAY
-    evidence = read_game_evidence(lower, until, timeout=min(16, timeout / 2), parts=evidence_parts)
+    history = dict(at=format_utc(until))
+    def measure(rows, evidence):
+        return measure_archive(rows, evidence, deadline, history)
+
+    def load_archive():
+        path = FRAME_CACHE / "anchors.json"
+        try:
+            index = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            index = {}
+        old = index.get("anchors")
+        with history_connection(timeout):
+            rows = archive_before(lower, deadline, measure, index)
+        if index.get("anchors") is not old:
+            _save(path, index)
+        return rows
+
+    archive_job = pool.submit(load_archive) if parts is not None else None
+    evidence = read_game_evidence(lower, until, timeout=min(25, timeout / 2), parts=evidence_parts)
     games = game_spans(evidence)
-    history = summarize_game_history(evidence, until, sessions_from=lower)
+    history.update(summarize_game_history(evidence, until, sessions_from=lower))
     excluded = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "away")
     excluded_json = json.dumps([dict(s=format_utc(s),e=format_utc(e)) for s,e in excluded])
     sessions = {SESSION_KEYS[i] if i < len(SESSION_KEYS) else str(i): row
@@ -1221,8 +1304,10 @@ def read_smooth_history(until=None, *, timeout=20, parts=None, evidence_parts=No
     window = {"from":format_utc(start),"to":format_utc(until)}
     if not split:
         measure_sessions(sessions, games, data, samples_by_seq, events_by_seq, coverage_by_seq, batch_peaks, isolated)
-    fill_archive_game_sessions(history, lower, deadline, recent=evidence,
-                               measure=lambda rows, evidence: measure_archive(rows, evidence, deadline, history))
+        for row in sessions.values():
+            _frame_key(row, [games[i] for i in session_sequences(row, games)])
+            row["frame_verified_at"] = format_utc(dt.datetime.now(dt.timezone.utc))
+    fill_archive_game_sessions(history, lower, deadline, recent=evidence, measure=measure, pending=archive_job)
     cutoff = (until-30*DAY).timestamp()
     for row in history.get("sessions", ()):
         windows = row.pop("_cutoff_batches", ())
