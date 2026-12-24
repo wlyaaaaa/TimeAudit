@@ -62,6 +62,17 @@ def test_frame_policy_migration_insert_and_reread():
     UPDATE hardware_frame_minute SET ft=1008, ready=(m<>:'a'::timestamptz) WHERE samples>0;
     """ + install + r"""
     SELECT 'retry',array_agg(ft ORDER BY m),sum(window_sum),sum(measured_seconds) FROM hardware_frame_minute WHERE samples>0 AND ready;
+    -- A full half-hour must compute the counter window once, not once per joined row.
+    SELECT :'a'::timestamptz + interval '1 day' AS b \gset
+    INSERT INTO fact_system_hardware(timestamp,measurement_quality)
+    SELECT t,jsonb_build_object('game_frame_histogram',jsonb_build_object(
+        'start',t-interval '1s','end',t,'frame_count',60,'seconds',1,'source','rtss'))
+    FROM generate_series(:'b'::timestamptz + interval '1s', :'b'::timestamptz + interval '1798s', interval '1s') t;
+    ANALYZE fact_system_hardware;
+    \echo slot_plan
+    EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON)
+    SELECT * FROM public.frame_slot_stats(:'b', :'b'::timestamptz + interval '30 minutes' - interval '1us',
+                                          '-infinity', 'infinity');
     """
     run = subprocess.run(["docker", "run", "--rm", "--pull=never", "--network=none", "--user=postgres", "-i",
                           "postgres:15-alpine", "sh", "-ec", """
@@ -74,6 +85,11 @@ def test_frame_policy_migration_insert_and_reread():
     assert "backfill|2|0|2|50|90" in run.stdout
     for stage in ("trigger", "retry"):
         assert stage + "|{NULL,120,620,700}|320|4" in run.stdout
+    nodes = [json.loads(run.stdout.split("slot_plan", 1)[1])[0]["Plan"]]
+    for node in nodes:
+        nodes.extend(node.get("Plans", []))
+    assert any(n["Node Type"] == "CTE Scan" and n["CTE Name"] == "accepted" for n in nodes)
+    assert [(n["Actual Loops"], n["Actual Rows"]) for n in nodes if n["Node Type"] == "WindowAgg"] == [(1, 1798)]
 
 
 @pytest.mark.parametrize("state", [b"", b"created", b"exited\n"])

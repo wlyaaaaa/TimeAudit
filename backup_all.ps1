@@ -120,7 +120,7 @@ $receipt = [ordered]@{
 # Keep the last-run receipt independent of child diagnostics and backup exit status.
 $localStatus = if ($receipt.file_warnings.Count -gt 0 -or $grafanaReceipt.retained_previous_backup -or $grafanaReceipt.local_snapshot_status -eq 'retained_previous') { 'retained_previous' } else { 'complete' }
 if ($dbExit -ne 0 -or ($grafanaExit -ne 0 -and $grafanaReceipt.local_snapshot_status -notin @('complete','retained_previous'))) { $localStatus = 'failed' }
-$cloudStatus = if ($paused) { $null } elseif ($grafanaReceipt.cloud_sync_status -in @('complete','failed')) { $grafanaReceipt.cloud_sync_status } elseif ($grafanaExit -eq 0 -and -not $grafanaReceipt.retained_previous_backup) { 'complete' } else { $null }
+$cloudStatus = if ($paused) { 'paused_on_demand' } elseif ($grafanaReceipt.cloud_sync_status -in @('complete','failed')) { $grafanaReceipt.cloud_sync_status } elseif ($grafanaExit -eq 0 -and -not $grafanaReceipt.retained_previous_backup) { 'complete' } else { $null }
 $databaseReasons = @(
     'backup_command_failed','backup_command_timed_out','backup_command_unavailable','docker_unavailable',
     'insufficient_destination_space','antivirus_blocked','antivirus_removed',

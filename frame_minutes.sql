@@ -100,7 +100,7 @@ LANGUAGE sql STABLE AS $$
     ), ordered AS (
         SELECT timestamp,x,(x->>'start')::timestamptz AS a,(x->>'end')::timestamptz AS b
         FROM raw WHERE x IS NOT NULL AND (x->>'start')::timestamptz>=first_at AND (x->>'end')::timestamptz<=last_at
-    ), accepted AS (
+    ), accepted AS MATERIALIZED (
         SELECT timestamp,x,(public.frame_take(a,b) OVER (ORDER BY a,b,timestamp ROWS UNBOUNDED PRECEDING))[2] AS finish
         FROM ordered
     )
@@ -152,6 +152,9 @@ RETURNS real LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
         (SELECT max((bin->>0)::real)/1000 FROM jsonb_array_elements(q->'game_frame_histogram'->'bins') bin)
         ELSE last_ms END
 $$;
+
+-- Match the collector's lock order: source first, then its minute trigger target.
+LOCK TABLE public.fact_system_hardware, public.fact_window_hang_probe IN SHARE ROW EXCLUSIVE MODE NOWAIT;
 
 -- Invalidate pre-migration minutes only once. A retry resumes unfinished slots.
 ALTER TABLE public.hardware_frame_minute ADD COLUMN IF NOT EXISTS fps_estimated boolean;
@@ -328,7 +331,6 @@ UPDATE public.hardware_frame_minute SET ready=false
 WHERE ready AND m BETWEEN date_trunc('minute', statement_timestamp()) - interval '30 days'
             AND date_trunc('minute', statement_timestamp());
 \endif
-LOCK TABLE public.fact_system_hardware, public.fact_window_hang_probe IN SHARE ROW EXCLUSIVE MODE NOWAIT;
 CREATE OR REPLACE TRIGGER frame_add AFTER INSERT ON public.fact_system_hardware
 FOR EACH ROW EXECUTE FUNCTION public.frame_add_sample();
 -- main.auto_retention_cleanup issues this DELETE even when it finds no expired probes.

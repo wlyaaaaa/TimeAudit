@@ -148,7 +148,8 @@ def database_health() -> dict:
 def grafana_paused() -> bool:
     """A profiled service may never have been created. Probe failure isn't a pause."""
     try:
-        result = subprocess.run([shutil.which("docker.exe") or "docker", "ps", "-a",
+        docker = shutil.which("docker.exe") or r"C:\Program Files\Docker\Docker\resources\bin\docker.exe"
+        result = subprocess.run([docker, "ps", "-a",
                                  "--filter", "name=^/audit-grafana$", "--format", "{{.State}}"],
                                 capture_output=True, timeout=4, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return result.returncode == 0 and result.stdout.strip() in (b"", b"created", b"exited")

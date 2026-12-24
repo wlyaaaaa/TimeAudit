@@ -119,7 +119,7 @@ def test_paused_backup_skips_dashboard_only(tmp_path, db_exit):
     result = subprocess.run(["powershell", "-NoProfile", "-File", str(entry)], capture_output=True, timeout=20)
     assert result.returncode == db_exit, result.stderr
     run = json.loads((tmp_path / "log/backup-last-run.json").read_text(encoding="utf-8"))
-    assert run["cloud_sync_status"] is None and "按需停用" in run["summary"]
+    assert run["cloud_sync_status"] == "paused_on_demand" and "按需停用" in run["summary"]
     log = tmp_path / "log/backup.log"
     assert "paused_on_demand" in log.read_text(encoding="utf-8-sig")
     assert timeaudit_health.daily_backup_receipt(log)["daily_backup_status"] == ("failed" if db_exit else "complete")
