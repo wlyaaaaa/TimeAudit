@@ -3,6 +3,7 @@ import datetime as dt
 import json
 from pathlib import Path
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -174,10 +175,36 @@ def format_headline(snapshot):
         missed.update(short_text=short, explanation_text=explanation, text=f"{short}（{explanation}）")
 
 
-def publish_available_core(snapshot, config, output, keys):
+def local_grafana(config, service):
+    if service.get("reason") == "paused_on_demand" or not config.get("grafana_url"):
+        return None
+    # A missing or stale watchdog result doesn't guarantee the Docker port is open.
+    try:
+        with socket.create_connection(("127.0.0.1", 43000), timeout=0.1):
+            return config["grafana_url"].rstrip("/")
+    except OSError:
+        return None
+
+
+def set_dashboard_links(owner, grafana):
+    if "dashboard_records" not in owner:
+        return
+    state = "已有看板定义" if grafana else "Grafana 已平时停用，点此看恢复口令或让 AI 临时启动"
+    records = [dict(row, state_text=state, local_open=dict(row["local_open"],
+        value=f"{grafana}/d/{row['uid']}" if grafana else "https://grafana.wly0829.cn"))
+        for row in owner["dashboard_records"]]
+    owner["dashboard_records"] = records
+    owner["dashboard_open"] = [dict(row, href=row["local_open"]["value"]) for row in records] if grafana else []
+    owner["metrics"]["dashboard_open"] = owner["dashboard_open"]
+    owner["times"]["dashboard_open"] = owner["times"]["dashboards"]
+    owner["scopes"]["dashboard_open"] = owner["scopes"]["dashboards"]
+
+
+def publish_available_core(snapshot, config, output, keys, grafana):
     if not any(snapshot["times"].get(key) for key in keys):
         return False
-    # Each audience keeps its own prior optional values and observation times.
+    # The site uses owner links only when both views share the same publication time.
+    at = dt.datetime.now(dt.timezone.utc).isoformat()
     for key in ("owner_output", "live_output"):
         path = config[key]
         try:
@@ -186,13 +213,15 @@ def publish_available_core(snapshot, config, output, keys):
             previous = {}
         if not isinstance(previous, dict):
             previous = {}
-        current = dict(previous, v=snapshot["v"], scope=snapshot["scope"], at=dt.datetime.now(dt.timezone.utc).isoformat())
+        current = dict(previous, v=snapshot["v"], scope=snapshot["scope"], at=at)
         current.setdefault("artifacts", [])
         current["automatic_results"] = snapshot["automatic_results"]
         for group in ("metrics", "times", "scopes", "event_times"):
             saved = previous.get(group)
             current[group] = dict(saved if isinstance(saved, dict) else {}, **snapshot[group])
         retain_failed(current, path, previous=previous)
+        if key == "owner_output":
+            set_dashboard_links(current, grafana)
         format_headline(current)
         write(path, current)
         if key == "live_output":
@@ -285,6 +314,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
     else:
         started = time.monotonic()
         snapshot["automatic_results"] = automatic_results()
+        grafana = local_grafana(config, snapshot["automatic_results"].get("23", {}))
         stage("automatic", started, True)
         snapshot["event_times"] = {}
         deadline = time.monotonic()+26  # Keep time for publishing within the watchdog's 35-second cap.
@@ -321,7 +351,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         def publish(name, keys):
             started = time.monotonic()
             try:
-                written = publish_available_core(snapshot, config, output, keys)
+                written = publish_available_core(snapshot, config, output, keys, grafana)
             except (OSError, ValueError):
                 written = False
             stage(name, started, written)
@@ -399,19 +429,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         retain_failed(owner, config["owner_output"])
         for view in (snapshot, owner):
             format_headline(view)
-        if "dashboard_records" in owner:
-            service = snapshot["automatic_results"].get("23", {})
-            if service.get("reason") == "paused_on_demand":
-                owner["dashboard_records"] = [dict(row, state_text=service["detail"]) for row in owner["dashboard_records"]]
-                owner["dashboard_open"] = []
-            else:
-                grafana = config["grafana_url"].rstrip("/")
-                owner["dashboard_records"] = [dict(row, local_open=dict(row["local_open"], value=f"{grafana}/d/{row['uid']}"))
-                    for row in owner["dashboard_records"]]
-                owner["dashboard_open"] = [dict(row, href=row["local_open"]["value"]) for row in owner["dashboard_records"]]
-            owner["metrics"]["dashboard_open"] = owner["dashboard_open"]
-            owner["times"]["dashboard_open"] = owner["times"]["dashboards"]
-            owner["scopes"]["dashboard_open"] = owner["scopes"]["dashboards"]
+        set_dashboard_links(owner, grafana)
         write(config["owner_output"], owner)
     write(config["static_output" if static else "live_output"], snapshot)
     write(output, snapshot)
