@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import threading
 import time
+from unittest.mock import MagicMock
 import pytest
 
 import automatic_results_lane3 as lane
@@ -117,10 +118,50 @@ def test_paused_health_and_snapshot(tmp_path, monkeypatch, state):
     assert live.read(output)["automatic_results"]["23"]["state"] == "ok"
     view = live.read(owner)
     assert view["dashboard_open"] == [] and view["metrics"]["dashboards"]["count"] >= 7
-    assert all("按需停用" in row["state_text"] for row in view["dashboard_records"])
+    assert "按需停用" in view["automatic_results"]["23"]["detail"]
+    assert all("停用" in row["state_text"] and "恢复口令" in row["state_text"] for row in view["dashboard_records"])
+    assert all(row["local_open"]["value"] == "https://grafana.wly0829.cn" for row in view["dashboard_records"])
     paths = subprocess.check_output(["git", "-C", str(ROOT), "ls-files", "-z", "grafana_dashboards/*.json"])
     for path in paths.decode().strip("\0").split("\0"):
         assert json.loads((ROOT / path).read_text(encoding="utf-8-sig"))["uid"]
+
+
+def test_dashboard_links_follow_port_when_watchdog_lags(tmp_path, monkeypatch):
+    root = "http://127.0.0.1:43000"
+    cfg, output, owner = (tmp_path / name for name in ("cfg", "out", "owner"))
+    live.write(cfg, dict(live_output=str(tmp_path / "public"), owner_output=str(owner),
+                         clipboard_db=str(tmp_path / "absent"), grafana_url=root + "/"))
+    monkeypatch.setattr(live, "automatic_results", lambda: {"23": {"state": "ok"}})
+    monkeypatch.setattr(live, "query", lambda sql, *a, **k: [[1, 2, None]] if "json_build_array" in sql and "CollectionGap" not in sql else [])
+    monkeypatch.setattr(live, "definition_dates", lambda *a: {})
+    connect = MagicMock()
+    monkeypatch.setattr(live.socket, "create_connection", connect)
+    now = dt.datetime.now(dt.timezone.utc)
+    write = live.write
+
+    def check_write(path, view):
+        if str(path) == str(owner) and "dashboard_records" in view:
+            for row in view["dashboard_records"]:
+                if running:
+                    assert row["local_open"]["value"] == f"{root}/d/{row['uid']}"
+                else:
+                    assert row["local_open"]["value"] == "https://grafana.wly0829.cn"
+                    assert "恢复口令" in row["state_text"] and "AI 临时启动" in row["state_text"]
+        write(path, view)
+
+    monkeypatch.setattr(live, "write", check_write)
+    for running in (True, False):
+        connect.reset_mock()
+        connect.side_effect = None if running else ConnectionRefusedError
+        live.export_snapshot(lambda _: aggregate_fixture(), now-dt.timedelta(days=1), now, output, config_path=cfg)
+        connect.assert_called_once_with(("127.0.0.1", 43000), timeout=0.1)
+        public, private = live.read(output), live.read(owner)
+        assert public["at"] == private["at"]
+        assert len(public["dashboard_records"]) == len(private["dashboard_records"]) >= 7
+        assert all(row["local_open"]["guard"] == "owner" and row["local_open"]["value"] is None
+                   for row in public["dashboard_records"])
+        assert private["metrics"]["dashboard_open"] == private["dashboard_open"]
+        assert bool(private["dashboard_open"]) == running
 
 
 def test_no_false_pause_when_probe_fails(monkeypatch):
