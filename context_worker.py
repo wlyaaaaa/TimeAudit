@@ -7,6 +7,7 @@ import psutil
 import os
 import re
 
+from game_live_reader import read_focus
 from lifecycle_worker import check_process_elevation, check_file_signature, unknown_executable_path
 
 user32 = ctypes.windll.user32
@@ -226,6 +227,15 @@ class WindowStateTracker:
         self.last_start_time = None
 
     async def sample_foreground(self, timestamp):
+        last_start = self.last_start_time
+        health, sampled, _ = await asyncio.to_thread(read_focus, timestamp)
+        if self.last_start_time != last_start:
+            return False  # A resume reset the tracker during the heartbeat read.
+        if sampled is not None and health.get("locked") is True:
+            # focus_since may include idle time before the first confirmed lock.
+            self.mark_sleep_boundary(sampled)
+            return True
+
         fast_info = self.check_foreground_window_fast()
         if not fast_info:
             return False
@@ -237,7 +247,6 @@ class WindowStateTracker:
             or fast_info["window_mode"] != self.last_mode
         ):
             now = timestamp
-            last_start = self.last_start_time
             metadata = await asyncio.to_thread(self.harvest_process_metadata, fast_info["os_pid"])
             if self.last_start_time != last_start:
                 return False  # A concurrent resume reset this pre-sleep observation.
