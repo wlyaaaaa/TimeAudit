@@ -719,13 +719,17 @@ function Write-WatchdogOutcome {
     $target=Join-Path $PSScriptRoot 'log\watchdog_outcome.json'
     if ($Database -and $Database.status -cin @('healthy','stale','degraded','unavailable')) {
         $payload.database = @{status=$Database.status}
+        if ($Database.at) { $payload.database.at = $Database.at }
         $age = $Database.age_seconds
         if ($age -is [decimal] -or $age -is [double] -or $age -is [long] -or $age -is [int]) { $payload.database.age_seconds = $age }
         if ($Database.reason -cin @('database_evidence_unavailable','invalid_database_evidence','docker_unavailable','probe_failed')) {
             $payload.database.reason = $Database.reason
         }
     }
-    if ($Grafana) { $payload.grafana = @{at=$payload.checked_at_utc; status=$Grafana.status; reason=$Grafana.reason} }
+    if ($Grafana) {
+        $at = if ($Grafana.at) { $Grafana.at } else { $payload.checked_at_utc }
+        $payload.grafana = @{at=$at; status=$Grafana.status; reason=$Grafana.reason}
+    }
     elseif (Test-Path -LiteralPath $target) { $payload.grafana = (Get-Content -LiteralPath $target -Raw | ConvertFrom-Json).grafana }
     $temporary=$target+'.'+$PID+'.tmp'
     try {
@@ -738,6 +742,7 @@ function Confirm-WatchdogHealth {
     $start=New-Object Diagnostics.ProcessStartInfo
     $start.FileName=$pyConsole
     $start.Arguments='-B "'+(Join-Path $PSScriptRoot 'timeaudit_health.py')+'" --core-only'
+    $start.EnvironmentVariables['TIMEAUDIT_WATCHDOG_EVIDENCE']='1'
     $start.UseShellExecute=$false;$start.CreateNoWindow=$true
     $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
     $process=New-Object Diagnostics.Process;$process.StartInfo=$start
@@ -756,7 +761,25 @@ function Confirm-WatchdogHealth {
         $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
         # Include Windows Python startup in addition to the bounded component probes.
         $failureReason = 'health_timeout'
-        if(-not $process.WaitForExit(20000)){$process.Kill();$process.WaitForExit();throw 'health_timeout'}
+        if(-not $process.WaitForExit(20000)){
+            $process.Kill()
+            $process.WaitForExit()
+            # Only complete, timestamped results from this probe belong to this receipt.
+            $evidence = @{}
+            if ($err.Wait(250)) {
+                foreach ($line in $err.Result -split '\r?\n') {
+                    if ($line -cmatch '^(grafana|database) (\{.+\})$') {
+                        $key = $Matches[1]
+                        $row = $Matches[2] | ConvertFrom-Json -ErrorAction SilentlyContinue
+                        if ($row.at -and $row.status -cin @('healthy','stale','degraded','unavailable')) {
+                            $evidence[$key] = $row
+                        }
+                    }
+                }
+            }
+            Write-WatchdogOutcome 'unavailable' @() $failureReason -Grafana $evidence.grafana -Database $evidence.database
+            return $false
+        }
         $failureReason = 'health_output_invalid'
         $text=$out.GetAwaiter().GetResult();$null=$err.GetAwaiter().GetResult()
         if($text.Length -gt 65536 -or $process.ExitCode -notin @(0,2)){throw 'health_output_invalid'}
@@ -843,7 +866,8 @@ function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveS
             Log 'live snapshot file updated'
             return 'updated'
         }
-        Log ('live snapshot file not updated; export exit={0}' -f $liveProcess.ExitCode)
+        if ($updated) { Log ('live snapshot partially updated; export exit={0}' -f $liveProcess.ExitCode) }
+        else { Log ('live snapshot file not updated; export exit={0}' -f $liveProcess.ExitCode) }
         return 'failed'
     } catch {
         Log ('live snapshot export failed: {0}' -f $_.Exception.GetBaseException().GetType().Name)

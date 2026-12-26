@@ -1,7 +1,6 @@
 """Bounded, read-only health shared by the UI, diagnostic skill and watchdog."""
 from __future__ import annotations
 import argparse
-import asyncio
 import concurrent.futures
 import datetime as dt
 import json
@@ -11,6 +10,7 @@ import re
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -84,6 +84,7 @@ def _run(command: list[str], *, sql: str | None = None, timeout: int = 5) -> dic
 
 
 def _database_row(sql: str):
+    import asyncio
     try:
         import asyncpg
         from db_config import local_dsn
@@ -420,9 +421,13 @@ def build_health(*, core_only: bool = False) -> dict:
         except Exception:
             return {"status": "unavailable", "reason": "probe_failed"}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        futures = {key: executor.submit(safe_probe, job) for key, job in jobs.items()}
-        components = {}
-        for key, future in futures.items():
+        # Start slow dependencies while the other workers read small receipts.
+        first = ("grafana", "database") if core_only else ()
+        order = (*first, *(key for key in jobs if key not in first))
+        futures = {executor.submit(safe_probe, jobs[key]): key for key in order}
+        components = dict.fromkeys(jobs)
+        for future in concurrent.futures.as_completed(futures):
+            key = futures[future]
             try:
                 value = future.result()
                 if not isinstance(value, dict) or value.get("status") not in {"healthy", "degraded", "unavailable", "stale"}:
@@ -431,6 +436,12 @@ def build_health(*, core_only: bool = False) -> dict:
             except Exception:
                 # One broken sensor must not discard the other components.
                 components[key] = {"status": "unavailable", "reason": "component_probe_failed"}
+            if key in first and os.environ.get("TIMEAUDIT_WATCHDOG_EVIDENCE") == "1":
+                # The watchdog can still use completed checks if another one stalls.
+                result = components[key]
+                evidence = {k: result[k] for k in ("status", "reason", "age_seconds") if k in result}
+                evidence["at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+                print(key, json.dumps(evidence, allow_nan=False), file=sys.stderr, flush=True)
     failed = [key for key, value in components.items() if value.get("status") != "healthy"]
     file_warnings = components.get("backup", {}).get("file_warnings", [])
     warnings = ([{"component": "backup", "reason": "backup_file_warnings", "file_warning_count": len(file_warnings)}]

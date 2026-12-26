@@ -76,11 +76,11 @@ If the tracked snapshot has pending edits or the check is unavailable, the
 static snapshot and its mirror stay untouched.
 Both audience contracts read these facts and their measurement times from
 `timeaudit.retained`, with the existing two-day freshness threshold. These exact
-queries stay outside the two-minute refresh's 35-second process bound.
-The existing watchdog refreshes live facts every two minutes with a 35-second
-process bound. The headline, day history, activity counts, storage sizes and
-retention date each use a separate read-only connection through the collector's
-existing local configuration. Both time windows use bound parameters. Missing
+queries stay outside the live export's 35-second process bound.
+The one-minute watchdog checks whether the last snapshot is still within
+120 seconds. When due, an export has a 35-second process bound. The headline,
+day history, activity counts, storage sizes and retention date use read-only
+queries that can reuse the same local session. Both time windows use bound parameters. Missing
 runtime support or configuration keeps the original container reader.
 The headline and day history publish first. Successful activity, size and
 retention reads publish together before local file reads, preserving each
@@ -92,6 +92,13 @@ viewer definition dates come from the corresponding source files' Git history.
 The viewer and both dashboard groups share one Git history read. If it fails,
 the dashboard groups still read independently. Clipboard counts use event
 metadata only, with the first and last event times taken from the existing index.
+The private local snapshot alone keeps the file identity, last row number and
+event ID alongside the observation time. The next read verifies the file, the
+saved row and the matching count timestamps, then adds only newly appended
+events. The anchor and counts share one read-only SQLite transaction. Row
+numbers can have holes and event times can repeat. Missing or mismatched
+evidence forces a full count. The cursor stays outside the displayed metrics
+and both public copies.
 Private paths and owner output locations come from ignored `live.local.json`
 (a link to the private companion), or explicit `--live-config <JSON>`.
 No new task or resident collector is installed. The regular diagnostic interface

@@ -36,6 +36,12 @@ The GUI status entry, AI health entry and watchdog acceptance use the same
 health provider. The watchdog launches its bounded health probe at Normal
 priority when the launcher is running at a lower priority. This keeps the
 probe from inheriting the scheduled task's background priority under CPU load.
+Disk priority stays unchanged. The 20-second watchdog probe starts Grafana and
+database checks alongside the heartbeat reads. If another check stalls, the
+watchdog still reports `unavailable` / `health_timeout`. It keeps each completed
+database or Grafana result with its own `at` time, so a database age describes
+that observation, not the later timeout. Without a new Grafana result, the
+previous result retains its original time.
 Full health runs the blackbox's coverage-only read in native Windows PowerShell
 to keep the six-second probe usable under CPU load.
 `--core-only` deliberately excludes backup/blackbox/previous
@@ -420,7 +426,8 @@ and leave production dependencies unchanged when installing test-only packages.
 live snapshot outcome: started=<守护本轮起时> ended=<导出结束时> status=<结果>。
 时间带时区；updated 表示导出退出 0 且本次确实写入快照，
 partial_timeout 表示超时前已写入本轮部分读数，timeout 表示超时且未写入，
-failed 表示报错或未确认写入。快照仍新、另一轮正在导出时照旧跳过；
+failed 表示报错或未确认写入。若报错前曾写入部分结果，同轮日志另记 partially updated。
+快照仍新、另一轮正在导出时照旧跳过。
 守护健康状态及计划任务退出码各自沿用原口径。
 
-现有项目快照各版的 `automatic_results` 输出 21–24：数据库提交、CSV 入库、Grafana 自检、待写样本补入。数据库发布流程另保留最近失败阶段和时刻（`log/*_failure_lane3.json`）；既有成功心跳仍用于判最近写成。CSV 复用原入库结果及待入份数，Grafana 复用守护 `watchdog_outcome.json` 的实际自检，其他自检中断时保留原 Grafana 结果时刻。Grafana 给服务结果，逐张看板没有出图回执。
+现有项目快照各版的 `automatic_results` 输出 21–24：数据库提交、CSV 入库、Grafana 自检、待写样本补入。数据库发布流程另保留最近失败阶段和时刻（`log/*_failure_lane3.json`）；既有成功心跳仍用于判最近写成。CSV 复用原入库结果及待入份数，Grafana 复用守护 `watchdog_outcome.json` 的实际自检。整轮超时时，已完成的 Grafana 和数据库自检各留本轮实测时刻；没读到 Grafana 才保留上次的结果和时刻。Grafana 给服务结果，逐张看板没有出图回执。

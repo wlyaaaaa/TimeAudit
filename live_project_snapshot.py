@@ -1,4 +1,5 @@
 """Small payload-free project facts, exported by the existing diagnostic producer."""
+from contextlib import closing
 import datetime as dt
 import json
 from pathlib import Path
@@ -37,7 +38,9 @@ def write(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False)+"\n"
-    if path.exists() and path.read_text(encoding="utf-8") == payload:
+    # Each live publication already has a new measurement timestamp. Only
+    # static snapshots need a read-back to preserve unchanged file times.
+    if "automatic_results" not in value and path.exists() and path.read_text(encoding="utf-8") == payload:
         return
     temporary = path.with_suffix(".tmp")
     temporary.write_text(payload, encoding="utf-8")
@@ -237,6 +240,30 @@ def source_size():
         code_lines=sum(len(p.read_text("utf-8-sig").splitlines()) for p in code))
 
 
+def clipboard_prefix(conn, owner, identity):
+    # events is append-only. Historical rowids have holes, and timestamps
+    # can repeat, so neither the previous count nor a date identifies a row.
+    try:
+        marker = owner["clipboard_cursor"]
+        at = marker["at"]
+        if not identity or marker["file"] != identity or not at or any(
+                owner["times"][key] != at for key in ("clipboard", "clipboard_events", "clipboard_latest")):
+            return None
+        items, events = (owner["metrics"][key] for key in ("clipboard", "clipboard_events"))
+        counts = [events["count"], items["count"], items["text_count"], items["url_count"],
+                  items["file_list_count"], events["skipped"], events["gaps"], events["boundaries"]]
+        if (not all(type(n) is int and n >= 0 for n in counts) or counts[0] != counts[1] + sum(counts[5:])
+                or counts[1] != sum(counts[2:5])):
+            return None
+        position = marker["row"]
+        if type(position) is int and conn.execute(
+                "SELECT event_id FROM events WHERE rowid=?", (position,)).fetchone() == (marker["event"],):
+            return position, counts
+    except (KeyError, TypeError, OverflowError):
+        pass
+    return None
+
+
 def export_snapshot(aggregate, after, until, output, *, static=False, config_path=None, land=False):
     name = "docs/live.snapshot.json"
     if land and (not static or Path(output).resolve() != ROOT / name):
@@ -364,7 +391,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("db_bytes detail_bytes summary_bytes", lambda: put(dict(zip(("db_bytes", "detail_bytes", "summary_bytes"), read_live("SELECT json_build_array(pg_database_size(current_database()),(SELECT sum(pg_total_relation_size(relid)) FROM pg_partition_tree('public.fact_process_activity')),pg_total_relation_size('public.activity_app_hour')+pg_total_relation_size('public.activity_app_day')+pg_total_relation_size('public.activity_system_hour')+pg_total_relation_size('public.activity_system_day'));")[0]))))
         attempt("raw_since", retention_start)
         publish("database", ("context", "db_bytes", "raw_since"))
-        clipboard_latest = clipboard_sampled_at = None
+        clipboard_latest = clipboard_sampled_at = clipboard_cursor = None
         changes = None
         def viewer():
             nonlocal changes
@@ -374,12 +401,21 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             changes = definition_dates(VIEWER, WEBSITE)
             snapshot["event_times"]["viewer"] = changes.get(VIEWER)
         attempt("viewer", viewer)
+        try:
+            previous_owner = read(config["owner_output"])
+        except (OSError, ValueError):
+            previous_owner = None
         def clipboard():
-            nonlocal clipboard_latest, clipboard_sampled_at
+            nonlocal clipboard_latest, clipboard_sampled_at, clipboard_cursor
             database = Path(config["clipboard_db"])
-            with sqlite3.connect(database.as_uri()+"?mode=ro", uri=True, timeout=1) as conn:
+            info = database.stat()
+            identity = f"{info.st_dev}:{info.st_ino}" if info.st_ino else None
+            with closing(sqlite3.connect(database.as_uri()+"?mode=ro", uri=True, timeout=1)) as conn:
                 conn.execute("PRAGMA query_only=ON")
-                row = conn.execute("""
+                conn.execute("BEGIN")
+                prefix = clipboard_prefix(conn, previous_owner, identity)
+                tail = conn.execute("SELECT rowid, event_id FROM events ORDER BY rowid DESC LIMIT 1").fetchone()
+                sql = """
                     SELECT count(*), count(blob_id) FILTER (WHERE event_kind='observation'),
                            count(*) FILTER (WHERE event_kind='observation' AND payload_type='text'),
                            count(*) FILTER (WHERE event_kind='observation' AND payload_type='url'),
@@ -388,7 +424,14 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
                            count(*) FILTER (WHERE event_kind='skip'), count(*) FILTER (WHERE event_kind='gap'),
                            count(*) FILTER (WHERE event_kind='boundary')
                     FROM events
-                """).fetchone()
+                """
+                if prefix:
+                    position, counts = prefix
+                    row = list(conn.execute(sql + " WHERE rowid>?", (position,)).fetchone())
+                    for i, count in zip((0, 1, 2, 3, 4, 7, 8, 9), counts):
+                        row[i] += count
+                else:
+                    row = conn.execute(sql).fetchone()
             at = now()
             earliest = parse_utc(row[5]).astimezone(ZONE).date().isoformat() if row[5] else None
             put(dict(clipboard=dict(text=f"{row[1] or 0} 条（文字 {row[2] or 0}、链接 {row[3] or 0}、文件列表 {row[4] or 0}），最早 {earliest}" if earliest else "0 条",
@@ -406,6 +449,8 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             if row[6]:
                 clipboard_latest = parse_utc(row[6]).astimezone(ZONE).isoformat()
                 clipboard_sampled_at = at
+                if identity and tail:
+                    clipboard_cursor = dict(file=identity, row=tail[0], event=tail[1], at=at)
         attempt("clipboard clipboard_events clipboard_bytes clipboard_temporary", clipboard)
         def dashboards():
             records, artifacts = dashboard_records(changes)
@@ -426,7 +471,11 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             scopes=dict(snapshot["scopes"], clipboard_latest=snapshot["scopes"]["clipboard"]),
             event_times=dict(snapshot["event_times"]))
         retain_failed(snapshot, config["live_output"])
-        retain_failed(owner, config["owner_output"])
+        retain_failed(owner, config["owner_output"], previous=previous_owner)
+        if not clipboard_cursor and owner["times"].get("clipboard_latest") and previous_owner:
+            clipboard_cursor = previous_owner.get("clipboard_cursor")
+        if clipboard_cursor:
+            owner["clipboard_cursor"] = clipboard_cursor
         for view in (snapshot, owner):
             format_headline(view)
         set_dashboard_links(owner, grafana)
