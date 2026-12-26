@@ -105,6 +105,7 @@ ConvertTo-Json -Compress -InputObject @{events=$rows; retained_from=$retained; c
 
 def _sleep_evidence(rows, events, start, end):
     exact, matched, pending, sleeps, wakes = [], [], {}, set(), set()
+    wake_boundaries = []
     left, right = start.timestamp(), end.timestamp()
     boots = [at.timestamp() for at, identity in events if identity in (12, 13, 41)]
     for row in rows:
@@ -117,12 +118,18 @@ def _sleep_evidence(rows, events, start, end):
                 if not 0 < a < b:
                     raise ValueError("invalid recorded sleep bounds")
             except (KeyError, TypeError, ValueError):
-                wakes.add(datetime.fromisoformat(row["at"]).timestamp())
+                b = datetime.fromisoformat(row["at"]).timestamp()
+                wakes.add(b)
             else:
-                if left < b and a < right and not any(a < stamp < b for stamp in boots):
+                if any(a < stamp < b for stamp in boots):
+                    continue
+                if left < b and a < right:
                     exact.append((a, b))
                     sleeps.add(a)
                     wakes.add(b)
+            # A wake outside the window still closes an earlier sleep. Event 1
+            # may be logged late, so prefer its recorded WakeTime.
+            wake_boundaries.append(b)
     for at, identity in events:
         stamp = at.timestamp()
         if identity in (42, 506):
@@ -130,7 +137,7 @@ def _sleep_evidence(rows, events, start, end):
             sleeps.add(stamp)
         elif identity in (107, 507):
             a = pending.pop({107: 42, 507: 506}[identity], None)
-            if a is not None and a < stamp:
+            if a is not None and a < stamp and not any(a < wake < stamp for wake in wake_boundaries):
                 matched.append((a, stamp))
             wakes.add(stamp)
         elif identity in (12, 13, 41):
