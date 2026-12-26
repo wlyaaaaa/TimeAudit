@@ -28,6 +28,7 @@ import argparse
 import contextlib
 import datetime
 import glob
+import hashlib
 import ipaddress
 import json
 import os
@@ -172,7 +173,39 @@ def _normalize_dashboard_value(value, parent_key=None, preserve_ids=False):
 def normalize_dashboard_for_public_backup(dashboard):
     """Remove machine-local ids/SKUs while preserving semantic config ids."""
     # V2 element/config ids participate in references inside the native spec.
-    return _normalize_dashboard_value(dashboard, preserve_ids=is_v2_dashboard(dashboard))
+    public = _normalize_dashboard_value(dashboard, preserve_ids=is_v2_dashboard(dashboard))
+    if not is_v2_dashboard(public):
+        return public
+    panels = {
+        "adfkm96": (11,),
+        "adfkm96-r36-local": (11,),
+        "addmc8x": (4, 6, 7, 8, 9),
+        "addpc9x": (8, 10),
+    }.get(public.get("uid"))
+    if not panels:
+        return public
+
+    # Match only the known quoted literals. Keep other edits visible to the
+    # version check and keep the machine-specific names out of the repository.
+    examples = {
+        "349e8df5ced0fb4759478bc6d4eecb9b764f934ad0b73d3e9c8af5e5e08a52d0": "'exampleclient.exe'",
+        "182a100946ec99e0d584fde58c1179745b8124036cc08e7ca66aab4f8ad4e412": "'🚀 示例加速器'",
+        "e2498f3b793a56ba02281fb52b618a29faa7252250373a8f7169d57fd8b5d197": "'exampletunnel.exe'",
+    }
+
+    def public_literal(match):
+        literal = match[0]
+        return examples.get(hashlib.sha256(literal.encode("utf-8")).hexdigest(), literal)
+
+    for number in panels:
+        panel = public["elements"].get(f"panel-{number}", {}).get("spec", {})
+        for query in panel.get("data", {}).get("spec", {}).get("queries", []):
+            if query.get("spec", {}).get("refId") != "A":
+                continue
+            spec = query["spec"]["query"]["spec"]
+            if isinstance(spec.get("rawSql"), str):
+                spec["rawSql"] = re.sub(r"'(?:[^']|'')*'", public_literal, spec["rawSql"])
+    return public
 
 
 def _dashboard_version(dashboard):
