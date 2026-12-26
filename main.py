@@ -218,9 +218,7 @@ CONTEXT_HEALTH_MAX_AGE_SEC = 15.0
 # Other telemetry keeps its existing 1200-day policy. Activity samples have
 # an independent 60-day policy with durable hour/day summaries (DU3).
 RETENTION_DAYS = 1200
-# 墙钟跨度超过此值即判定刚从系统睡眠/休眠(S3/S4)唤醒。快速遥测节拍为 1s，故 60s 阈值不会被 GC/DB 抖动误触，
-# 而真实睡眠必远超之。用墙钟(time.time())而非 asyncio 的 monotonic 时钟——后者在系统睡眠时会暂停，
-# 旧的 monotonic 跳变侦测因此是永不触发的死代码(Bug1)。
+# 用墙钟捕捉睡眠期间单调时钟可能漏掉的间隔。高负载也能造成同样的空档。
 SLEEP_RESUME_THRESHOLD_SEC = 60
 
 
@@ -262,6 +260,8 @@ async def _run_maintenance_cycle(pool, warmup_runner, retention_runner):
     except Exception as exc:
         print(f"❌ 警告: 自动分区预热失败, 详情: {exc}")
 
+    if retention_runner is None:
+        return warmup_ok
     # Keep retention in the same single-flight task: it may issue DROP/DELETE
     # and must never overlap a second maintenance cycle after a slow warmup.
     retention_ok = await retention_runner(pool)
@@ -805,6 +805,9 @@ async def _run_collector():
     warmup_last_success_wall = 0.0
     warmup_retry_deadline_wall = 0.0
     warmup_retry_delay = WARMUP_RETRY_INITIAL_SEC
+    partition_check_wall = None
+    partition_retry_delay = WARMUP_RETRY_INITIAL_SEC
+    maintenance_with_retention = False
     maintenance_task = None
     maintenance_resume_reset_pending = False
     global_pid_key_map = {}
@@ -860,9 +863,7 @@ async def _run_collector():
         nonlocal activity_wall_offset, next_activity_deadline
         nonlocal activity_resume_reset_pending
         nonlocal health_started_at
-        nonlocal warmup_last_success_wall
-        nonlocal warmup_retry_deadline_wall
-        nonlocal warmup_retry_delay
+        nonlocal partition_check_wall, partition_retry_delay
         nonlocal maintenance_task
         nonlocal maintenance_resume_reset_pending
 
@@ -875,8 +876,8 @@ async def _run_collector():
             datetime.timezone.utc,
         )
         print(
-            f"[{datetime.datetime.now().strftime('%X')} 🔄 唤醒自愈] "
-            f"墙钟跳变 {gap:.0f}s，判定系统从睡眠/休眠唤醒，正在截断会话并重置速率基线..."
+            f"[{datetime.datetime.now().strftime('%X')} 🔄 采样恢复] "
+            f"墙钟间隔 {gap:.0f}s，正在截断会话并重置速率基线..."
         )
         if activity_task is not None and not activity_task.done():
             # asyncio.to_thread itself is not cancellable. Cancel the coroutine
@@ -895,16 +896,14 @@ async def _run_collector():
         try:
             tracker.mark_sleep_boundary(pre_sleep_dt)
         except Exception as resume_err:
-            print(f"[唤醒自愈] 前台会话截断失败: {resume_err}")
+            print(f"[采样恢复] 前台会话截断失败: {resume_err}")
         try:
             hardware_worker.last_ctx_switches = None
         except Exception as resume_err:
-            print(f"[唤醒自愈] 硬件速率基线重置失败: {resume_err}")
-        # Sleep can cross a natural partition boundary. Force the next slot to
-        # re-check partitions without delaying this recovery path.
-        warmup_last_success_wall = 0.0
-        warmup_retry_deadline_wall = 0.0
-        warmup_retry_delay = WARMUP_RETRY_INITIAL_SEC
+            print(f"[采样恢复] 硬件速率基线重置失败: {resume_err}")
+        # 跨周/月要立即复查分区，保留原有汇总到期时间和失败重试。
+        partition_check_wall = 0.0
+        partition_retry_delay = WARMUP_RETRY_INITIAL_SEC
 
     foreground = asyncio.create_task(_sample_pending_foreground(pending_telemetry, tracker, progress))
     publisher = asyncio.create_task(
@@ -966,33 +965,34 @@ async def _run_collector():
                 print(f"⚠️ 维护车道异常，进入退避重试: {maintenance_error}")
                 maintenance_succeeded = False
             if maintenance_finished:
-                if maintenance_succeeded:
+                if maintenance_succeeded and maintenance_with_retention:
                     warmup_last_success_wall = now_wall
                     warmup_retry_deadline_wall = 0.0
                     warmup_retry_delay = WARMUP_RETRY_INITIAL_SEC
-                elif not maintenance_resume_reset_pending:
-                    (
-                        warmup_retry_deadline_wall,
-                        warmup_retry_delay,
-                    ) = _schedule_warmup_retry(
+                elif not maintenance_succeeded:
+                    retry = _schedule_warmup_retry(
                         now_wall,
-                        warmup_retry_delay,
+                        warmup_retry_delay if maintenance_with_retention else partition_retry_delay,
                         WARMUP_RETRY_INITIAL_SEC,
                         WARMUP_RETRY_MAX_SEC,
                     )
+                    if maintenance_with_retention:
+                        warmup_retry_deadline_wall, warmup_retry_delay = retry
+                    else:
+                        partition_check_wall, partition_retry_delay = retry
 
+            retention_due = _warmup_due(
+                warmup_last_success_wall, warmup_retry_deadline_wall, now_wall, WARMUP_INTERVAL_SEC,
+            )
             if (
                 maintenance_task is None
                 and not maintenance_resume_reset_pending
                 and pool is not None
                 and len(pending_telemetry.pending) <= 2
-                and _warmup_due(
-                    warmup_last_success_wall,
-                    warmup_retry_deadline_wall,
-                    now_wall,
-                    WARMUP_INTERVAL_SEC,
-                )
+                and (retention_due or (partition_check_wall is not None and now_wall >= partition_check_wall))
             ):
+                maintenance_with_retention = retention_due
+                partition_check_wall = None  # 两种任务都先查分区。
                 maintenance_task = _start_maintenance_task_if_due(
                     maintenance_task,
                     True,
@@ -1001,7 +1001,7 @@ async def _run_collector():
                         _run_maintenance_cycle(
                             pool,
                             auto_warmup_partitions,
-                            _retention_when_cpu_available,
+                            _retention_when_cpu_available if retention_due else None,
                         )
                     ),
                 )
