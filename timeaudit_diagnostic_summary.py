@@ -33,7 +33,11 @@ FRESHNESS_SECONDS = 60
 QUERY_TIMEOUT_SECONDS = 14
 MAX_OUTPUT_BYTES = 1_048_576
 CONTAINER_NAME = "audit-postgres"
-AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_estimated_samples fps_rejected_samples fps_covered_seconds fps_frame_count fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples cpu_full_load_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
+AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_estimated_samples fps_rejected_samples fps_covered_seconds fps_frame_count fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples
+    occupied_slot_count cpu_valid_samples ram_valid_samples disk_busy_valid_samples disk_full_load_samples
+    disk_busy_avg_pct disk_busy_max_pct commit_valid_samples commit_max_gib pagefile_valid_samples pagefile_max_pct
+    hard_page_valid_samples hard_page_max_per_sec
+    cpu_full_load_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
 
 STATE_NAMES = {
     "System_CollectionGap": "collection_gap", "System_Sleep": "sleep",
@@ -115,6 +119,8 @@ hardware_raw AS (
     h.cpu_total_usage, h.cpu_package_temp, h.cpu_package_power,
     h.system_dpc_latency, h.gpu_usage, h.gpu_core_temp,
     h.gpu_hotspot_temp, h.gpu_board_power, h.system_ram_usage_pct,
+    h.disk_busy_pct, NULLIF(h.system_commit_size_gb, 0) AS commit_gib,
+    h.pagefile_usage_pct, h.system_hard_page_faults,
     h.disk_max_latency_ms, h.network_ping_ms, h.is_packet_loss,
     h.fps_capture_status, h.collector_instance_id,
     h.measurement_quality IS NULL AS legacy,
@@ -139,6 +145,7 @@ hardware_windows AS (
   SELECT "timestamp", current_fps, one_percent_low_fps, frametime_ms,
          cpu_total_usage, cpu_package_temp, cpu_package_power, system_dpc_latency,
          gpu_usage, gpu_core_temp, gpu_hotspot_temp, gpu_board_power, system_ram_usage_pct,
+         disk_busy_pct, commit_gib, pagefile_usage_pct, system_hard_page_faults,
          disk_max_latency_ms, network_ping_ms, is_packet_loss, fps_capture_status,
          collector_instance_id, legacy, main_cpu, memory_mib, estimate, valid_frame,
          rejected OR (batch ? 'timing_reject_reason') AS timing_rejected,
@@ -172,6 +179,8 @@ hardware_summary AS (
     MAX(memory_mib) AS main_working_set_mib_max,
     COUNT(*)::bigint AS hardware_sample_count,
     COUNT(DISTINCT date_trunc('second', "timestamp"))::bigint AS distinct_sample_seconds,
+    COUNT(DISTINCT ceil(extract(epoch FROM ("timestamp" - (SELECT t_from FROM bounds))))::int)
+      AS occupied_slot_count,
     COUNT(DISTINCT collector_instance_id)::bigint AS collector_instance_count,
     COUNT(*) FILTER (WHERE cpu_package_temp IS NULL)::bigint AS cpu_temp_missing_samples,
     COUNT(*) FILTER (WHERE cpu_package_power IS NULL)::bigint AS cpu_power_missing_samples,
@@ -198,6 +207,14 @@ hardware_summary AS (
 
     ROUND(AVG(system_ram_usage_pct)::numeric, 3) AS ram_usage_avg_pct,
     ROUND(MAX(system_ram_usage_pct)::numeric, 3) AS ram_usage_max_pct,
+    COUNT(*) FILTER (WHERE cpu_total_usage BETWEEN 0 AND 100) AS cpu_valid_samples,
+    COUNT(*) FILTER (WHERE system_ram_usage_pct BETWEEN 0 AND 100) AS ram_valid_samples,
+    COUNT(disk_busy_pct) AS disk_busy_valid_samples,
+    COUNT(*) FILTER (WHERE disk_busy_pct = 100) AS disk_full_load_samples,
+    AVG(disk_busy_pct) AS disk_busy_avg_pct, MAX(disk_busy_pct) AS disk_busy_max_pct,
+    COUNT(commit_gib) AS commit_valid_samples, MAX(commit_gib) AS commit_max_gib,
+    COUNT(pagefile_usage_pct) AS pagefile_valid_samples, MAX(pagefile_usage_pct) AS pagefile_max_pct,
+    COUNT(system_hard_page_faults) AS hard_page_valid_samples, MAX(system_hard_page_faults) AS hard_page_max_per_sec,
     ROUND(AVG(disk_max_latency_ms)::numeric, 3) AS disk_latency_avg_ms,
     ROUND((percentile_cont(0.95) WITHIN GROUP (
       ORDER BY disk_max_latency_ms
@@ -535,11 +552,21 @@ def build_summary(
         coverage_status = "stale"
     start_gap_seconds, end_gap_seconds, max_gap_seconds = _sample_gaps(aggregate, after_utc, until_utc)
 
+    slots = math.ceil((until_utc - after_utc).total_seconds())
+    occupied = aggregate["occupied_slot_count"]
+
+    def load_counts(metric, valid_key):
+        valid = aggregate[valid_key]
+        full = aggregate[metric + "_full_load_samples"]
+        return {"valid_samples": valid, "full_load_samples": full if valid else None,
+                "full_load_pct_of_valid_samples": round(100 * full / valid, 3) if valid else None}
+
     signal_specs = (
         ("cpu_full_load_occurrences", "warning", "cpu_full_load_samples", "cpu_usage_pct_eq_100"),
         ("cpu_thermal_occurrences", "critical", "cpu_thermal_samples", "cpu_temp_c_gte_95"),
         ("gpu_thermal_occurrences", "critical", "gpu_thermal_samples", "gpu_core_c_gte_90_or_hotspot_gte_105"),
         ("memory_pressure_occurrences", "warning", "memory_pressure_samples", "ram_usage_pct_gte_95"),
+        ("disk_full_load_occurrences", "warning", "disk_full_load_samples", "busiest_disk_active_pct_eq_100"),
         ("storage_latency_occurrences", "warning", "storage_latency_samples", "disk_latency_ms_gte_1000"),
         ("telemetry_out_of_bounds", "warning", "telemetry_out_of_bounds_samples", "timeaudit_physical_bounds_v1"),
         ("packet_loss_occurrences", "warning", "packet_loss_samples", "packet_loss_observed"),
@@ -598,11 +625,15 @@ def build_summary(
                 "cpu_unit": "100 percent means one logical processor",
             },
             "sampling_target_seconds": 1,
+            "requested_one_second_slots": slots,
+            "observed_one_second_slots": occupied,
+            "sample_coverage_pct": round(100 * occupied / slots, 3),
             "historical_values_rewritten": False,
         },
         "hardware": {
             "cpu": {
-                "usage_pct": _range(aggregate.get("cpu_usage_avg_pct"), aggregate.get("cpu_usage_max_pct")),
+                "usage_pct": {**_range(aggregate.get("cpu_usage_avg_pct"), aggregate.get("cpu_usage_max_pct")),
+                              **load_counts("cpu", "cpu_valid_samples")},
                 "package_temp_c": _range(aggregate.get("cpu_temp_avg_c"), aggregate.get("cpu_temp_max_c")),
                 "package_power_w": _range(aggregate.get("cpu_power_avg_w"), aggregate.get("cpu_power_max_w")),
             },
@@ -612,7 +643,16 @@ def build_summary(
                 "hotspot_max_c": _float(aggregate.get("gpu_hotspot_max_c")),
                 "board_power_w": _range(aggregate.get("gpu_power_avg_w"), aggregate.get("gpu_power_max_w")),
             },
-            "memory_usage_pct": _range(aggregate.get("ram_usage_avg_pct"), aggregate.get("ram_usage_max_pct")),
+            "memory_usage_pct": {**_range(aggregate.get("ram_usage_avg_pct"), aggregate.get("ram_usage_max_pct")),
+                                 "valid_samples": aggregate["ram_valid_samples"]},
+            "committed_memory_gib": {"maximum": _float(aggregate["commit_max_gib"]),
+                                     "valid_samples": aggregate["commit_valid_samples"]},
+            "pagefile_usage_pct": {"maximum": _float(aggregate["pagefile_max_pct"]),
+                                   "valid_samples": aggregate["pagefile_valid_samples"]},
+            "hard_page_counter_per_second": {"maximum": aggregate["hard_page_max_per_sec"],
+                                             "valid_samples": aggregate["hard_page_valid_samples"]},
+            "disk_busy_pct": {**_range(aggregate["disk_busy_avg_pct"], aggregate["disk_busy_max_pct"]),
+                              **load_counts("disk", "disk_busy_valid_samples")},
             "disk_latency_ms": {
                 "average": _float(aggregate.get("disk_latency_avg_ms")),
                 "p95": _float(aggregate.get("disk_latency_p95_ms")),
@@ -670,6 +710,9 @@ def build_summary(
         "signals": signals,
         "interpretation": {
             "causality": "correlation_only",
+            "sample_coverage": "one_second_slots_with_hardware_samples_not_continuous_duration",
+            "disk_busy_pct": "busiest_physical_disk_per_sample",
+            "hard_page_counter": "pages_input_or_page_reads_per_second_not_hardware_errors",
             "data_gap_meaning": "sleep_power_off_or_collection_gap",
             "scheduler_jitter_meaning": "not_kernel_dpc_latency",
             "fps_validity": "disjoint_frames_over_seconds_or_legacy_multiframe_estimate",

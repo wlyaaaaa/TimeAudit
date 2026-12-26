@@ -43,13 +43,32 @@ Successful output is `timeaudit.diagnostic-summary.v1` and includes:
 - bounded threshold-occurrence signals and explicit interpretation limits;
 - negative privacy flags proving that raw/private payload classes are absent.
 
-Signals are correlations and threshold occurrences, not proof of a root cause
-or of consecutive/sustained pressure. `cpu_full_load_occurrences` counts hardware
-samples with whole-machine CPU usage at 100%. Read it alongside the sample count
-and gaps. Missed samples contribute neither load nor elapsed time to this count.
-An uncovered interval can be normal
-sleep/power-off or a collection gap. User-space scheduler jitter is not kernel
-DPC latency.
+Read the sample coverage and gaps before comparing signals. In `data_quality`,
+`sample_coverage_pct` counts occupied one-second slots divided by requested
+slots, expressed as a percentage. Slots start at the exclusive lower bound
+and include their right edge. A final partial slot counts once. Repeated
+samples in a slot cannot fill a hole elsewhere. The existing
+`distinct_sample_seconds` counts calendar seconds. A fresh last sample can
+follow a long gap. An uncovered interval can reflect sleep, power-off or
+missing observations.
+
+`cpu_full_load_occurrences` and `disk_full_load_occurrences` count readings
+of exactly 100% before display rounding. The disk reading is the highest
+active-time percentage among physical disks at that sample. The busiest
+disk can change between samples. CPU usage and disk busy time each report
+`full_load_pct_of_valid_samples` using their own valid sample count. With
+no valid readings, the full-load count and percentage are null. A signal
+records observations only. It cannot establish continuous saturation, a
+duration or a cause. Disk latency remains a separate signal.
+
+Memory readings report their own valid counts. Committed memory is in GiB.
+The collector uses zero for unavailable commit readings, so those are
+excluded. Page file usage is a percentage. The hard-page counter uses
+Windows Pages Input/sec or the Page Reads/sec fallback. History does not
+identify which counter supplied a reading. A high value alone cannot
+establish memory exhaustion or hardware failure. Peaks can occur at
+different times. User-space scheduler jitter does not measure kernel DPC
+latency.
 
 ## Privacy and effects
 
