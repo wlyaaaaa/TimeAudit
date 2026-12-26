@@ -93,6 +93,9 @@ def fetch_system_processes():
             SystemProcessInformation, buffer, buffer_size, ctypes.byref(return_len)
         )
         if status == 0:
+            # All records came from this successful kernel read. Time it before
+            # decoding the buffer, independently of any sizing retries.
+            counters_at = time.monotonic()
             break
         elif status == -1073741820 or status == 0xC0000004 or (return_len.value > buffer_size):
             buffer_size = max(return_len.value + 65536, buffer_size * 2)
@@ -131,6 +134,7 @@ def fetch_system_processes():
                 "pid": pid,
                 "ppid": ppid,
                 "name": name,
+                "counters_at": counters_at,
                 "cpu_time": cpu_time,
                 "r_bytes": spi.ReadTransferCount,
                 "w_bytes": spi.WriteTransferCount,
@@ -662,7 +666,6 @@ class ProcessActivityWorker:
     def _collect_active_processes_unlocked(self, hang_slot):
         active_list = []
         next_io_cache = {}
-        now_ts = time.monotonic()
 
         with self.cache_lock:
             local_net_cache = dict(self.net_conn_cache)
@@ -691,6 +694,8 @@ class ProcessActivityWorker:
             proc_list = []
             for proc in psutil.process_iter(['pid', 'name', 'cpu_times', 'io_counters', 'create_time']):
                 try:
+                    # The fallback reads each process separately.
+                    counters_at = time.monotonic()
                     info = proc.info
                     c_time = info['create_time']
                     if c_time is None: continue
@@ -701,6 +706,7 @@ class ProcessActivityWorker:
                         "pid": info['pid'],
                         "ppid": 0,
                         "name": info['name'],
+                        "counters_at": counters_at,
                         "cpu_time": cpu_time,
                         "r_bytes": io.read_bytes if io else 0,
                         "w_bytes": io.write_bytes if io else 0,
@@ -724,6 +730,8 @@ class ProcessActivityWorker:
         total_active_connections = sum([val[0] for val in local_net_cache.values() if val[0] > 0])
 
         for p_info in proc_list:
+            # Window/GPU checks can take seconds before the counters are read.
+            now_ts = p_info["counters_at"]
             pid = p_info["pid"]
             name = p_info["name"]
             create_time = p_info["create_time"]
