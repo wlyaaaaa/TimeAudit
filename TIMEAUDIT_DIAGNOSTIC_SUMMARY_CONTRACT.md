@@ -44,7 +44,10 @@ Successful output is `timeaudit.diagnostic-summary.v1` and includes:
 - negative privacy flags proving that raw/private payload classes are absent.
 
 Signals are correlations and threshold occurrences, not proof of a root cause
-or of consecutive/sustained pressure. An uncovered interval can be normal
+or of consecutive/sustained pressure. `cpu_full_load_occurrences` counts hardware
+samples with whole-machine CPU usage at 100%. Read it alongside the sample count
+and gaps. Missed samples contribute neither load nor elapsed time to this count.
+An uncovered interval can be normal
 sleep/power-off or a collection gap. User-space scheduler jitter is not kernel
 DPC latency.
 

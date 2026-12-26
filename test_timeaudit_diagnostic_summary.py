@@ -57,6 +57,7 @@ def aggregate_fixture():
         "frametime_p95_ms": 18,
         "frametime_max_ms": 70,
         "frametime_spike_samples": 3,
+        "cpu_full_load_samples": 0,
         "cpu_thermal_samples": 1,
         "gpu_thermal_samples": 0,
         "memory_pressure_samples": 2,

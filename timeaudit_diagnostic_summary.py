@@ -33,7 +33,7 @@ FRESHNESS_SECONDS = 60
 QUERY_TIMEOUT_SECONDS = 14
 MAX_OUTPUT_BYTES = 1_048_576
 CONTAINER_NAME = "audit-postgres"
-AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_estimated_samples fps_rejected_samples fps_covered_seconds fps_frame_count fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
+AGGREGATE_FIELDS = frozenset("""main_cpu_core_pct_avg main_cpu_core_pct_max main_working_set_mib_max hardware_sample_count distinct_sample_seconds rapid_sample_count collector_instance_count cpu_temp_missing_samples cpu_power_missing_samples gpu_hotspot_missing_samples disk_missing_samples legacy_quality_samples fps_state_counts first_sample_utc last_sample_utc max_internal_gap_seconds cpu_usage_avg_pct cpu_usage_max_pct cpu_temp_avg_c cpu_temp_max_c cpu_power_avg_w cpu_power_max_w gpu_usage_avg_pct gpu_usage_max_pct gpu_temp_avg_c gpu_temp_max_c gpu_hotspot_max_c gpu_power_avg_w gpu_power_max_w ram_usage_avg_pct ram_usage_max_pct disk_latency_avg_ms disk_latency_p95_ms disk_latency_max_ms network_ping_avg_ms network_ping_max_ms packet_loss_samples fps_positive_sample_count fps_sample_count fps_estimated_samples fps_rejected_samples fps_covered_seconds fps_frame_count fps_avg fps_min fps_one_percent_low_avg frametime_p95_ms frametime_max_ms frametime_spike_samples cpu_full_load_samples cpu_thermal_samples gpu_thermal_samples memory_pressure_samples storage_latency_samples telemetry_out_of_bounds_samples state_event_count collection_gap_seconds active_seconds idle_seconds display_off_seconds lock_seconds sleep_seconds foreground_hung_seconds capture_unknown_seconds summed_state_seconds recorded_coverage_seconds requested_window_seconds uncovered_seconds cross_state_overlap_seconds""".split())
 
 STATE_NAMES = {
     "System_CollectionGap": "collection_gap", "System_Sleep": "sleep",
@@ -236,6 +236,7 @@ hardware_summary AS (
         ('active','gated_idle','starting','waiting_frames','error','source_unavailable')), 0)
     )) AS fps_state_counts,
 
+    COUNT(*) FILTER (WHERE cpu_total_usage = 100) AS cpu_full_load_samples,
     COUNT(*) FILTER (
       WHERE cpu_package_temp >= 95 AND cpu_package_temp <= 120
     )::bigint AS cpu_thermal_samples,
@@ -535,6 +536,7 @@ def build_summary(
     start_gap_seconds, end_gap_seconds, max_gap_seconds = _sample_gaps(aggregate, after_utc, until_utc)
 
     signal_specs = (
+        ("cpu_full_load_occurrences", "warning", "cpu_full_load_samples", "cpu_usage_pct_eq_100"),
         ("cpu_thermal_occurrences", "critical", "cpu_thermal_samples", "cpu_temp_c_gte_95"),
         ("gpu_thermal_occurrences", "critical", "gpu_thermal_samples", "gpu_core_c_gte_90_or_hotspot_gte_105"),
         ("memory_pressure_occurrences", "warning", "memory_pressure_samples", "ram_usage_pct_gte_95"),
