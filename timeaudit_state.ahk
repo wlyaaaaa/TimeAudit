@@ -22,7 +22,7 @@ class TimeAuditState {
         this.committedUntil := nowUtc
     }
 
-    Step(nowUtc, tickMs, process, title, idleSeconds := 0) {
+    Step(nowUtc, tickMs, process, title) {
         ; A backward clock must not overwrite intervals already assigned to UTC.
         if (nowUtc < this.lastUtc) {
             if !this.clockRecovery
@@ -49,14 +49,8 @@ class TimeAuditState {
 
         duration := DateDiff(nowUtc, this.startUtc, "Seconds")
         if (process != this.process || title != this.title || duration >= 30) {
-            boundary := nowUtc
-            if (process = "System_Idle" && this.process != "" && this.process != "System_Idle"
-                && this.process != "System_DisplayOff" && this.process != "System_LockScreen"
-                && this.process != "System_Sleep") {
-                boundary := Max(this.startUtc, DateAdd(nowUtc, -idleSeconds, "Seconds"))
-            }
-            this.Append(this.process, this.title, this.startUtc, boundary)
-            this.startUtc := boundary
+            this.Append(this.process, this.title, this.startUtc, nowUtc)
+            this.startUtc := nowUtc
             this.process := process
             this.title := title
         }

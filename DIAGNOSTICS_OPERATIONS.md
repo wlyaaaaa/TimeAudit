@@ -320,8 +320,9 @@ RTSS 和 MSI Afterburner 会自行重建原厂登录任务。检查开始和等�
 
 ## Time-state persistence
 
-Time-state intervals are UTC. An idle transition cannot rewind before an
-already assigned interval. Timer delay or clock discontinuity becomes
+Time-state intervals are UTC. Idle starts at the first qualifying sample.
+The two-minute wait and any audio exemption retain their observed states.
+Timer delay or clock discontinuity becomes
 `System_CollectionGap`; only a Windows suspend notification establishes sleep.
 Lock, display-off and idle remain distinct states. State mutations are serialized.
 

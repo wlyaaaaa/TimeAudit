@@ -140,7 +140,7 @@ CaptureActiveWindowCore() {
 
     now := A_NowUTC
     sampled := now . "." . A_MSec
-    tracker.Step(now, DllCall("GetTickCount64", "UInt64"), currentProcess, currentTitle, maxIdleTime // 1000)
+    tracker.Step(now, DllCall("GetTickCount64", "UInt64"), currentProcess, currentTitle)
     pid := 0
     if activeHWND
         DllCall("GetWindowThreadProcessId", "Ptr", activeHWND, "UInt*", &pid)

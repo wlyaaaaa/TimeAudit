@@ -33,11 +33,12 @@ try {
     state := TimeAuditState(ObjBindMethod(sink, "Write"), At(0), 0)
     loop 61 {
         second := (A_Index - 1) * 2
-        state.Step(At(second), second * 1000, second >= 120 ? "System_Idle" : "app", second < 100 ? "first" : "second", 120)
+        state.Step(At(second), second * 1000, second >= 120 ? "System_Idle" : "app", second < 100 ? "first" : "second")
     }
     state.Finish(At(124), 124000)
     CheckIntervals(sink.events)
-    Assert(sink.events[-1].beginUtc >= At(100), "idle_rewound_committed_time")
+    Assert(sink.events[-2].endUtc = At(120) && sink.events[-1].beginUtc = At(120)
+        && sink.events[-1].process = "System_Idle", "idle_must_start_at_detection")
 
     sink := TestSink()
     state := TimeAuditState(ObjBindMethod(sink, "Write"), At(0), 0)
