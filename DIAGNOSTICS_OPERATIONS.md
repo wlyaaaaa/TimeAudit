@@ -14,10 +14,12 @@ become another collector. Network publication, ports and firewall policies are
 outside this change and remain unchanged.
 
 ```powershell
-# A recent responsiveness incident. Read-only; no automatic recovery.
+# Use PowerShell 7.5 or later for the combined read-only diagnosis.
+# A recent responsiveness incident.
 & E:\PCConfig\tools\Get-ComputerStutterDiagnostic.ps1 -Minutes 15 -Json
-# Use both explicit timezone-bearing bounds for an older incident; -SkipLive
-# makes the omission of current measurements explicit.
+# For an older incident, replace both timestamps with the requested bounds.
+& E:\PCConfig\tools\Get-ComputerStutterDiagnostic.ps1 -AfterUtc '2026-12-20T14:00:00+08:00' -UntilUtc '2026-12-20T14:15:00+08:00' -SkipLive -Json
+# Check the span of closed memory logs only. This does not assess gaps in the incident window.
 & E:\PCConfig\tools\Get-MemoryFreezeEvidence.ps1 -CoverageOnly -Json
 & E:\Projects\Tools\TimeAudit\.venv\Scripts\python.exe -B E:\Projects\Tools\TimeAudit\timeaudit_health.py
 # Optional two-second observation of the exact main collector and children.
