@@ -78,8 +78,17 @@ class WindowStateTracker:
             return None
 
         pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        thread = user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         os_pid = pid.value
+        if not thread or not os_pid:
+            return None
+
+        try:
+            created = psutil.Process(os_pid).create_time()
+        except psutil.NoSuchProcess:
+            return None
+        except (psutil.AccessDenied, OSError):
+            created = None  # Keep the existing protected-process fallback.
 
         length = user32.GetWindowTextLengthW(hwnd)
         buf = ctypes.create_unicode_buffer(length + 1)
@@ -87,7 +96,13 @@ class WindowStateTracker:
         window_title = buf.value
 
         window_mode = 2 if (user32.GetWindowLongW(hwnd, -16) & 0x01000000) else 3
-        return {"hwnd": hwnd, "os_pid": os_pid, "window_title": window_title, "window_mode": window_mode}
+        # The window may close or lose focus while its caption is being read.
+        if (user32.GetForegroundWindow() != hwnd
+                or user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) != thread
+                or pid.value != os_pid):
+            return None
+        return {"hwnd": hwnd, "os_pid": os_pid, "window_title": window_title,
+                "window_mode": window_mode, "process_create_time": created}
 
     def harvest_process_metadata(self, os_pid):
         try:
@@ -278,16 +293,26 @@ class WindowStateTracker:
                 return True
             return boundary is not None
 
+        created = fast_info.get("process_create_time")
         if (
             fast_info["os_pid"] != self.last_pid
             or fast_info["window_title"] != self.last_title
             or fast_info["hwnd"] != self.last_hwnd
             or fast_info["window_mode"] != self.last_mode
+            or (created is not None and self.active_slice
+                and self.active_slice["metadata"].get("process_create_time") != created)
         ):
             now = timestamp
             metadata = await asyncio.to_thread(self.harvest_process_metadata, fast_info["os_pid"])
             if self.last_start_time != last_start:
                 return False  # A concurrent resume reset this pre-sleep observation.
+
+            if created is not None:
+                if metadata.get("process_create_time") not in (None, created):
+                    # The PID was reused before the slow metadata read.
+                    self.mark_sleep_boundary(timestamp)
+                    return True
+                metadata["process_create_time"] = created
 
             if self.active_slice:
                 prev = self.active_slice
