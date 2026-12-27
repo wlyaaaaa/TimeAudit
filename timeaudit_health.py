@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -158,14 +159,14 @@ def grafana_paused() -> bool:
         return False
 
 
-def docker_memory_health() -> dict:
+def docker_memory_health(*, is_paused=None) -> dict:
     """Read cgroup v2 counters in the existing nightly run."""
     docker = shutil.which("docker.exe") or shutil.which("docker")
     if not docker:
         return {"status": "unavailable", "reason": "docker_unavailable"}
 
     def sample(service: str, warning_mib: int) -> dict:
-        if service == "audit-grafana" and grafana_paused():
+        if service == "audit-grafana" and (is_paused or grafana_paused)():
             return {"status": "healthy", "reason": "paused_on_demand"}
         row = _run([docker, "exec", service, "sh", "-ec", CGROUP_MEMORY_PROBE], timeout=8)
         fields = ("current_bytes", "peak_bytes", "oom", "oom_kill", "inactive_file_bytes")
@@ -215,9 +216,9 @@ def lhm_health() -> dict:
         return {"status": "unavailable", "reason": "sensor_endpoint_unavailable"}
 
 
-def grafana_health() -> dict:
+def grafana_health(*, is_paused=None) -> dict:
     """Read only Grafana's unauthenticated health metadata, never dashboards."""
-    if grafana_paused():
+    if (is_paused or grafana_paused)():
         return {"status": "healthy", "reason": "paused_on_demand"}
     try:
         with urllib.request.urlopen("http://127.0.0.1:43000/api/health", timeout=3) as response:
@@ -411,10 +412,22 @@ def build_health(*, core_only: bool = False) -> dict:
         "grafana": grafana_health,
     }
     if not core_only:
+        # Both probes use the same Docker state observation, only for this run.
+        pause_lock = threading.Lock()
+        paused = None
+
+        def is_paused():
+            nonlocal paused
+            with pause_lock:
+                if paused is None:
+                    paused = grafana_paused()
+                return paused
+
+        jobs["grafana"] = lambda: grafana_health(is_paused=is_paused)
         jobs["backup"] = lambda: backup_health(Path(r"G:\80_Backup\TimeAudit\postgresql"))
         jobs["memory_blackbox"] = blackbox_health
         jobs["watchdog_last_outcome"] = lambda: watchdog_health(ROOT/"log"/"watchdog_outcome.json")
-        jobs["docker_memory"] = docker_memory_health
+        jobs["docker_memory"] = lambda: docker_memory_health(is_paused=is_paused)
     def safe_probe(job):
         try:
             return job()
