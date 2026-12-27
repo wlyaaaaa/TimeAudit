@@ -799,7 +799,27 @@ function Confirm-WatchdogHealth {
 # "今日累计能耗" (CPU package + GPU board watts only, gaps >= 60 s dropped). Read-only
 # psql inside the existing container, at most every 10 minutes; no credentials.
 $powerReceipt = 'E:\Projects\Tools\TimeAudit\log\power-today.json'
-$powerSql = "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY; WITH raw AS (SELECT timestamp, (cpu_package_power + gpu_board_power) AS w, COALESCE(EXTRACT(EPOCH FROM (timestamp - LAG(timestamp) OVER (ORDER BY timestamp))), 3.0) AS dt FROM public.fact_system_hardware WHERE timestamp >= (date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai') - interval '1 day') AT TIME ZONE 'Asia/Shanghai' AND timestamp <= now()) SELECT (timestamp AT TIME ZONE 'Asia/Shanghai')::date, ROUND(SUM(CASE WHEN dt < 60 THEN w * dt / 3600000.0 ELSE 0 END)::numeric, 3), ROUND(MAX(w)::numeric, 0), COUNT(*) FROM raw GROUP BY 1 ORDER BY 1"
+$powerSql = @'
+SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY;
+WITH bounds AS (
+  SELECT date_trunc('day', now(), 'Asia/Shanghai') AS today
+), ticks AS (
+  SELECT timestamp AS z, LAG(timestamp) OVER (ORDER BY timestamp) AS prev,
+         cpu_package_power + gpu_board_power AS watts
+  FROM public.fact_system_hardware, bounds
+  WHERE timestamp >= today - interval '1 day 60 seconds' AND timestamp <= now()
+), days AS (
+  SELECT today - interval '1 day' AS lo, today AS hi FROM bounds
+  UNION ALL SELECT today, today + interval '1 day' FROM bounds
+)
+SELECT (lo AT TIME ZONE 'Asia/Shanghai')::date AS day,
+       ROUND(SUM(watts * EXTRACT(EPOCH FROM LEAST(z, hi) - GREATEST(prev, lo)) / 3600000.0)
+             FILTER (WHERE z - prev < interval '60 seconds' AND z > lo AND prev < hi)::numeric, 3) AS energy,
+       ROUND(MAX(watts) FILTER (WHERE z >= lo AND z < hi)::numeric, 0) AS peak,
+       COUNT(*) FILTER (WHERE z >= lo AND z < hi) AS samples
+FROM days JOIN ticks ON z >= lo AND (z < hi OR (prev < hi AND z - prev < interval '60 seconds'))
+GROUP BY lo ORDER BY lo
+'@
 function Write-PowerToday {
     $existing = Get-Item -LiteralPath $powerReceipt -ErrorAction SilentlyContinue
     if ($existing -and ([datetime]::UtcNow - $existing.LastWriteTimeUtc).TotalSeconds -lt 600) { return }
@@ -808,7 +828,10 @@ function Write-PowerToday {
     $days = @(foreach ($line in ($result.Output -split "`r?`n")) {
         $parts = $line.Trim() -split '\|'
         if ($parts.Count -eq 4) {
-            [ordered]@{ date=$parts[0]; energy_kwh=[double]$parts[1]; peak_watts=[int][double]$parts[2]; samples=[int]$parts[3] }
+            $day = [ordered]@{ date=$parts[0]; energy_kwh=$null; peak_watts=$null; samples=[int]$parts[3] }
+            if ($parts[1].Length) { $day.energy_kwh = [double]$parts[1] }
+            if ($parts[2].Length) { $day.peak_watts = [int][double]$parts[2] }
+            $day
         }
     })
     $payload = [ordered]@{ schema='timeaudit.power-today.v1'; written_at=[DateTimeOffset]::Now.ToOffset([TimeSpan]::FromHours(8)).ToString('o'); days=$days }
