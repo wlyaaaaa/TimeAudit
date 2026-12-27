@@ -543,6 +543,9 @@ function Stop-MainForRestart($reason) {
         try {
             Stop-Process -Id $mainProc.ProcessId -Force -ErrorAction Stop
         } catch {
+            # The launcher can exit between the CIM lookup and Stop-Process.
+            # Recheck the exact script in the same bounded loop before relaunch.
+            if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { continue }
             Log ("ABORT: could not stop existing main.py PID {0}: {1}" -f $mainProc.ProcessId, $_.Exception.Message)
             return $false
         }

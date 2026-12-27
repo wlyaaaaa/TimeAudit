@@ -782,11 +782,22 @@ def _startup_gap_samples(before, after):
                            measurement_quality={"source": "windows_startup_counters"})
 
 
-async def _run_collector():
+def _restore_collector_priority():
+    # Scheduled starts can leave disk I/O at Low even after CPU priority is Normal.
+    process = psutil.Process()
     try:
-        psutil.Process().nice(psutil.NORMAL_PRIORITY_CLASS)
+        process.nice(psutil.NORMAL_PRIORITY_CLASS)
     except (psutil.Error, OSError) as exc:
         print(f"[主控] Normal 优先级设置失败: {exc!r}")
+    try:
+        if process.ionice() < psutil.IOPRIO_NORMAL:
+            process.ionice(psutil.IOPRIO_NORMAL)
+    except (psutil.Error, OSError) as exc:
+        print(f"[主控] 磁盘读写优先级设置失败: {exc!r}")
+
+
+async def _run_collector():
+    _restore_collector_priority()
     # 写入自身真实 PID 到 time_audit.pid，供外部运维/状态检查脚本读取当前采集进程号(单例由内核互斥体
     # 保证唯一，此文件仅作信息记录)。此前该文件无人维护、内容长期是过期 PID；写失败不影响采集。
     try:

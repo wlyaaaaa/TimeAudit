@@ -65,6 +65,12 @@ The watchdog looks up its three temporary restart tasks by exact name in the
 Task Scheduler root folder. Only a confirmed missing task skips the usual
 state check. If the lookup fails, the original cleanup path still runs.
 
+If the old launcher exits between discovery and the stop request, the watchdog
+checks for another process running the same script within the original timeout.
+The collector restores normal CPU and disk I/O priority before sensor setup.
+When all TrafficMonitor fields show -- together, check the age of the local
+sample (3.5 seconds maximum) and the hardware_gap entries in telemetry.log.
+
 The first process check after a `main.py` relaunch records a candidate PID or an
 unconfirmed launch. For a collector handoff, compare the `START` marker in
 `log/python_fatal.log` with the last and first committed hardware timestamps and
