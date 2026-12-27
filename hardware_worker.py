@@ -175,6 +175,7 @@ class HardwareTelemetryWorker:
         self._rtss_frame_seen_monotonic = 0.0
         self._rtss_frame_seen_pid = None
         self._rtss_mapping_available = False
+        self._rtss_pending = None
         self.nvml_initialized = False
         self.gpu_handle = None
         self.presentmon_process = None
@@ -721,20 +722,48 @@ class HardwareTelemetryWorker:
     def _rtss_entry_is_desktop_renderer(cls, entry_prefix):
         return cls._rtss_entry_executable(entry_prefix).casefold() in cls.RTSS_DESKTOP_RENDERERS
 
+    async def rtss_for_tick(self, process_id):
+        """One in-flight read. Never carry a late frame into another sample."""
+        if self._rtss_pending is not None and not self._rtss_pending.done():
+            return None
+        loop = asyncio.get_running_loop()
+        # Leave most of the one-second slot for the other sensors and handoff.
+        deadline = time.perf_counter() + 0.2
+
+        def read_mapping():
+            if time.perf_counter() >= deadline:
+                return None
+            try:
+                return self._scan_rtss(process_id, deadline)
+            except TimeoutError:
+                return None
+            except OSError:
+                return None, False
+
+        read = self._rtss_pending = loop.run_in_executor(None, read_mapping)
+        done, _ = await asyncio.wait((read,), timeout=max(0, deadline - time.perf_counter()))
+        if not done or time.perf_counter() > deadline:
+            return None
+        self._rtss_pending = None
+        return read.result()
+
     def _read_rtss_fps_snapshot(self, process_id):
-        """Read fresh RTSS frames and retain the selected process identity."""
+        frame, self._rtss_mapping_available = self._scan_rtss(process_id)
+        return frame
 
+    def _scan_rtss(self, process_id, deadline=math.inf):
+        """Return the frame and mapping status without changing collector state."""
         foreground_pid = self._parse_presentmon_process_id(process_id)
+        prefix = ctypes.create_string_buffer(264)
 
-        def set_mapping_available(value):
-            lock = getattr(self, "_fps_state_lock", None)
-            if lock is None:
-                self._rtss_mapping_available = bool(value)
-            else:
-                with lock:
-                    self._rtss_mapping_available = bool(value)
-
-        set_mapping_available(False)
+        def copy(address, size):
+            # A mapped page can fault for seconds under pressure. Unlike
+            # string_at, memmove releases the GIL during that wait.
+            if time.perf_counter() >= deadline:
+                raise TimeoutError
+            buf = prefix if size == 264 else ctypes.create_string_buffer(size)
+            ctypes.memmove(buf, address, size)
+            return buf.raw
 
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.OpenFileMappingW.argtypes = [
@@ -762,14 +791,14 @@ class HardwareTelemetryWorker:
             self.RTSS_SHARED_MEMORY_NAME,
         )
         if not handle:
-            return None
+            return None, False
         view = kernel32.MapViewOfFile(handle, file_map_read, 0, 0, 0)
         if not view:
             kernel32.CloseHandle(handle)
-            return None
+            return None, False
         try:
             for _ in range(3):
-                header_before = ctypes.string_at(view, 96)
+                header_before = copy(view, 96)
                 signature, version, entry_size, array_offset, array_size = (
                     struct.unpack_from("<5I", header_before, 0)
                 )
@@ -780,33 +809,25 @@ class HardwareTelemetryWorker:
                     or not 1 <= array_size <= 4096
                     or not 72 <= array_offset <= 64 * 1024 * 1024
                 ):
-                    return None
-                set_mapping_available(True)
+                    return None, False
                 candidate_pids = self._rtss_candidate_pids(
                     header_before,
                     process_id,
                 )
                 if not candidate_pids:
-                    return None
+                    return None, True
                 addresses = {}
                 desktop_renderer_pids = []
-                for index in range(array_size):
-                    candidate = view + array_offset + index * entry_size
-                    entry_prefix = ctypes.string_at(candidate, min(entry_size, 264))
-                    candidate_pid = struct.unpack_from("<I", entry_prefix, 0)[0]
-                    if candidate_pid > 0:
-                        addresses[candidate_pid] = candidate
-                        if self._rtss_entry_is_desktop_renderer(entry_prefix):
-                            desktop_renderer_pids.append(candidate_pid)
                 inconsistent = False
 
                 def read_sample(candidate_pid):
                     entry_address = addresses.get(candidate_pid)
                     if entry_address is None:
                         return None, True
-                    first = ctypes.string_at(entry_address, entry_size)
-                    second = ctypes.string_at(entry_address, entry_size)
-                    header_after = ctypes.string_at(view, 96)
+                    first = copy(entry_address, entry_size)
+                    second = copy(entry_address, entry_size)
+                    read_clock = datetime.datetime.now(datetime.timezone.utc), time.perf_counter()
+                    header_after = copy(view, 96)
                     stable_offsets = (0, 272, 280, 920, 5020, 5024)
                     layout_stable = (
                         header_before[:32] == header_after[:32]
@@ -822,19 +843,39 @@ class HardwareTelemetryWorker:
                         return None, False
                     sample = self._parse_rtss_app_entry(second, kernel32.GetTickCount())
                     if sample:
+                        sample["read_clock"] = read_clock
                         sample['frame_source'] = dict(pid=candidate_pid, exe=self._rtss_entry_executable(second) or None,
                             foreground_match=candidate_pid == foreground_pid if foreground_pid else None)
                         if first[920:5020] != second[920:5020]:
                             return None, False
                     return sample, True
 
+                for index in range(array_size):
+                    candidate = view + array_offset + index * entry_size
+                    entry_prefix = copy(candidate, 264)
+                    candidate_pid = struct.unpack_from("<I", entry_prefix, 0)[0]
+                    if not candidate_pid:
+                        continue
+                    addresses[candidate_pid] = candidate
+                    # A verified foreground frame needs no unrelated (possibly paged-out) slots.
+                    if candidate_pid == foreground_pid:
+                        sample, consistent = read_sample(candidate_pid)
+                        if not consistent:
+                            inconsistent = True
+                            break
+                        if sample:
+                            return sample, True
+                    if self._rtss_entry_is_desktop_renderer(entry_prefix):
+                        desktop_renderer_pids.append(candidate_pid)
+                if inconsistent:
+                    continue
                 for candidate_pid in candidate_pids:
                     sample, consistent = read_sample(candidate_pid)
                     if not consistent:
                         inconsistent = True
                         break
                     if sample:
-                        return sample
+                        return sample, True
                 if inconsistent:
                     continue
                 for candidate_pid in desktop_renderer_pids:
@@ -845,7 +886,7 @@ class HardwareTelemetryWorker:
                         inconsistent = True
                         break
                     if sample:
-                        return sample
+                        return sample, True
                 if inconsistent:
                     continue
                 fresh_fallbacks = []
@@ -863,9 +904,9 @@ class HardwareTelemetryWorker:
                 if inconsistent:
                     continue
                 if len(fresh_fallbacks) == 1:
-                    return fresh_fallbacks[0]
-                return None
-            return None
+                    return fresh_fallbacks[0], True
+                return None, True
+            return None, True
         finally:
             kernel32.UnmapViewOfFile(view)
             kernel32.CloseHandle(handle)
@@ -1841,6 +1882,8 @@ class HardwareTelemetryWorker:
             quality["frame_peak_excluded"] = "desktop_renderer"
         key = (source['pid'], source_app) if foreground_match or (desktop_renderer and not is_presentmon) else None
         ring = rtss_fps.get('frame_ring') if key and rtss_fps and not is_presentmon else None
+        if ring and "read_clock" in rtss_fps:
+            wall, qpc = rtss_fps["read_clock"]
         previous = self._rtss_frame_boundary
         self._rtss_frame_boundary = (key, wall, qpc, ring[:2]) if ring else None
 
@@ -1912,7 +1955,7 @@ class HardwareTelemetryWorker:
                 self.app_last_update.pop(key, None)
         return True
 
-    def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None):
+    def collect_hardware_snapshot(self, foreground_app_name, foreground_pid=None, *, rtss=...):
         self.active_foreground_app = foreground_app_name if foreground_app_name else ""
         self.active_foreground_pid = (
             self._parse_presentmon_process_id(foreground_pid)
@@ -2034,7 +2077,11 @@ class HardwareTelemetryWorker:
 
         current_fps = average_fps = one_percent_low_fps = frametime_ms = frametime_jitter = None
         game = self._foreground_game(measurement_quality, now_ts)
-        rtss_fps = self._read_rtss_fps_snapshot(self.active_foreground_pid)
+        if rtss is ...:
+            rtss_fps = self._read_rtss_fps_snapshot(self.active_foreground_pid)
+            rtss_mapping_available = self._rtss_mapping_available
+        else:
+            rtss_fps, rtss_mapping_available = rtss or (None, False)
         frame_source = rtss_fps['frame_source'] if rtss_fps else None
         if game and frame_source and (not rtss_fps.get('frame_ring') or not frame_source['foreground_match']
                 or self._normalize_presentmon_application(frame_source['exe'])
@@ -2096,7 +2143,6 @@ class HardwareTelemetryWorker:
             gate_started = self._render_gate_started_monotonic
             presentmon_started = self._presentmon_started_monotonic
             presentmon_error = self._presentmon_error
-            rtss_mapping_available = self._rtss_mapping_available
         presentmon_frame = bool(frametimes) or (not rtss_fps and measurement_quality.get("game_displayed_fps") is not None)
         fps_capture_status, fps_capture_detail = self._resolve_fps_capture_state(
             rtss_mapping_available=rtss_mapping_available,
@@ -2118,13 +2164,16 @@ class HardwareTelemetryWorker:
             fps_capture_detail = (
                 "presentmon_foreground_frame"
             )
+        elif rtss is None and not presentmon_frame:
+            fps_capture_status, fps_capture_detail = "source_unavailable", "rtss_read_timeout"
 
+        empty_frame = None if rtss is None else 0.0
         return {
-            "current_fps": current_fps if current_fps is not None else 0.0,
-            "average_fps": average_fps if average_fps is not None else 0.0,
-            "one_percent_low_fps": one_percent_low_fps if game or one_percent_low_fps is not None else 0.0,
-            "frametime_ms": frametime_ms if frametime_ms is not None else 0.0,
-            "frametime_jitter": frametime_jitter if game or frametime_jitter is not None else 0.0,
+            "current_fps": current_fps if current_fps is not None else empty_frame,
+            "average_fps": average_fps if average_fps is not None else empty_frame,
+            "one_percent_low_fps": one_percent_low_fps if game or one_percent_low_fps is not None else empty_frame,
+            "frametime_ms": frametime_ms if frametime_ms is not None else empty_frame,
+            "frametime_jitter": frametime_jitter if game or frametime_jitter is not None else empty_frame,
             
             "cpu_total_usage": cpu_total,
             "cpu_vcore_voltage": cpu_vcore,   # LHM 主板真实 Vcore；不可用时写 NULL，绝不伪造

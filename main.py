@@ -1027,6 +1027,9 @@ async def _run_collector():
                     activity_worker.reset_on_resume()
                     activity_resume_reset_pending = False
 
+                # A paged-out RTSS mapping must not stall the hardware or activity clock.
+                rtss_pid = hardware_worker._read_foreground_pid()
+                rtss = await hardware_worker.rtss_for_tick(rtss_pid)
                 # Raise only the synchronous live sample, never the database/queue writes.
                 with realtime_thread_priority():
                     hardware_pid, fg_app_name = _sample_current_foreground_identity(
@@ -1035,7 +1038,9 @@ async def _run_collector():
                     )
                     hardware_worker.dpc_checker.sample_started = time.monotonic()
                     sample_timestamp = datetime.datetime.now(datetime.timezone.utc)
-                    hw_data = hardware_worker.collect_hardware_snapshot(fg_app_name, hardware_pid)
+                    if rtss_pid != hardware_pid:
+                        rtss = (None, False)
+                    hw_data = hardware_worker.collect_hardware_snapshot(fg_app_name, hardware_pid, rtss=rtss)
                     wall_anchor, detected_after_hardware = _observe_sleep_resume(
                         wall_anchor,
                         _handle_sleep_resume,
