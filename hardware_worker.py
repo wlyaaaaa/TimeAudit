@@ -727,8 +727,9 @@ class HardwareTelemetryWorker:
         if self._rtss_pending is not None and not self._rtss_pending.done():
             return None
         loop = asyncio.get_running_loop()
-        # Leave most of the one-second slot for the other sensors and handoff.
-        deadline = time.perf_counter() + 0.2
+        # Leave 50 ms for wake-up and foreground lookup before the next
+        # anchored tick would appear less than 0.8 s after this sample.
+        deadline = time.perf_counter() + 0.15
 
         def read_mapping():
             if time.perf_counter() >= deadline:

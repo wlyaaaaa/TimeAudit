@@ -1038,8 +1038,9 @@ async def _run_collector():
                     )
                     hardware_worker.dpc_checker.sample_started = time.monotonic()
                     sample_timestamp = datetime.datetime.now(datetime.timezone.utc)
-                    if rtss_pid != hardware_pid:
-                        rtss = (None, False)
+                    if rtss is not None and rtss_pid != hardware_pid:
+                        # Only the frame belongs to the previous foreground.
+                        rtss = (None, rtss[1])
                     hw_data = hardware_worker.collect_hardware_snapshot(fg_app_name, hardware_pid, rtss=rtss)
                     wall_anchor, detected_after_hardware = _observe_sleep_resume(
                         wall_anchor,
