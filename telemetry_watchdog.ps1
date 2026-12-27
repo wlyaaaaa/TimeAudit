@@ -435,7 +435,11 @@ function Restart-ViaTask($taskName, $exe, $arg, $workDir) {
     $encodedLauncher = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($launcher))
     $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {0}" -f $encodedLauncher) -WorkingDirectory $workDir
     $pr  = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -RunLevel Highest -LogonType Interactive
-    Register-ScheduledTask -TaskName $taskName -Action $act -Principal $pr -Force | Out-Null
+    # Give the short-lived launcher the collector's normal priority from the
+    # start. Under sustained load the default (7) can starve it before Python runs.
+    $options = @{}
+    if ($exe -eq $py) { $options.Settings = New-ScheduledTaskSettingsSet -Priority 4 }
+    Register-ScheduledTask -TaskName $taskName -Action $act -Principal $pr @options -Force | Out-Null
     Start-ScheduledTask -TaskName $taskName
     Start-Sleep -Seconds 6
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false

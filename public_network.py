@@ -1,4 +1,4 @@
-"""Physical-interface public traffic from Windows Packet Monitor's in-memory stream."""
+"""Physical unicast counters minus LAN traffic. No per-packet Python or disk I/O."""
 
 import ctypes as ct
 from ctypes import wintypes
@@ -6,15 +6,13 @@ from functools import lru_cache
 from ipaddress import ip_address, ip_network
 import logging
 import socket
-import struct
+from pathlib import Path
 from threading import Lock
 from time import monotonic
 
 _P, _U32, _U16, _U8, _U64 = ct.c_void_p, ct.c_uint32, ct.c_uint16, ct.c_uint8, ct.c_uint64
 _SNAP_LENGTH = 128  # IP headers supply the length without filling the ring with payloads.
-_RX, _TX = 3, 4
-_ETHERNET, _WIFI, _IP = 1, 2, 3
-_METADATA = struct.Struct("<4H4xI")  # From DirectionName through DropReason.
+_PeerTotals = ct.WINFUNCTYPE(ct.c_int, _U16, _P, _U8, _U64, _U64, _U8)
 
 
 class _Source(ct.Structure):
@@ -83,74 +81,70 @@ def _socket_address(raw):
 
 
 def _physical_adapters():
-    """Discover online hardware interfaces and their on-link public prefixes."""
+    """Discover online hardware interfaces and their on-link prefixes."""
     iphlp = ct.windll.iphlpapi
-    adapters = {}
+    adapters = []
     for row in _ip_table(iphlp.GetIfTable2, _Interface):
         if row.flags & 1 and row.status[0] == 1:  # HardwareInterface and IfOperStatusUp.
             mac = bytes(row.mac[:row.mac_length])
-            adapters[(bytes(row.guid), mac)] = row.index
-    prefixes = {index: set() for index in adapters.values()}
+            adapters.append((bytes(row.guid), mac, row.description, row.index))
+    prefixes = {index: set() for *_, index in adapters}
     for route in _ip_table(iphlp.GetIpForwardTable2, _Route, socket.AF_UNSPEC):
         if route.index in prefixes and route.prefix and _socket_address(bytes(route.next_hop)).is_unspecified:
             destination = _socket_address(bytes(route.destination))
             if destination.is_global and not destination.is_multicast:
                 prefixes[route.index].add(ip_network((destination, route.prefix), strict=False))
-    return {identity: frozenset(prefixes[index]) for identity, index in adapters.items()}
+    return {identity: frozenset(prefixes[identity[-1]]) for identity in adapters}
+
+
+def _interface_bytes(adapters):
+    totals = {}
+    for guid, _, _, index in adapters:
+        row = _Interface(index=index)
+        status = ct.windll.iphlpapi.GetIfEntry2(ct.byref(row))
+        if status:
+            raise ct.WinError(status)
+        if bytes(row.guid) != guid or row.status[0] != 1:
+            raise OSError("network adapter changed")
+        c = row.link_speeds_and_counters
+        # NDIS unicast octets include the Ethernet header, IP sizes do not.
+        totals[guid] = (c[16] - 14 * c[12], c[8] - 14 * c[3])
+    return totals
+
+
+def _public_bytes(total, local, public, incomplete):
+    """Charge only the NIC's unicast delta. Estimate the LAN part on the same clock."""
+    if total < 0:
+        return None
+    if not total:
+        return 0
+    if not (local or public):
+        # A complete interval without IP frames (e.g. ARP) has no public traffic.
+        return None if incomplete else 0
+    if public > total and local <= total:
+        # Outbound indications can exceed physical output by orders of magnitude.
+        # Discard that implausible public count and use the measured LAN bytes.
+        return total - local
+    # Normalize the measured LAN share to the NIC interval. A few packets
+    # straddling the boundary must not wipe out a small concurrent upload.
+    return total * public / (local + public)
 
 
 @lru_cache(maxsize=2048)
-def _public_peer(packed, on_link):
+def _local_peer(packed, on_link):
     peer = ip_address(packed)
     peer = getattr(peer, "ipv4_mapped", None) or peer
-    return peer.is_global and not peer.is_multicast and not any(peer in subnet for subnet in on_link)
+    return not peer.is_multicast and (not peer.is_global or any(peer in subnet for subnet in on_link))
 
 
-def _ip_packet(frame_type, header):
-    if frame_type == _IP:
-        return header, 0
-    type_offset = 12
-    if frame_type == _WIFI:
-        control = int.from_bytes(header[:2], "little")
-        if control & 0x0C != 0x08:  # Only 802.11 data frames carry IP.
-            return b"", 0
-        llc_offset = 30 if control & 0x0300 == 0x0300 else 24
-        if control & 0x80:
-            llc_offset += 6 if control & 0x8000 else 2
-        if header[llc_offset:llc_offset + 6] != b"\xaa\xaa\x03\x00\x00\x00":
-            return b"", 0
-        type_offset = llc_offset + 6
-    while header[type_offset:type_offset + 2] in (b"\x81\x00", b"\x88\xa8"):  # VLAN tags.
-        type_offset += 4
-    if header[type_offset:type_offset + 2] in (b"\x08\x00", b"\x86\xdd"):
-        return header[type_offset + 2:], type_offset + 2
-    return b"", 0
-
-
-def _public_size(frame_type, header, captured, sending, on_link):
-    """Return IP bytes, or None if a classified public frame's length was truncated."""
-    packet, offset = _ip_packet(frame_type, header)
-    if not packet:
-        return 0
-    version = packet[0] >> 4
-    if version == 4 and len(packet) >= 20:
-        peer = packet[16:20] if sending else packet[12:16]
-        ip_size = int.from_bytes(packet[2:4], "big")
-        min_size = 20
-    elif version == 6 and len(packet) >= 40:
-        peer = packet[24:40] if sending else packet[8:24]
-        ip_size = int.from_bytes(packet[4:6], "big") + 40
-        min_size = 40
-    else:
-        return 0
-    if not _public_peer(peer, on_link):
-        return 0
-    # LSOv2 can leave the IP length zero. Use the observed full L3 size when
-    # available, and report a gap if PktMon clipped a public offload batch.
-    observed = captured - offset
-    if ip_size <= min_size and observed > max(min_size, 60 - offset):
-        return observed if captured < _SNAP_LENGTH else None
-    return max(ip_size, min_size)
+@lru_cache(maxsize=1)
+def _counter_library():
+    lib = ct.WinDLL(str(Path(__file__).with_name("TimeAuditNetwork.dll")))
+    lib.create_counter.argtypes, lib.create_counter.restype = [], _P
+    lib.destroy_counter.argtypes, lib.destroy_counter.restype = [_P], None
+    lib.take_totals.argtypes = [_P, _PeerTotals]
+    lib.take_totals.restype = ct.c_int
+    return lib
 
 
 class PublicNetworkSampler:
@@ -164,10 +158,33 @@ class PublicNetworkSampler:
         self._next_refresh = 0.0
         self._error = None
         self._lock = Lock()
-        self._totals = [0, 0, 0]
         self._baseline = None
-        self._callbacks = _StreamConfig(None, _Event(self._on_event), _Packet(self._on_packet),
-                                        10, _SNAP_LENGTH)
+        self._missed = False
+        self._callbacks = None
+        self._receive = _PeerTotals(self._receive_totals)
+
+    def _receive_totals(self, component, peer, width, up, down, clipped):
+        source = self._networks.get(component)
+        if source is None:
+            return 0
+        guid, networks = source
+        if _local_peer(ct.string_at(peer, width), networks):
+            bucket = self._local[guid]
+            self._clipped |= clipped
+        else:
+            bucket = self._public[guid]
+        bucket[0] += up
+        bucket[1] += down
+        return 1
+
+    def _open_counter(self):
+        lib = _counter_library()
+        packet = _Packet(("count_packet", lib))
+        callbacks = _StreamConfig(None, _Event(self._on_event), packet, 10, _SNAP_LENGTH)
+        callbacks.context = lib.create_counter()
+        if not callbacks.context:
+            raise OSError("Could not allocate network counters")
+        self._callbacks = callbacks
 
     def _call(self, name, types, *args, result=ct.c_long):
         function = getattr(self._dll, "PacketMonitor" + name)
@@ -183,17 +200,24 @@ class PublicNetworkSampler:
         buffer = ct.create_string_buffer(needed.value)
         self._call("EnumDataSources", args, self._driver, 1, False, len(buffer), ct.byref(needed), buffer)
         count = _U32.from_buffer(buffer).value
-        for source in (ct.POINTER(_Source) * count).from_buffer(buffer, ct.sizeof(_P)):
-            spec = source.contents
-            if spec.parent:
-                continue
-            detail = bytes(spec.detail)
-            for (guid, mac), networks in adapters.items():
+        sources = (ct.POINTER(_Source) * count).from_buffer(buffer, ct.sizeof(_P))
+        roots = [src for src in sources if not src.contents.parent]
+        for (guid, mac, description, _), networks in adapters.items():
+            for source in roots:
+                spec = source.contents
+                detail = bytes(spec.detail)
                 if (spec.present & 1 and detail == guid) or (
                     spec.present & 8 and len(mac) == 6 and detail[:6] == mac
                 ):
-                    yield source, networks
                     break
+            else:
+                # A randomized Wi-Fi MAC can differ from the one PktMon saved.
+                matches = [src for src in roots if src.contents.description == description]
+                if len(matches) != 1:
+                    raise OSError("no unique Packet Monitor source for active network adapter")
+                source = matches[0]
+            roots.remove(source)
+            yield source, (guid, networks)
 
     def refresh(self):
         now = monotonic()
@@ -212,12 +236,13 @@ class PublicNetworkSampler:
             self._call("CreateLiveSession", [_P, wintypes.LPCWSTR, pp],
                        self._driver, "TimeAudit Public Network", ct.byref(self._session))
             networks = {}
-            for source, prefixes in self._sources(adapters):
+            for source, card in self._sources(adapters):
                 self._call("AddSingleDataSourceToSession", [_P, ct.POINTER(_Source)], self._session, source)
-                networks[source.contents.id] = networks[source.contents.secondary] = prefixes
+                networks[source.contents.id] = networks[source.contents.secondary] = card
             if not networks:
                 raise OSError("no Packet Monitor physical interfaces")
             self._networks = networks
+            self._open_counter()
             self._call("CreateRealtimeStream", [_P, ct.POINTER(_StreamConfig), pp],
                        self._driver, ct.byref(self._callbacks), ct.byref(self._stream))
             self._call("AttachOutputToSession", [_P, _P], self._session, self._stream)
@@ -235,54 +260,45 @@ class PublicNetworkSampler:
                 self._healthy = kind == 0
                 self._baseline = None
             else:  # Windows detected a stream processing error or warning.
-                self._totals[2] += 1
-
-    def _on_packet(self, _context, descriptor):
-        if not descriptor:
-            with self._lock:
-                self._totals[2] += 1
-            return
-        raw = descriptor.contents
-        valid = (raw.data and raw.metadata + 12 + _METADATA.size <= raw.size
-                 and raw.packet + raw.length <= raw.size and raw.length)
-        if not valid or raw.lost_reads or raw.lost_writes:
-            with self._lock:
-                self._totals[2] += 1
-        if not valid:
-            return
-        direction, kind, component, _edge, dropped = _METADATA.unpack(
-            ct.string_at(raw.data + raw.metadata + 12, _METADATA.size)
-        )
-        networks = self._networks.get(component)
-        # PktMon's NIC boundary uses Rx/Tx (edge 1 on this host). Filter and
-        # protocol boundaries use In/Out, and switch boundaries use their own tags.
-        if direction not in (_RX, _TX) or dropped or networks is None or kind not in (_ETHERNET, _WIFI, _IP):
-            return
-        header = ct.string_at(raw.data + raw.packet, min(raw.length, 84))
-        size = _public_size(kind, header, raw.length, direction == _TX, networks)
-        if size is None:
-            with self._lock:
-                self._totals[2] += 1
-        elif size:
-            with self._lock:
-                self._totals[0 if direction == _TX else 1] += size
+                self._missed = True
 
     def reset(self):
         with self._lock:
             self._baseline = None
 
     def sample(self):
+        try:
+            adapters = self._adapters
+            counters = _interface_bytes(adapters)
+        except OSError:
+            self.reset()
+            return None, None
         with self._lock:
-            now = monotonic()
-            previous = self._baseline
-            current = tuple(self._totals)
-            healthy = self._healthy
-            self._baseline = (now, current) if healthy else None
-        if previous and healthy and current[2] == previous[1][2]:
-            elapsed = now - previous[0]
-            if elapsed > 0:
-                return (current[0] - previous[1][0]) / elapsed, (current[1] - previous[1][1]) / elapsed
-        return None, None
+            if not self._callbacks or not self._healthy or adapters is not self._adapters:
+                return None, None
+            now, previous = monotonic(), self._baseline
+            self._baseline = (now, counters)
+            missed, self._missed = self._missed, False
+            self._local = {guid: [0, 0] for guid in counters}
+            self._public = {guid: [0, 0] for guid in counters}
+            self._clipped = 0
+            quality = _counter_library().take_totals(self._callbacks.context, self._receive)
+            if not quality or not previous or now <= previous[0]:
+                return None, None
+            old = previous[1]
+            if not counters or counters.keys() != old.keys():
+                return None, None
+            rates = [0., 0.]
+            for guid, row in counters.items():
+                for i in (0, 1):
+                    delta = row[i] - old[guid][i]
+                    amount = _public_bytes(delta, self._local[guid][i], self._public[guid][i],
+                                           missed or quality == 2)
+                    if self._clipped & (1 << i) or amount is None:
+                        rates[i] = None
+                    elif rates[i] is not None:
+                        rates[i] += amount / (now - previous[0])
+            return tuple(rates)
 
     def close(self):
         # Closing the output joins its callback thread. Don't hold _lock here.
@@ -296,3 +312,6 @@ class PublicNetworkSampler:
         with self._lock:
             self._healthy = False
             self._baseline = None
+            if self._callbacks:
+                _counter_library().destroy_counter(self._callbacks.context)
+                self._callbacks = None

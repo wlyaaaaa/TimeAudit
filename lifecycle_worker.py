@@ -272,6 +272,8 @@ class ProcessLifecycleWorker:
         self.pool = None  
         self.pid_handles = {}
         self.last_scan_at = None
+        self._logged_at = 0.0
+        self._committed_since_log = 0
         self.scan_started_at = 0.0
         self.write_started_at = None
 
@@ -533,6 +535,7 @@ class ProcessLifecycleWorker:
                 # 【修复】把基线快照推进放进 finally：即便下面任一 START/EXIT 处理(权限/极短命进程
                 # 的 Win32 查询)抛异常，也保证 last_snapshot 前进，避免下一拍基于旧快照重复差分、把
                 # 已投递过的 START/EXIT 二次投递(每次 now() 不同 → 主键不同 → 产生重复生命周期行)。
+                events = []
                 try:
                     by_pid = {pid: (born, info) for (pid, born), info in current_snapshot.items()}
                     for instance_key in started_keys:
@@ -551,8 +554,7 @@ class ProcessLifecycleWorker:
                             parent_name=parent_name, from_snapshot=True,
                         )
 
-                        loop.call_soon_threadsafe(
-                            self._enqueue,
+                        events.append(
                             {
                                 "type": "START",
                                 "os_pid": pid,
@@ -583,8 +585,7 @@ class ProcessLifecycleWorker:
                             finally:
                                 kernel32.CloseHandle(h_proc)
 
-                        loop.call_soon_threadsafe(
-                            self._enqueue,
+                        events.append(
                             {
                                 "type": "EXIT",
                                 "os_pid": pid,
@@ -597,6 +598,9 @@ class ProcessLifecycleWorker:
                         )
                 finally:
                     last_snapshot = current_snapshot
+                    if events:
+                        # One wake-up per scan, including facts completed before a failed lookup.
+                        loop.call_soon_threadsafe(self._enqueue_scan, events)
                 self.last_scan_at = time.monotonic()
                 scan_failed = False
             except Exception as err:
@@ -605,6 +609,10 @@ class ProcessLifecycleWorker:
                 scan_failed = True
             if self.is_running:
                 time.sleep(1.0)
+
+    def _enqueue_scan(self, events):
+        for event in events:
+            self._enqueue(event)
 
     def _enqueue(self, event):
         event["_queued_at"] = time.monotonic()
@@ -813,7 +821,12 @@ class ProcessLifecycleWorker:
             else:
                 self.harvest_cache.pop(key, None)
                 self.shared_pid_key_map.pop(key, None)
-        print(f"[{datetime.datetime.now():%X} 进程起止] 写入 {len(rows)} 条，末条采样时间 {rows[-1][0].isoformat()}")
+        self._committed_since_log += len(rows)
+        now = time.monotonic()
+        if now - self._logged_at >= 60:
+            print(f"[{datetime.datetime.now():%X} 进程起止] 写入 {self._committed_since_log} 条，末条采样时间 {rows[-1][0].isoformat()}")
+            self._logged_at = now
+            self._committed_since_log = 0
 
     def terminate(self):
         self.is_running = False

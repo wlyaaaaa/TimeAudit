@@ -67,7 +67,10 @@ state check. If the lookup fails, the original cleanup path still runs.
 
 If the old launcher exits between discovery and the stop request, the watchdog
 checks for another process running the same script within the original timeout.
-The collector restores normal CPU and disk I/O priority before sensor setup.
+The collector's temporary restart task uses priority 4 so the launcher
+already runs at normal priority under load. Check Task Scheduler events 200
+and 201 for time spent in the launcher before Python starts. The collector
+also restores normal CPU and disk I/O priority before sensor setup.
 When all TrafficMonitor fields show -- together, check the age of the local
 sample (3.5 seconds maximum) and the hardware_gap entries in telemetry.log.
 
