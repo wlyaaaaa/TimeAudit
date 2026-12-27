@@ -3,6 +3,7 @@ import ctypes
 from ctypes import wintypes
 import datetime
 import asyncio
+import time
 import psutil
 import os
 import re
@@ -54,6 +55,7 @@ class WindowStateTracker:
         self.last_hwnd = None
         self.last_mode = None
         self.last_start_time = None
+        self._last_observation = None
         self.active_slice = None
         self.pending_inserts = []
         self.pending_updates = []
@@ -227,11 +229,20 @@ class WindowStateTracker:
         self.last_start_time = None
 
     async def sample_foreground(self, timestamp):
+        # The foreground lane samples independently of the hardware clock.
+        # Match TimeAuditState.Step: never reassign an already observed UTC interval.
+        tick = time.monotonic()
+        previous = self._last_observation
+        if previous and timestamp < previous[0]:
+            self.mark_sleep_boundary(previous[0])
+            return True
+        self._last_observation = timestamp, tick
         last_start = self.last_start_time
         health, sampled, _ = await asyncio.to_thread(read_focus, timestamp)
         if self.last_start_time != last_start:
             return False  # A resume reset the tracker during the heartbeat read.
         boundary = None
+        locked = False
         if sampled is not None:
             locked = health.get("locked") is True
             # Older AHK versions only report current state. focus_since can
@@ -247,12 +258,17 @@ class WindowStateTracker:
                     if self.active_slice["timestamp"] <= at <= sampled:
                         boundary = at
                         break
-            if boundary is not None:
-                self.mark_sleep_boundary(boundary)
-                if locked:
-                    return True
-                # It already unlocked. Only a fresh observation can reopen it.
-                last_start = None
+        if previous:
+            wall, last_tick = previous
+            if abs((timestamp - wall).total_seconds() - (tick - last_tick)) > 3:
+                # Keep an earlier confirmed lock. The clock jump itself is a gap.
+                boundary = min(wall, boundary) if boundary else wall
+        if boundary is not None:
+            self.mark_sleep_boundary(boundary)
+            if locked:
+                return True
+            # Only a fresh observation can reopen the window.
+            last_start = None
 
         fast_info = self.check_foreground_window_fast()
         if not fast_info:
