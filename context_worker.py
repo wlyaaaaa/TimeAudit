@@ -272,6 +272,10 @@ class WindowStateTracker:
 
         fast_info = self.check_foreground_window_fast()
         if not fast_info:
+            if self.active_slice:
+                # End at the first sample without focus, even if the same window returns.
+                self.mark_sleep_boundary(timestamp)
+                return True
             return boundary is not None
 
         if (
