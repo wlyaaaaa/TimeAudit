@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import datetime
 import unittest
+from unittest.mock import patch
 
 from context_worker import WindowStateTracker
 
@@ -70,6 +71,35 @@ def _metadata(*, process_name="test.exe", process_create_time=100.0):
 
 
 class ContextWorkerHealthTest(unittest.IsolatedAsyncioTestCase):
+    async def test_lock_between_samples_closes_at_first_lock_and_waits_for_a_new_window(self):
+        tracker = WindowStateTracker()
+        window = dict(hwnd=1, os_pid=202, window_title="test", window_mode=2)
+        tracker.check_foreground_window_fast = lambda: window
+        tracker.harvest_process_metadata = lambda pid: _metadata()
+        start = datetime.datetime(2026, 1, 1, tzinfo=UTC)
+        health = {"locked": False}
+
+        async def sample(seconds):
+            now = start + datetime.timedelta(seconds=seconds)
+            with patch("context_worker.read_focus", return_value=(health, now, start)):
+                await tracker.sample_foreground(now)
+
+        await sample(0)
+        health["lock_starts_utc"] = ["20260101000000.250", "20260101000000.625"]
+        window, old = None, window
+        await sample(1)
+        self.assertIsNone(tracker.active_slice)
+        self.assertEqual(tracker.pending_updates[0]["duration_ms"], 250)
+        window = old
+        await sample(2)
+        await sample(3)
+        self.assertEqual(tracker.active_slice["timestamp"], start + datetime.timedelta(seconds=2))
+        health["locked"] = True
+        health["lock_starts_utc"].append("20260101000003.125")
+        await sample(4)
+        await sample(5)
+        self.assertEqual([row["duration_ms"] for row in tracker.pending_updates], [250, 1125])
+
     async def test_no_foreground_window_is_a_healthy_poll(self):
         tracker = WindowStateTracker()
         tracker.check_foreground_window_fast = lambda: None

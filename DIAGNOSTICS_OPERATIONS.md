@@ -325,6 +325,12 @@ The two-minute wait and any audio exemption retain their observed states.
 Timer delay or clock discontinuity becomes
 `System_CollectionGap`; only a Windows suspend notification establishes sleep.
 Lock, display-off and idle remain distinct states. State mutations are serialized.
+Windows lock and unlock notifications trigger immediate sampling outside sleep.
+The activity log records whole seconds. A lock and unlock within the same
+second cannot form a positive-duration lock row. The local AHK heartbeat
+keeps each start in `lock_starts_utc` until 15 seconds after unlock, so the foreground
+collector can close a window at the first intervening lock even after unlock.
+It opens the next interval only when it observes a foreground window again.
 
 The activity writer publishes immutable UTF-8 CSV segments by writing a temporary
 file, flushing it, then atomically renaming to `buffer.csv.ahk.*.processing`.

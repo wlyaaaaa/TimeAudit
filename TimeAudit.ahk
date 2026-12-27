@@ -13,7 +13,7 @@ global isLocked := false
 global suspended := false
 global captureErrors := 0
 global captureFailing := false
-global focus := {hwnd: 0, pid: 0, active: "null", process: "", sample: "", since: ""}
+global focus := {hwnd: 0, pid: 0, active: "null", process: "", sample: "", since: "", lockStarts: []}
 DirCreate(A_ScriptDir . "\log")
 global spool := TimeAuditSpool(logPath)
 global tracker := TimeAuditState(ObjBindMethod(spool, "Write"), A_NowUTC, DllCall("GetTickCount64", "UInt64"))
@@ -78,7 +78,7 @@ CaptureActiveWindowCore() {
     global tracker, isScreenOff, isLocked, suspended, maxIdleTime, lastGamepadInput, focus, captureFailing
     if suspended
         return
-    activeHWND := DllCall("GetForegroundWindow", "Ptr")
+    activeHWND := isLocked ? 0 : DllCall("GetForegroundWindow", "Ptr")
     ; 2. 【层级漏斗状态机】动态判定当前这一秒电脑到底属于什么工时状态
     currentProcess := ""
     currentTitle := ""
@@ -86,7 +86,7 @@ CaptureActiveWindowCore() {
     ; 键鼠和手柄均无操作达到门槛后，再查音频豁免。
     isIdleState := (A_TimeIdlePhysical >= maxIdleTime
         && (!lastGamepadInput || DllCall("GetTickCount64", "UInt64") - lastGamepadInput >= maxIdleTime))
-    if (isIdleState && IsSystemAudioPlaying()) {
+    if (!isLocked && isIdleState && IsSystemAudioPlaying()) {
         isIdleState := false
     }
     
@@ -167,10 +167,18 @@ WriteAhkHeartbeat() {
 WriteAhkHealth() {
     global tracker, healthPath, captureErrors, captureFailing, spool, isLocked, isScreenOff, suspended, focus
     status := tracker.pending.Length || tracker.overflowStart != "" || captureFailing ? "degraded" : "healthy"
+    ; A long lock still needs its original start if the foreground reader stalls.
+    while (focus.lockStarts.Length && focus.lockStarts[1].ended != ""
+        && DateDiff(A_NowUTC, focus.lockStarts[1].ended, "Seconds") > 15)
+        focus.lockStarts.RemoveAt(1)
+    locks := ""
+    for item in focus.lockStarts
+        locks .= (locks = "" ? "" : ",") . '"' . item.started . '"'
     ; 驾驶舱通知读这三项判断人在不在电脑前，见 PCConfig docs/runtime/cockpit-notify.md
     payload := '{"schema":"timeaudit.ahk-health.v1","state":"' . status
         . '","idle_physical_ms":' . A_TimeIdlePhysical
         . ',"locked":' . (isLocked ? "true" : "false")
+        . ',"lock_starts_utc":[' . locks . ']'
         . ',"screen_off":' . (isScreenOff ? "true" : "false")
         . ',"focus_sample_utc":"' . (captureFailing || suspended ? "" : focus.sample)
         . '","focus_since_utc":"' . focus.since
@@ -216,11 +224,19 @@ WindowPowerEventHook(wParam, lParam, *) {
 }
 
 SessionEventHook(wParam, *) {
-    global isLocked
-    if (wParam = 7)
-        isLocked := true
-    else if (wParam = 8)
-        isLocked := false
+    global isLocked, suspended, focus
+    Critical(true)
+    if ((wParam != 7 && wParam != 8) || isLocked = (wParam = 7))
+        return
+    isLocked := wParam = 7
+    if isLocked
+        focus.lockStarts.Push({started: A_NowUTC . "." . A_MSec, ended: ""})
+    else if focus.lockStarts.Length
+        focus.lockStarts[-1].ended := A_NowUTC
+    if suspended
+        return
+    ; A lock and its unlock can both occur between ordinary two-second samples.
+    CaptureActiveWindow()
 }
 
 SafeExitHandler(ExitReason, *) {

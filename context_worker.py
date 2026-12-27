@@ -231,14 +231,32 @@ class WindowStateTracker:
         health, sampled, _ = await asyncio.to_thread(read_focus, timestamp)
         if self.last_start_time != last_start:
             return False  # A resume reset the tracker during the heartbeat read.
-        if sampled is not None and health.get("locked") is True:
-            # focus_since may include idle time before the first confirmed lock.
-            self.mark_sleep_boundary(sampled)
-            return True
+        boundary = None
+        if sampled is not None:
+            locked = health.get("locked") is True
+            # Older AHK versions only report current state. focus_since can
+            # include idle time before the first confirmed lock.
+            boundary = sampled if locked else None
+            starts = health.get("lock_starts_utc")
+            if self.active_slice and isinstance(starts, list):
+                for stamp in starts:
+                    try:
+                        at = datetime.datetime.strptime(stamp, "%Y%m%d%H%M%S.%f").replace(tzinfo=datetime.timezone.utc)
+                    except (TypeError, ValueError):
+                        continue
+                    if self.active_slice["timestamp"] <= at <= sampled:
+                        boundary = at
+                        break
+            if boundary is not None:
+                self.mark_sleep_boundary(boundary)
+                if locked:
+                    return True
+                # It already unlocked. Only a fresh observation can reopen it.
+                last_start = None
 
         fast_info = self.check_foreground_window_fast()
         if not fast_info:
-            return False
+            return boundary is not None
 
         if (
             fast_info["os_pid"] != self.last_pid
