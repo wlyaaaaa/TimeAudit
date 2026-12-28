@@ -471,6 +471,8 @@ class HardwareTelemetryWorker:
             latency_window = []
             source_ip = None
             source_refreshed_at = 0.0
+            overseas_fallback_index = len(target_hosts) - 1
+            last_primary_retry_at = 0.0
 
             try:
                 iphlpapi = ctypes.windll.iphlpapi
@@ -497,9 +499,24 @@ class HardwareTelemetryWorker:
                     source_ip = _active_physical_ipv4()
                     source_refreshed_at = tick_start
 
-                current_ping = _icmp_ping_once(
-                    iphlpapi, ws2_32, target_hosts[host_index], source_ip=source_ip, timeout_ms=600
-                )
+                # 偶发全断恢复时若落到末尾海外兜底节点（8.8.8.8），每 60 秒自动尝试切回国内主目标，避免延迟基线长期虚高。
+                if host_index == overseas_fallback_index and (tick_start - last_primary_retry_at) >= 60.0:
+                    last_primary_retry_at = tick_start
+                    primary_ping = _icmp_ping_once(
+                        iphlpapi, ws2_32, target_hosts[0], source_ip=source_ip, timeout_ms=600
+                    )
+                    if primary_ping is not None:
+                        host_index = 0
+                        latency_window.clear()
+                        current_ping = primary_ping
+                    else:
+                        current_ping = _icmp_ping_once(
+                            iphlpapi, ws2_32, target_hosts[host_index], source_ip=source_ip, timeout_ms=600
+                        )
+                else:
+                    current_ping = _icmp_ping_once(
+                        iphlpapi, ws2_32, target_hosts[host_index], source_ip=source_ip, timeout_ms=600
+                    )
 
                 if current_ping is None and not self.stop_event.is_set():
                     source_ip = _active_physical_ipv4()
