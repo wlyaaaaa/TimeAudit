@@ -275,6 +275,7 @@ def read_game_evidence(after, until, *, timeout, archive_names=(), parts=None):
     unnamed = merge(idle + usage["system_hung"])
     locked_or_off = merge(span for name in LOCKED_OR_OFF for span in usage[name])
     evidence = []
+    desktop_hung, ambiguous_hung = [], []
     for (name,pid,path,parent,displayed),spans in focus.items():
         joined = intersect(usage.get(name, ()), spans)
         unnamed_focus = intersect(unnamed, spans)
@@ -286,12 +287,24 @@ def read_game_evidence(after, until, *, timeout, archive_names=(), parts=None):
             # Input idle can coexist with an observed game window. Lock and power states cannot.
             joined = [(a,b) for s,e in merge(joined + unnamed_focus)
                       for a,b in missing(intersect(locked_or_off, [(s,e)]),s,e)]
+        elif usage["system_hung"] and unnamed_focus and not archive_names:
+            normal, rendered = verdicts[path,parent]
+            if kind == "non_game" and normal == rendered:
+                desktop_hung.extend(unnamed_focus)
+            else:
+                ambiguous_hung.extend(unnamed_focus)
         evidence.extend((s,e,pid,path,kind,title) for s,e in joined)
     if archive_names:
         return [row for row in evidence if row[4] == "game"]
     played = merge((s,e) for s,e,_,_,kind,_ in evidence if kind == "game")
     idle_without_game = [part for s,e in idle for part in missing(intersect(played, [(s,e)]),s,e)]
     away = merge(locked_or_off + idle_without_game)
+    if desktop_hung:
+        # AHK did not identify the process. Prove only the overlap, never extend
+        # it to the native window's switch edges or across a conflicting identity.
+        occupied = away + ambiguous_hung + [(s,e) for s,e,*_ in evidence]
+        certain = intersect(intersect(desktop_hung, usage["system_hung"]), missing(occupied, after, until))
+        evidence.extend((s,e,None,"","non_game",None) for s,e in certain)
     return [(s,e,None,"","away",None) for s,e in away] + evidence
 
 

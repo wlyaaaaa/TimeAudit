@@ -477,11 +477,17 @@ def recording_gaps(recorded, start, end, *, pending=None):
     if start >= end:
         return []
     inside = [(max(a,start),min(b,end)) for a,b in recorded if a < end and b > start]
-    return [(a,b) for a,b in missing(inside, start, end)
-            if not (start < a and b < end and b-a <= GAME_EDGE_SECONDS)
-            and not (pending is not None and start < a and b == end
-                     and pending[0] <= a < b <= pending[1]
-                     and b-a <= RECORDING_TAIL_SECONDS)]
+    gaps = [(a,b) for a,b in missing(inside, start, end)
+            if not (start < a and b < end and b-a <= GAME_EDGE_SECONDS)]
+    return _without_writing_tail(gaps, start, end, pending)
+
+
+def _without_writing_tail(gaps, start, end, tail):
+    if gaps and tail is not None:
+        a,b = gaps[-1]
+        if start < a and b == end and tail[0] <= a < b <= tail[1] and b-a <= RECORDING_TAIL_SECONDS:
+            return gaps[:-1]
+    return gaps
 
 
 def recording_tail(until):
@@ -509,10 +515,12 @@ def open_recording_span(open_row, until):
         return max(start, since.timestamp()), min(until, sampled).timestamp()
 
 
-def split_open_recording_gaps(gaps, open_span, start, end):
-    if open_span is None:
+def split_open_recording_gaps(gaps, open_span, start, end, *, tail=None):
+    # Capture confirmed open intervals before excluding the ordinary AHK write delay.
+    pending = intersect(gaps, [open_span]) if open_span else []
+    gaps = _without_writing_tail(gaps, start, end, tail)
+    if not pending:
         return gaps, []
-    pending = intersect(gaps, [open_span])
     return intersect(gaps, missing(pending, start, end)), pending
 
 
@@ -525,8 +533,9 @@ def read_game_efficiency(after, until):
     facts["game_unrecognized_seconds"] = seconds((s,e) for s,e,_,_,kind,_ in evidence if kind == "unknown")
     facts["game_unjoined_seconds"] = seconds(missing([(s,e) for s,e,_,_,_,_ in evidence], after, until))
     a,b = after.timestamp(),until.timestamp()
-    gaps = recording_gaps(facts.pop("recorded") or [], a, b, pending=recording_tail(until))
-    gaps, pending = split_open_recording_gaps(gaps, open_recording_span(facts.pop("open_foreground", None), until), a, b)
+    gaps = recording_gaps(facts.pop("recorded") or [], a, b)
+    opened = open_recording_span(facts.pop("open_foreground", None), until)
+    gaps, pending = split_open_recording_gaps(gaps, opened, a, b, tail=recording_tail(until))
     facts["game_uncovered_spans"] = gaps
     facts["game_recording_pending_spans"] = pending
     facts["game_uncovered_seconds"] = round(sum(b-a for a,b in gaps), 3)
@@ -1255,7 +1264,7 @@ def _read_smooth_history(until, timeout, parts, evidence_parts, pool):
     desktop = confirmed_desktop_windows(evidence, data.get("focus_windows") or ())
     known = merge(known + intersect(desktop, missing(recorded, lower.timestamp(), until.timestamp())))
     recording = data["recorded"] or []
-    pending = recording_tail(until)
+    tail = recording_tail(until)
     open_span = open_recording_span(data.get("open_foreground"), until)
     sampled = {a: (at, complete, gaps) for a, at, complete, gaps in data["sampled"] or []}
 
@@ -1279,8 +1288,9 @@ def _read_smooth_history(until, timeout, parts, evidence_parts, pool):
         game_complete = a < b and not uncovered
         program_at, hang_complete, hang_gaps = sampled.get(a, (None, False, []))
         present = clip(recorded)
-        gaps = recording_gaps(recording, a, b, pending=pending if end == until else None)
-        gaps, pending_spans = split_open_recording_gaps(gaps, open_span if end == until else None, a, b)
+        gaps = recording_gaps(recording, a, b)
+        gaps, pending_spans = split_open_recording_gaps(
+            gaps, open_span if end == until else None, a, b, tail=tail if end == until else None)
         unrecognized = sum(e-s for s,e in present) - sum(e-s for s,e in clip(identified))
         game_event_gaps = explain_game_gaps(uncovered, [
             ("foreground_recording_missing", gaps),
