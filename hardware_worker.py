@@ -100,21 +100,19 @@ def _active_physical_ipv4():
     return None
 
 
-def _icmp_ping_once(iphlpapi, ws2_32, target_host, source_ip=None, timeout_ms=600):
-    """Send a single real ICMP Echo bound to source_ip (bypassing TUN when available)."""
+def _icmp_ping_once(iphlpapi, ws2_32, target_host, source_ip, timeout_ms=600):
+    """Send a single real ICMP Echo strictly bound to a physical IPv4 source (never TUN)."""
+    if not source_ip:
+        return None
     handle = None
     try:
         handle = iphlpapi.IcmpCreateFile()
         if handle in _INVALID_ICMP_HANDLES:
             return None
         dst_addr = ws2_32.inet_addr(target_host.encode("ascii"))
-        if dst_addr == 0xFFFFFFFF:
+        src_addr = ws2_32.inet_addr(source_ip.encode("ascii"))
+        if dst_addr == 0xFFFFFFFF or src_addr in (0, 0xFFFFFFFF):
             return None
-        src_addr = 0
-        if source_ip:
-            parsed = ws2_32.inet_addr(source_ip.encode("ascii"))
-            if parsed != 0xFFFFFFFF:
-                src_addr = parsed
         reply_buffer = ctypes.create_string_buffer(256)
         res = iphlpapi.IcmpSendEcho2Ex(
             handle, None, None, None,
@@ -123,8 +121,8 @@ def _icmp_ping_once(iphlpapi, ws2_32, target_host, source_ip=None, timeout_ms=60
             reply_buffer, 256, timeout_ms,
         )
         if res > 0:
-            status, rtt = struct.unpack_from("<II", reply_buffer, 4)
-            if status == 0:
+            reply_addr, status, rtt = struct.unpack_from("<III", reply_buffer, 0)
+            if status == 0 and reply_addr == dst_addr:
                 return float(rtt)
     except Exception:
         return None
@@ -498,6 +496,17 @@ class HardwareTelemetryWorker:
                 if source_ip is None or (tick_start - source_refreshed_at) >= 5.0:
                     source_ip = _active_physical_ipv4()
                     source_refreshed_at = tick_start
+
+                # 无在线物理网卡 IPv4 默认路由时直接判定断网丢包，绝不以源地址 0 落入虚拟 TUN 伪造 0ms 延迟。
+                if not source_ip:
+                    latency_window.clear()
+                    self.network_metrics = {
+                        "ping_ms": None,
+                        "packet_loss": True,
+                        "jitter": 0.0,
+                    }
+                    self.stop_event.wait(1.0)
+                    continue
 
                 # 偶发全断恢复时若落到末尾海外兜底节点（8.8.8.8），每 60 秒自动尝试切回国内主目标，避免延迟基线长期虚高。
                 if host_index == overseas_fallback_index and (tick_start - last_primary_retry_at) >= 60.0:
