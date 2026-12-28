@@ -26,6 +26,115 @@ import pynvml
 import atexit
 from frame_histogram import GameRates, PresentMonFrames, histogram, rtss_delta
 from live_metrics import realtime_thread_priority
+from public_network import _Interface, _Route, _ip_table
+
+NETWORK_PING_TARGETS = (
+    "223.5.5.5",
+    "119.29.29.29",
+    "223.6.6.6",
+    "180.76.76.76",
+    "8.8.8.8",
+)
+_INVALID_ICMP_HANDLES = (None, 0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+
+
+class _UnicastIpRow(ctypes.Structure):  # MIB_UNICASTIPADDRESS_ROW (Windows x64)
+    _fields_ = [
+        ("address", ctypes.c_uint32 * 7),
+        ("_pad0", ctypes.c_uint32),
+        ("luid", ctypes.c_uint64),
+        ("index", ctypes.c_uint32),
+        ("prefix_origin", ctypes.c_uint32),
+        ("suffix_origin", ctypes.c_uint32),
+        ("valid_lifetime", ctypes.c_uint32),
+        ("preferred_lifetime", ctypes.c_uint32),
+        ("on_link_prefix_length", ctypes.c_uint8),
+        ("skip_as_source", ctypes.c_uint8),
+        ("_pad1", ctypes.c_uint16),
+        ("dad_state", ctypes.c_uint32),
+        ("scope_id", ctypes.c_uint32),
+        ("creation_timestamp", ctypes.c_int64),
+    ]
+
+
+def _active_physical_ipv4():
+    """Return the preferred IPv4 address of the highest-priority online physical NIC."""
+    try:
+        iphlp = ctypes.windll.iphlpapi
+        hw_ifaces = {}
+        for row in _ip_table(iphlp.GetIfTable2, _Interface):
+            if (row.flags & 1) and row.status[0] == 1:
+                hw_ifaces[row.index] = row.medium[1]  # IF_TYPE_ETHERNET_CSMACD == 6
+        if not hw_ifaces:
+            return None
+
+        routes = []
+        for route in _ip_table(iphlp.GetIpForwardTable2, _Route, socket.AF_INET):
+            if route.index in hw_ifaces and route.prefix == 0:
+                metric = route.lifetimes_metric_protocol[2]
+                is_wired = 0 if hw_ifaces[route.index] == 6 else 1
+                routes.append((metric, is_wired, route.index))
+        if not routes:
+            return None
+        routes.sort()
+
+        primary_ips = {}
+        fallback_ips = {}
+        for row in _ip_table(iphlp.GetUnicastIpAddressTable, _UnicastIpRow, socket.AF_INET):
+            if row.index not in hw_ifaces or row.dad_state != 4:
+                continue
+            ip = socket.inet_ntoa(bytes(row.address)[4:8])
+            if ip.startswith(("127.", "169.254.")):
+                continue
+            if row.skip_as_source == 0:
+                primary_ips.setdefault(row.index, ip)
+            else:
+                fallback_ips.setdefault(row.index, ip)
+
+        for _, _, idx in routes:
+            ip = primary_ips.get(idx) or fallback_ips.get(idx)
+            if ip:
+                return ip
+    except Exception:
+        return None
+    return None
+
+
+def _icmp_ping_once(iphlpapi, ws2_32, target_host, source_ip=None, timeout_ms=600):
+    """Send a single real ICMP Echo bound to source_ip (bypassing TUN when available)."""
+    handle = None
+    try:
+        handle = iphlpapi.IcmpCreateFile()
+        if handle in _INVALID_ICMP_HANDLES:
+            return None
+        dst_addr = ws2_32.inet_addr(target_host.encode("ascii"))
+        if dst_addr == 0xFFFFFFFF:
+            return None
+        src_addr = 0
+        if source_ip:
+            parsed = ws2_32.inet_addr(source_ip.encode("ascii"))
+            if parsed != 0xFFFFFFFF:
+                src_addr = parsed
+        reply_buffer = ctypes.create_string_buffer(256)
+        res = iphlpapi.IcmpSendEcho2Ex(
+            handle, None, None, None,
+            src_addr, dst_addr,
+            b"PING_DATA", 9, None,
+            reply_buffer, 256, timeout_ms,
+        )
+        if res > 0:
+            status, rtt = struct.unpack_from("<II", reply_buffer, 4)
+            if status == 0:
+                return float(rtt)
+    except Exception:
+        return None
+    finally:
+        if handle not in _INVALID_ICMP_HANDLES:
+            try:
+                iphlpapi.IcmpCloseHandle(handle)
+            except Exception:
+                pass
+    return None
 
 NVML_PCIE_UTIL_TX_BYTES = 0
 NVML_PCIE_UTIL_RX_BYTES = 1
@@ -357,79 +466,79 @@ class HardwareTelemetryWorker:
     def _start_native_socket_network_stream(self):
         @realtime_thread_priority()
         def network_sensor_thread():
-            target_hosts = ["114.114.114.114", "8.8.8.8", "1.1.1.1"]
+            target_hosts = NETWORK_PING_TARGETS
             host_index = 0
             latency_window = []
-            
+            source_ip = None
+            source_refreshed_at = 0.0
+
             try:
                 iphlpapi = ctypes.windll.iphlpapi
                 ws2_32 = ctypes.windll.ws2_32
                 iphlpapi.IcmpCreateFile.restype = wintypes.HANDLE
                 iphlpapi.IcmpCloseHandle.argtypes = [wintypes.HANDLE]
                 iphlpapi.IcmpCloseHandle.restype = wintypes.BOOL
-                iphlpapi.IcmpSendEcho.argtypes = [
-                    wintypes.HANDLE, ctypes.c_ulong, ctypes.c_void_p, wintypes.WORD,
-                    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD
+                iphlpapi.IcmpSendEcho2Ex.argtypes = [
+                    wintypes.HANDLE, wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p, wintypes.WORD,
+                    ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
                 ]
-                iphlpapi.IcmpSendEcho.restype = wintypes.DWORD
+                iphlpapi.IcmpSendEcho2Ex.restype = wintypes.DWORD
                 ws2_32.inet_addr.argtypes = [ctypes.c_char_p]
                 ws2_32.inet_addr.restype = ctypes.c_ulong
-                has_icmp = True
             except Exception:
-                has_icmp = False
+                return
 
-            while True:
-                target_host = target_hosts[host_index]
-                current_ping = None
-                
-                if has_icmp:
-                    try:
-                        handle = iphlpapi.IcmpCreateFile()
-                        if handle and handle != 18446744073709551615 and handle != 4294967295:
-                            ip_addr = ws2_32.inet_addr(target_host.encode('ascii'))
-                            reply_buffer = ctypes.create_string_buffer(256)
-                            res = iphlpapi.IcmpSendEcho(handle, ip_addr, b"PING_DATA", 9, None, reply_buffer, 256, 800)
-                            iphlpapi.IcmpCloseHandle(handle)
-                            if res > 0:
-                                status, rtt = struct.unpack_from("<II", reply_buffer, 4)
-                                if status == 0:
-                                    current_ping = float(rtt)
-                    except Exception:
-                        current_ping = None
+            # 只用真实 ICMP 探测（优先经物理网卡源地址发包绕开 TUN 假握手），
+            # 绝不回退到 TCP:53 connect_ex（会被本机 TUN dns-hijack 在断网时伪造出 1-10ms 假延迟）。
+            while not self.stop_event.is_set():
+                tick_start = time.monotonic()
+                if source_ip is None or (tick_start - source_refreshed_at) >= 5.0:
+                    source_ip = _active_physical_ipv4()
+                    source_refreshed_at = tick_start
 
-                if current_ping is None:
-                    try:
-                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        s.settimeout(0.8)
-                        t0 = time.perf_counter()
-                        res = s.connect_ex((target_host, 53))
-                        t1 = time.perf_counter()
-                        s.close()
-                        if res in (0, 10061):
-                            current_ping = max(1.0, float((t1 - t0) * 1000.0))
-                    except Exception:
-                        current_ping = None
+                current_ping = _icmp_ping_once(
+                    iphlpapi, ws2_32, target_hosts[host_index], source_ip=source_ip, timeout_ms=600
+                )
+
+                if current_ping is None and not self.stop_event.is_set():
+                    source_ip = _active_physical_ipv4()
+                    source_refreshed_at = time.monotonic()
+                    next_index = (host_index + 1) % len(target_hosts)
+                    backup_ping = _icmp_ping_once(
+                        iphlpapi, ws2_32, target_hosts[next_index], source_ip=source_ip, timeout_ms=600
+                    )
+                    if backup_ping is not None:
+                        host_index = next_index
+                        latency_window.clear()
+                        current_ping = backup_ping
 
                 if current_ping is not None:
                     latency_window.append(current_ping)
-                    if len(latency_window) > 15: 
+                    if len(latency_window) > 15:
                         latency_window.pop(0)
-                    self.network_metrics["ping_ms"] = current_ping
-                    self.network_metrics["packet_loss"] = False
-                    
                     if len(latency_window) > 1:
-                        diffs = [abs(latency_window[i] - latency_window[i-1]) for i in range(1, len(latency_window))]
-                        self.network_metrics["jitter"] = float(sum(diffs) / len(diffs))
-                    else: 
-                        self.network_metrics["jitter"] = 0.0
+                        diffs = [abs(latency_window[i] - latency_window[i - 1]) for i in range(1, len(latency_window))]
+                        jitter = float(sum(diffs) / len(diffs))
+                    else:
+                        jitter = 0.0
+                    self.network_metrics = {
+                        "ping_ms": current_ping,
+                        "packet_loss": False,
+                        "jitter": jitter,
+                    }
                 else:
                     host_index = (host_index + 1) % len(target_hosts)
-                    if host_index == 0:
-                        self.network_metrics["packet_loss"] = True
-                        self.network_metrics["ping_ms"] = None
-                
-                threading.Event().wait(1.0)
-                
+                    latency_window.clear()
+                    self.network_metrics = {
+                        "ping_ms": None,
+                        "packet_loss": True,
+                        "jitter": 0.0,
+                    }
+
+                wait_seconds = max(0.2, 1.0 - (time.monotonic() - tick_start))
+                self.stop_event.wait(wait_seconds)
+
         t = threading.Thread(target=network_sensor_thread, daemon=True)
         t.start()
 
@@ -2169,6 +2278,7 @@ class HardwareTelemetryWorker:
             fps_capture_status, fps_capture_detail = "source_unavailable", "rtss_read_timeout"
 
         empty_frame = None if rtss is None else 0.0
+        net_metrics = self.network_metrics
         return {
             "current_fps": current_fps if current_fps is not None else empty_frame,
             "average_fps": average_fps if average_fps is not None else empty_frame,
@@ -2202,9 +2312,9 @@ class HardwareTelemetryWorker:
             "disk_temperature_c": disk_temperature if lhm_fresh else None,
             "pagefile_usage_pct": pagefile_usage_pct,
             "measurement_quality": measurement_quality,
-            "network_ping_ms": self.network_metrics["ping_ms"], 
-            "is_packet_loss": self.network_metrics["packet_loss"], 
-            "network_jitter": self.network_metrics["jitter"],
+            "network_ping_ms": net_metrics["ping_ms"],
+            "is_packet_loss": net_metrics["packet_loss"],
+            "network_jitter": net_metrics["jitter"],
             "cpu_ccd0_usage": ccd0_load,
             "cpu_ccd1_usage": ccd1_load
         }
