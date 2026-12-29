@@ -6,6 +6,7 @@ This repository keeps a few baseline configuration files in Git, but some of the
 
 - `tmp/`: one-off reboot checks, post-run notes, and local diagnostic scratch files.
 - `.venv/`: the project-local Python 3.11 runtime created by `setup_runtime.ps1`.
+- `E:\Tools\TimeAuditQuickClipboard\QuickClipboard.exe` is compiled locally by `clipboard_history/Install-QuickClipboard.ps1`. TimeAudit.ahk starts the hidden picker with the project as its working directory. Keep the binary, test renders, personal state and clipboard data out of Git.
 - `LibreHardwareMonitor.config`: tracked as a baseline file, but this machine's running LibreHardwareMonitor process updates sensor/runtime state frequently.
 
 The runtime owner is the Windows scheduled task `LibreHardwareMonitor` (with

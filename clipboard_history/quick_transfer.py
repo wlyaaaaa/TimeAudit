@@ -136,3 +136,53 @@ def transfer(target, row, check):
         return device + "连接超时"
     except Exception:
         return device + "传输失败，请重试"
+
+
+def main():
+    """Native picker pipe. Private payloads travel only on stdin/stdout."""
+    import base64
+    import ctypes
+    from .personal_access import BROKER, permitted
+
+    sys.path.insert(0, str(BROKER.parent))
+    import personal_environment as policy
+
+    state = Path(r"E:\Data\PCConfig\SecretBroker\personal-environment-state.json")
+    clock = (ctypes.c_int64 * 6)()
+    if ctypes.WinDLL("ntdll").NtQuerySystemInformation(3, ctypes.byref(clock), 48, None) < 0:
+        raise PermissionError
+    boot = (clock[0] - clock[4] - 116444736000000000) // 10000000
+    request = json.load(sys.stdin.buffer)
+
+    def check():
+        status = policy.public_status(json.loads(state.read_text("utf-8")), state_path=str(state), boot_unix=boot)
+        if (not permitted(status) or status["lock_generation"] != request["generation"]
+                or status["expires_at_unix"] != request["until"]):
+            raise PermissionError
+
+    check()
+    target = request["target"]
+    if target not in {"fetch", "phone", "laptop"}:
+        raise ValueError
+    row = None
+    if target != "fetch":
+        row = {"event_id": request["event_id"]}
+        if request["png"]:
+            with Image.open(io.BytesIO(base64.b64decode(request["png"]))) as image:
+                row["image"] = image.copy()
+        else:
+            row["text"] = request["text"]
+    result = transfer(target, row, check)
+    check()
+    if isinstance(result, dict):
+        result = {"png": base64.b64encode(png_bytes(result["image"])).decode("ascii")}
+    else:
+        result = {"message": result}
+    json.dump(result, sys.stdout)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit(1) from None

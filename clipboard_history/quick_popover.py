@@ -1,4 +1,4 @@
-"""Transient keyboard-first clipboard picker. Run with pythonw -m clipboard_history.quick_popover."""
+"""Legacy Tk picker retained for regression tests. Win+V uses QuickClipboard.exe."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing

@@ -30,18 +30,52 @@ OnExit(SafeExitHandler)
 SetTimer(SampleGamepadInput, 50)
 SetTimer(CaptureActiveWindow, -2000, 1)
 
-#UseHook
-#v:: {
-    if hwnd := WinExist("TimeAudit 快捷剪贴板 ahk_class TkTopLevel")
-        WinClose(hwnd)
-    else {
-        prev_hwnd := WinExist("A")
-        try Run('"' A_ScriptDir '\.venv\Scripts\pythonw.exe" -B -m clipboard_history.quick_popover --previous-window ' prev_hwnd, A_ScriptDir)
-        catch
-            TrayTip("无法启动快捷剪贴板", "TimeAudit")
+; AHK v2 equivalent of #MenuMaskKey vkE8.
+A_MenuMaskKey := "vkE8"
+global quickExe := "E:\Tools\TimeAuditQuickClipboard\QuickClipboard.exe"
+if FileExist(quickExe) && !QuickController() && !ProcessExist("QuickClipboard.exe")
+    try Run('"' quickExe '"', A_ScriptDir)
+
+QuickController() {
+    return DllCall("FindWindowExW", "Ptr", -3, "Ptr", 0, "Ptr", 0, "Str", "TimeAudit.QuickClipboard", "Ptr")
+}
+
+ShowQuickClipboard(prev_hwnd) {
+    try {
+        hwnd := QuickController()
+        if !hwnd {
+            if !FileExist(quickExe)
+                throw Error("未安装")
+            pid := ProcessExist("QuickClipboard.exe")
+            if !pid
+                Run('"' quickExe '"', A_ScriptDir, , &pid)
+            DllCall("AllowSetForegroundWindow", "UInt", pid)
+            Loop 100 {
+                if hwnd := QuickController()
+                    break
+                if !ProcessExist(pid)
+                    break
+                Sleep(20)
+            }
+        }
+        if !hwnd || DllCall("IsHungAppWindow", "Ptr", hwnd)
+            throw Error("未就绪")
+        DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid := 0)
+        DllCall("AllowSetForegroundWindow", "UInt", pid)
+        if !DllCall("PostMessageW", "Ptr", hwnd, "UInt", 0x8047, "Ptr", prev_hwnd, "Ptr", 0)
+            throw Error("切换失败")
+    } catch {
+        TrayTip("快捷剪贴板未启动，请检查安装。暂停 TimeAudit 热键可用系统 Win+V。", "TimeAudit")
     }
+}
+
+#UseHook
+#HotIf QuickController() || FileExist(quickExe)
+#v:: {
+    ShowQuickClipboard(DllCall("GetForegroundWindow", "Ptr"))
     KeyWait("v")
 }
+#HotIf
 
 ^#b:: {
     static last := -3000

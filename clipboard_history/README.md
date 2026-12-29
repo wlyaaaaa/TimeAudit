@@ -40,12 +40,16 @@
 
 ## 快捷剪贴板
 
-按 Win+V 呼出或收起。TimeAudit.ahk 记录原窗口，用项目虚拟环境运行 `pythonw -B -m clipboard_history.quick_popover --previous-window <窗口句柄>`，沿用上述解锁期。默认从 PCConfig 的密码中心机器登记取库位置，显式数据目录及环境变量优先。Windows 自带剪贴板历史保持原样，停止热键脚本即可退回原生。
+按 Win+V 呼出或收起。TimeAudit.ahk 启动时预热一个隐藏的 QuickClipboard.exe，按键时把原窗口句柄发给它。进程退出后，下次按键会尝试重新拉起。未安装时保留系统 Win+V，拉起失败会提示。系统剪贴板历史设置不变。
 
-输入即搜，支持末词前缀。搜“图片”或尺寸找图。最多列出 200 条匹配项，正文最多两行。图钉切换置顶，绿色图钉排在最上方，其余按时间倒序。右键、滚轮或 ↑↓ 选中。回车或左键点卡片会复制完整内容并向原窗口发一次 Ctrl+V，无法切回时只复制并提示。右侧双框图标仅复制。Esc 或点窗外关闭。
+输入即搜，支持子串和末词前缀。搜“图片”或尺寸找图。最多列出 200 条匹配项，正文最多两行。图钉切换置顶，绿色图钉排在最上方，其余按时间倒序。右键、滚轮或 ↑↓ 选中，PgUp、PgDn 翻页。回车或左键点卡片会复制完整内容，确认原窗口已激活、修饰键已松开且剪贴板内容没变后发送一次 Ctrl+V，失败时提示。右侧双框图标仅复制。Esc 或点窗外关闭。中文选词期间，方向键、回车和 Esc 留给输入法。
 
 - 发给手机走手机桥标准输入。发给笔记本会先恢复到本机剪贴板，再由现有三端同步转发，在线手机也可能收到。提示依据桥接计数，无法确认对端已粘贴。文件路径按文字发送。
 - 「取手机新图」从截图和相机目录取最近一张支持的图片并选中，可复制、置顶或发送。图片发往手机下载目录或笔记本剪贴板，临时文件用完即清。锁定清空当前预览、缩略图和搜索结果。
+
+部署时在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`，用系统 .NET Framework 4 的 64 位编译器生成本机程序。安装脚本只编译，不启动、停止或重载进程。更新前须先退出旧版 QuickClipboard.exe。热键入口变动后由维护者按部署安排重载 TimeAudit.ahk。旧的 quick_popover.py 仅留作回归对照。
+
+后台用系统 winsqlite3 只读查库，库位置先看 `PERSONALOS_CLIPBOARD_DATA_ROOT`，否则取 PCConfig 机器登记。只在手动切换图钉时开写连接。按主库和 WAL 文件时间及数据库变更编号刷新最近记录，查询和解图均在后台。原生窗口直接按共享 v9 状态、开机时间和两种时钟判断解锁期。锁定、过期、状态缺失或无法识别时只显示解锁入口。只有点解锁才启动验证，只有点底栏跨端按钮才调用项目虚拟环境的 `clipboard_history.quick_transfer`，内容通过标准输入输出传递。
 
 ## 验证
 
@@ -54,7 +58,10 @@ python -m unittest -v test_clipboard_history.py
 python -m unittest -v clipboard_history.test_personal_access
 python -m unittest -v clipboard_history.test_quick_popover
 python -m compileall -q clipboard_history
+pwsh -NoProfile -File .\clipboard_history\QuickClipboard.test.ps1 -Render "$env:TEMP\QuickClipboard-render"
 ```
+
+原生测试在非交互窗口站的隐藏桌面运行。须处在有效解锁期，读真实库做搜索与缩略图解码，用独立样本库、系统壁纸和隔离剪贴板验证置顶、恢复、焦点、截图与 50 次开关。可用 `-Python` 指定项目虚拟环境。实际输入法选词、系统热键与外部程序收键须在交互桌面另验。
 
 `test_personal_access` 使用已安装 B2 纯判定代码、合成状态文件与界面替身，不打开真实窗口或历史库；
 覆盖已有期复用、四选一结果回读、取消、到期/锁定清屏与迟到结果丢弃。
