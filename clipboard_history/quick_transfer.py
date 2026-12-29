@@ -55,22 +55,21 @@ def laptop_count():
     if time.time() - BRIDGE.stat().st_mtime < 15:
         for peer in json.loads(BRIDGE.read_text("utf-8"))["peers"].values():
             if peer["name"] == "副驾" and peer["connected"]:
-                return peer["sent"], peer.get("last_sync_at")
+                return peer["sent"], peer.get("last_sent_sequence")
     raise ConnectionError
 
 
 def sync_laptop(row, check):
     before, _ = laptop_count()
     check()
-    started = int(time.time())
     _, sequence = clip.restore_text(row["event_id"], row["text"])
     for _ in range(32):  # Bridge publishes counters every five seconds.
         time.sleep(.2)
         check()
         if clip.sequence_number() != sequence:
             return "本机已换内容，未确认发送"
-        count, at = laptop_count()
-        if count > before and at and datetime.fromisoformat(at).timestamp() >= started:
+        count, sent_sequence = laptop_count()
+        if count > before and sent_sequence == sequence:
             return "已同步到笔记本通道"
     return "已复制，未确认笔记本收到"
 

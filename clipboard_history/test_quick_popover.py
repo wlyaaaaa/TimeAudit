@@ -351,15 +351,19 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(remote.transfer("phone", self.row, self.check), "手机未连接")
 
     def test_laptop_restore_and_confirmation_or_offline(self):
-        receipts = [(4, None), (5, "2025-01-01T08:00:00+08:00"), (6, "2035-01-01T08:00:00+08:00"), ConnectionError]
+        receipts = [(4, None), (5, 7), (5, None), (6, 8), ConnectionError]
         with patch.object(remote, "laptop_count", side_effect=receipts) as count, \
-             patch.object(remote.time, "time", return_value=1800000000), \
              patch.object(remote.clip, "restore_text", return_value=("req", 8)) as restore, \
              patch.object(remote.clip, "sequence_number", return_value=8):
             self.assertIn("已同步", remote.transfer("laptop", self.row, self.check))
-            self.assertEqual(count.call_count, 3)
+            self.assertEqual(count.call_count, 4)
             self.assertEqual(remote.transfer("laptop", self.row, self.check), "笔记本通道未连接")
             restore.assert_called_once_with("evt_sample", self.row["text"])
+        with patch.object(remote, "laptop_count", return_value=(5, None)), \
+             patch.object(remote.time, "sleep"), \
+             patch.object(remote.clip, "restore_text", return_value=("req", 9)), \
+             patch.object(remote.clip, "sequence_number", return_value=9):
+            self.assertEqual(remote.transfer("laptop", self.row, self.check), "已复制，未确认笔记本收到")
 
     def test_phone_latest_image_and_both_image_targets(self):
         with tempfile.TemporaryDirectory() as folder:
