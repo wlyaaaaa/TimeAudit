@@ -1643,6 +1643,8 @@ class HardwareTelemetryWorker:
                 result["gpu_core_temp"] = cls._valid_gpu_metric(value, 0.0, 120.0)
             elif key.endswith("/powers/gpu power"):
                 result["gpu_board_power"] = cls._valid_gpu_metric(value, 0.0, 2000.0)
+            elif key.endswith("/gpu memory used") and str(raw_value).endswith(" MB"):
+                result["gpu_vram_mb"] = cls._valid_gpu_metric(value, 0.0, 1_000_000.0)
         return result
 
     @classmethod
@@ -1759,6 +1761,7 @@ class HardwareTelemetryWorker:
                         self.cached_gpu_hotspot_supported = gpu_hotspot_supported
                         self.cached_disk_temperature = disk_temperature
                         self.cached_lhm_gpu_usage = lhm_gpu_metrics["gpu_usage"]
+                        self.cached_lhm_vram_mb = lhm_gpu_metrics.get("gpu_vram_mb")
                         self.cached_lhm_gpu_core_temp = lhm_gpu_metrics["gpu_core_temp"]
                         self.cached_lhm_gpu_board_power = lhm_gpu_metrics["gpu_board_power"]
                         self.cached_lhm_clocks = {k: v for k, v in lhm_gpu_metrics.items() if k.endswith("_clock")}
@@ -1784,13 +1787,13 @@ class HardwareTelemetryWorker:
         return None
 
     def _read_gpu_pcie_util(self):
-        """隔离的 PCIe 吞吐利用率读取；任一失败返回 0，不连累其余 GPU 指标。"""
+        """收发两项都测到才计算，实测零吞吐保留为零。"""
         try:
             tx_bytes = pynvml.nvmlDeviceGetPcieThroughput(self.gpu_handle, NVML_PCIE_UTIL_TX_BYTES)
             rx_bytes = pynvml.nvmlDeviceGetPcieThroughput(self.gpu_handle, NVML_PCIE_UTIL_RX_BYTES)
             return ((tx_bytes + rx_bytes) / 64000000.0) * 100.0
         except Exception:
-            return 0.0
+            return None
 
     def _sample_nvml_gpu_metrics(self):
         """Read actual NVML metrics. Core hotspot requires a real LHM sensor."""
@@ -1822,6 +1825,8 @@ class HardwareTelemetryWorker:
                     res[key] = int(value) if value is not None else None
                 res["gpu_throttling_reasons"] = self._read_gpu_throttle_reasons()
                 res["pcie_bus_utilization"] = self._read_gpu_pcie_util()
+                if res["pcie_bus_utilization"] is None:
+                    res["pcie_reason"] = "nvml_throughput_failed"
                 res["source_available"] = usage is not None
             if usage is None or temperature is None:
                 try:
@@ -1975,6 +1980,7 @@ class HardwareTelemetryWorker:
                 self.cached_pdh_data["gpu_board_power"] = gpu_board_power
                 self.cached_pdh_data["gpu_throttling_reasons"] = gpu_throttling_reasons
                 self.cached_pdh_data["pcie_bus_utilization"] = pcie_bus_utilization
+                self.cached_pdh_data["pcie_reason"] = nvml_metrics.get("pcie_reason")
             
             for _ in range(10):
                 if self.stop_event.is_set():
@@ -2126,6 +2132,7 @@ class HardwareTelemetryWorker:
             gpu_board_power = self.cached_pdh_data["gpu_board_power"]
             gpu_throttling_reasons = self.cached_pdh_data["gpu_throttling_reasons"]
             pcie_bus_utilization = self.cached_pdh_data["pcie_bus_utilization"]
+            pcie_reason = self.cached_pdh_data.get("pcie_reason")
 
         with self.wmi_lock:
             lhm_at = getattr(self, "_lhm_sample_monotonic", None)
@@ -2133,6 +2140,7 @@ class HardwareTelemetryWorker:
             lhm_power = self.cached_wmi_power
             cpu_vcore = self.cached_cpu_vcore
             lhm_gpu_voltage = self.cached_gpu_voltage
+            lhm_vram = getattr(self, "cached_lhm_vram_mb", None)
             lhm_gpu_hotspot = self.cached_gpu_hotspot
             lhm_hotspot_supported = getattr(self, "cached_gpu_hotspot_supported", None)
             disk_temperature = getattr(self, "cached_disk_temperature", None)
@@ -2155,6 +2163,7 @@ class HardwareTelemetryWorker:
             cpu_percents = []
             system_hard_page_faults = system_context_switches_rate = None
             gpu_usage = gpu_core_clock = gpu_mem_clock = gpu_core_temp = gpu_board_power = None
+            pcie_bus_utilization, pcie_reason = None, "gpu_sample_stale"
         # Bounded self-only cost measurement, not another monitoring process.
         observer = getattr(self, "_observer_metrics", {})
         if now_ts - getattr(self, "_observer_at", 0.0) >= 5.0:
@@ -2182,6 +2191,7 @@ class HardwareTelemetryWorker:
                 "unavailable"
             ),
             "lhm_age_seconds": None if lhm_age is None else round(lhm_age, 3),
+            "gpu_vram_mb": lhm_vram if lhm_fresh else None,
             "pdh_age_seconds": None if pdh_age is None else round(pdh_age, 3),
             "disk_source": "pdh" if disk_max_latency_ms is not None else "unavailable",
             "fps_current_semantics": "latest_frame_reciprocal",
@@ -2189,6 +2199,8 @@ class HardwareTelemetryWorker:
             "main_cpu_core_pct": observer.get("main_cpu_core_pct"),
             "main_working_set_mib": observer.get("main_working_set_mib"),
         }
+        if pcie_bus_utilization is None:
+            measurement_quality["pcie_reason"] = pcie_reason or "nvml_unavailable"
 
         ccd0_load = None
         ccd1_load = None

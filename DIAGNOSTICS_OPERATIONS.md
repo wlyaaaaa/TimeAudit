@@ -1,5 +1,22 @@
 # Diagnostic reliability and recovery
 
+## 卡顿留现场与 USB 掉线
+
+卡顿、掉帧或闪退时按 **Ctrl+Win+B**。现有 TimeAudit.ahk 在后台启动一次导出，不弹窗、不抢焦点，按住不重复，3 秒内连按只记一次。按键时刻往前取 2 分钟，写入项目的 `log/stutter-blackbox/stutter-*.json`，文件名用 UTC。每次保存清理到最新 30 份。快照含前台窗口标题，只留本机。
+
+在项目根目录使用项目的 Python 环境。
+
+```powershell
+.\.venv\Scripts\python.exe -B -m diagnostics.stutter_blackbox --window-seconds 120
+.\.venv\Scripts\python.exe -B -m diagnostics.stutter_blackbox --latest
+.\.venv\Scripts\python.exe -B -m diagnostics.usb_topology_diag
+.\.venv\Scripts\python.exe -B -m diagnostics.usb_topology_diag --json
+```
+
+第一条立即存一份，第二条只读最新一份。可用 `--output-dir` 指定测试目录。快捷键先保存已入库的记录，硬件末拍落后超过 4 秒时，最多等 3 分钟补读原时段一次。`pending` 另存导出时尚在排队的本机采样，和补写后入库的记录可能重叠，按时间对照，不重复计算。数据库整窗无记录时命令返回 1，文件仍保留。先看 `coverage` 的首尾时间、最大间隔和末尾缺秒，再对照硬件、进程、前台窗口和无响应记录。窗口起点最多往前找一天，仍未闭合的标 `open_at_read`。无响应按进程记录，`unverified_slots_utc` 列出没有成功回执的完整 3 秒段。缺测用 `null`，整路缺失见 `missing`。整卡显存来自硬件监视器，旧拍只查进程显存，不把各进程相加当整卡。显卡总线读失败或缓存过期时查 `measurement_quality.pcie_reason`，修复前已写入的零无法追溯区分。
+
+后两条分别给中文摘要和完整设备树。命令只读当前设备和端口，不重启集线器、不改驱动。按主控的 PCI 位置和集线器端口找设备，核对 `ConfigManagerErrorCode`、端口状态和降速提示。电流是设备配置声明的上限，实际供电和实时带宽仍需另查。共用主控只提示排查方向。
+
 ## Owner boundaries and ordinary use
 
 TimeAudit owns collection, time-state semantics, historical aggregates, shared
