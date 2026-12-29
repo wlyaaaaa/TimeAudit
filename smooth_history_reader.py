@@ -420,14 +420,18 @@ WITH games AS (
 ), hardware AS (
   SELECT timestamp, cpu_package_power, gpu_board_power, measurement_quality, current_fps,
          average_fps, fps_capture_detail, fps_capture_status, frametime_ms,
-         extract(epoch FROM timestamp-lag(timestamp) OVER (ORDER BY timestamp)) AS dt
+         lag(timestamp) OVER (ORDER BY timestamp) AS prev
   FROM public.fact_system_hardware
   WHERE timestamp >= :'after_utc'::timestamptz - interval '60 seconds'
-    AND timestamp <= :'until_utc'::timestamptz
+    AND timestamp < :'until_utc'::timestamptz + interval '60 seconds' AND timestamp <= CURRENT_TIMESTAMP
 ), samples AS (
-  SELECT h.*, ({valid}) AS frame,
-         CASE WHEN 0 < dt AND dt < 60 THEN (h.cpu_package_power+h.gpu_board_power) *
-           least(dt, extract(epoch FROM timestamp-:'after_utc'::timestamptz))/3600000.0 END AS energy_kwh
+  -- A later reading can close the final energy interval, but is not a sample inside the window.
+  SELECT h.*, ({valid}) AS frame, h.timestamp <= :'until_utc'::timestamptz AS inside,
+         CASE WHEN timestamp > :'after_utc'::timestamptz AND prev < :'until_utc'::timestamptz
+                   AND timestamp - prev < interval '60 seconds'
+              THEN (h.cpu_package_power+h.gpu_board_power) *
+                   extract(epoch FROM least(timestamp, :'until_utc'::timestamptz)
+                                      - greatest(prev, :'after_utc'::timestamptz))/3600000.0 END AS energy_kwh
   FROM hardware h WHERE h.timestamp >= :'after_utc'::timestamptz
 ), game_samples AS (
   SELECT DISTINCT ON (h.timestamp) h.timestamp,h.instant,h.watts,x.frame_count,
@@ -453,11 +457,13 @@ WITH games AS (
 )
 SELECT jsonb_build_object(
   'energy_kwh', sum(energy_kwh),
-  'hardware_samples', count(*), 'cpu_power_samples', count(cpu_package_power), 'gpu_power_samples', count(gpu_board_power),
-  'power_samples', count(*) FILTER (WHERE cpu_package_power+gpu_board_power>0),
-  'frame_samples', count(*) FILTER (WHERE frame),
-  'capture_idle_samples', count(*) FILTER (WHERE fps_capture_status='gated_idle'),
-  'frame_power_samples', count(*) FILTER (WHERE frame AND cpu_package_power+gpu_board_power>0),
+  'hardware_samples', count(*) FILTER (WHERE inside),
+  'cpu_power_samples', count(cpu_package_power) FILTER (WHERE inside),
+  'gpu_power_samples', count(gpu_board_power) FILTER (WHERE inside),
+  'power_samples', count(*) FILTER (WHERE inside AND cpu_package_power+gpu_board_power>0),
+  'frame_samples', count(*) FILTER (WHERE inside AND frame),
+  'capture_idle_samples', count(*) FILTER (WHERE inside AND fps_capture_status='gated_idle'),
+  'frame_power_samples', count(*) FILTER (WHERE inside AND frame AND cpu_package_power+gpu_board_power>0),
   'game_frame_samples', (SELECT count(*) FROM game_samples WHERE instant),
   'game_frame_batches', (SELECT count(taken) FROM game_windows),
   'game_frame_seconds', (SELECT sum(duration) FROM game_windows WHERE taken IS NOT NULL),
