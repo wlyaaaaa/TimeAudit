@@ -31,6 +31,17 @@ SetTimer(SampleGamepadInput, 50)
 SetTimer(CaptureActiveWindow, -2000, 1)
 
 #UseHook
+^!+v:: {
+    if hwnd := WinExist("TimeAudit 快捷剪贴板 ahk_class TkTopLevel")
+        WinClose(hwnd)
+    else {
+        try Run('"' A_ScriptDir '\.venv\Scripts\pythonw.exe" -B -m clipboard_history.quick_popover', A_ScriptDir)
+        catch
+            TrayTip("无法启动快捷剪贴板", "TimeAudit")
+    }
+    KeyWait("v")
+}
+
 ^#b:: {
     static last := -3000
     tick := DllCall("GetTickCount64", "UInt64")

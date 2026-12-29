@@ -341,6 +341,7 @@ class ReadOnlyClipboardStore:
         self,
         *,
         query: str = "",
+        prefix: bool = False,
         date_from: str | None = None,
         date_to: str | None = None,
         payload_type: str | None = None,
@@ -359,7 +360,7 @@ class ReadOnlyClipboardStore:
         if fts_query:
             join = "JOIN content_fts f ON f.event_id=e.event_id"
             clauses.append("content_fts MATCH ?")
-            params.append(fts_query)
+            params.append(fts_query + "*" if prefix else fts_query)
         if date_from:
             clauses.append("e.observed_at_utc>=?")
             params.append(date_from)
