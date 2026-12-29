@@ -2,7 +2,10 @@ import datetime as dt
 import contextlib
 import io
 import json
-from threading import Event
+from pathlib import Path
+import sys
+import tempfile
+from threading import Event, current_thread
 import unittest
 from unittest.mock import patch
 
@@ -103,14 +106,18 @@ class ActivityTests(unittest.TestCase):
     def test_process_timeout_has_bounded_cleanup_without_output_pipes(self):
         with patch.object(reader.subprocess, 'Popen') as popen:
             process = popen.return_value
+            process.returncode = None
             process.wait.side_effect = reader.subprocess.TimeoutExpired('docker', 0.01)
+            tree = unittest.mock.Mock()
             with self.assertRaises(reader.subprocess.TimeoutExpired):
                 reader._query_process(['docker'], 'SELECT 1', reader.time.perf_counter() + 1,
-                                      reader.subprocess.TimeoutExpired('docker', 1))
+                                      reader.subprocess.TimeoutExpired('docker', 1), tree)
+            tree.stop.assert_called_once_with()
             process.kill.assert_called_once_with()
             self.assertEqual(process.wait.call_count, 2)
             self.assertLessEqual(process.wait.call_args_list[0].kwargs['timeout'], 1)
-            self.assertEqual(process.wait.call_args_list[1].kwargs['timeout'], 0)
+            self.assertGreater(process.wait.call_args_list[1].kwargs['timeout'], 0)
+            self.assertLessEqual(process.wait.call_args_list[1].kwargs['timeout'], 1)
             process.communicate.assert_not_called()
             for name in ('stdin', 'stdout', 'stderr'):
                 self.assertNotEqual(popen.call_args.kwargs[name], reader.subprocess.PIPE)
@@ -130,6 +137,82 @@ class ActivityTests(unittest.TestCase):
             finally:
                 released.set()
             self.assertTrue(finished.wait(2))
+
+    def test_process_deadline_kills_query_and_descendant(self):
+        import psutil
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'started'
+            script = (
+                "import os, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(15)'], "
+                "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))\n"
+                "with open(sys.argv[1], 'w') as f: print(os.getpid(), child.pid, file=f)\n"
+                "time.sleep(15)"
+            )
+            command = [sys.executable, '-c', script, str(marker)]
+            expired = reader.subprocess.TimeoutExpired(command, 2)
+            with self.assertRaises(reader.subprocess.TimeoutExpired) as caught:
+                reader._query_process(command, '', reader.time.perf_counter() + 2, expired)
+            self.assertIs(caught.exception, expired)
+            parent, child = map(int, marker.read_text().split())
+            for pid in (parent, child):
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    process = psutil.Process(pid)
+                    try:
+                        process.wait(timeout=1)
+                    finally:
+                        if process.is_running():
+                            process.kill()
+
+    def test_caller_timeout_during_popen_or_wait(self):
+        popen = reader.subprocess.Popen
+        for stage in ('popen', 'wait'):
+            ready, release = Event(), Event()
+            started = []
+
+            def pause():
+                ready.set()
+                release.wait(5)
+
+            def launch(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                started.append((process, current_thread()))
+                if stage == 'popen':
+                    pause()
+                else:
+                    def blocked_wait(timeout):
+                        pause()
+                        return popen.wait(process, timeout)
+                    process.wait = blocked_wait
+                return process
+
+            def expire_caller(timeout):
+                self.assertTrue(ready.wait(3))
+                raise reader.Empty
+
+            with self.subTest(stage=stage), patch.object(reader.subprocess, 'Popen', side_effect=launch), \
+                    patch.object(reader.Queue, 'get', side_effect=expire_caller):
+                try:
+                    with self.assertRaises(reader.subprocess.TimeoutExpired) as caught:
+                        reader._run_query([sys.executable, '-c', 'import time; time.sleep(15)'], '', 10)
+                    self.assertEqual(caught.exception.timeout, 10)
+                    if stage == 'popen':
+                        release.set()
+                    # Closing the job can yield exit code 0. Check actual exit before unblocking wait.
+                    self.assertIsNotNone(popen.wait(started[0][0], timeout=2))
+                finally:
+                    release.set()
+                    for process, worker in started:
+                        if process.poll() is None:
+                            process.kill()
+                        worker.join(3)
+                        self.assertFalse(worker.is_alive())
+
+    def test_process_success_returns_stdout_and_stderr(self):
+        command = [sys.executable, '-c',
+                   'import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.stderr.write("ok")']
+        result = reader._run_query(command, 'SELECT 你好', 5)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, 'SELECT 你好', 'ok'))
 
     @patch.object(reader, "check_personal_access")
     def test_docker_exec_timeout_does_not_split_either_reader(self, access):

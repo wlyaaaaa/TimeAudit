@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 from collections import defaultdict
+from contextlib import suppress
+import ctypes
 import datetime as dt
 import importlib.util
 import json
@@ -17,10 +19,11 @@ from pathlib import Path
 from queue import Empty, Queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from threading import Thread
+from threading import Lock, Thread
 import time
 import uuid
 
@@ -93,24 +96,79 @@ class ActivityQueryError(RuntimeError):
                            "message": error_summary(message if message is not None else exc), **details}
 
 
-def _query_process(command, sql, deadline, expired):
+class _JobLimits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+    _fields_ = [("times", ctypes.c_int64 * 2), ("flags", ctypes.c_ulong),
+                ("working_set", ctypes.c_size_t * 2), ("active", ctypes.c_ulong),
+                ("affinity", ctypes.c_size_t), ("priority", ctypes.c_ulong * 2),
+                ("io", ctypes.c_uint64 * 6), ("memory", ctypes.c_size_t * 4)]
+
+
+class _QueryTree:
+    def __init__(self):
+        self.lock = Lock()
+        self.stopped, self.job, self.group = False, None, None
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            if self.job:
+                self.job.Close()
+            elif self.group and self.group.returncode is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(self.group.pid, signal.SIGKILL)
+
+    def start(self, process, deadline, expired):
+        self.group = process if os.name != "nt" else None
+        if self.stopped or time.perf_counter() >= deadline:
+            raise expired
+        if self.group:
+            return
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateJobObjectW.restype = ctypes.c_void_p
+        handle = kernel.CreateJobObjectW(None, None)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        job = subprocess.Handle(handle)
+        limits = _JobLimits(flags=0x2000)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        child = ctypes.c_void_p(int(process._handle))
+        handle = ctypes.c_void_p(handle)
+        if not (kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits))
+                and kernel.AssignProcessToJobObject(handle, child)):
+            job.Close()
+            raise ctypes.WinError(ctypes.get_last_error())
+        with self.lock:
+            if self.stopped or time.perf_counter() >= deadline:
+                job.Close()
+                raise expired
+            self.job = job
+            if ctypes.windll.ntdll.NtResumeProcess(child) < 0:
+                raise OSError("Cannot resume query process")
+
+
+def _query_process(command, sql, deadline, expired, tree=None):
     # Files avoid Windows communicate() waiting forever on inherited output pipes.
     with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         source.write(sql.encode("utf-8"))
         source.seek(0)
         if time.perf_counter() >= deadline:
             raise expired
+        tree = tree or _QueryTree()
+        # CREATE_SUSPENDED prevents the first child escaping before job assignment.
         process = subprocess.Popen(command, stdin=source, stdout=out, stderr=err,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            creationflags=(subprocess.CREATE_NO_WINDOW | 0x4) if os.name == "nt" else 0,
+            start_new_session=os.name != "nt")
         try:
+            tree.start(process, deadline, expired)
             process.wait(timeout=max(0, deadline - time.perf_counter()))
         except subprocess.TimeoutExpired:
-            process.kill()
-            try:
-                process.wait(timeout=0)
-            except subprocess.TimeoutExpired:
-                pass
             raise expired from None
+        finally:
+            tree.stop()
+            if process.returncode is None:
+                with suppress(OSError):
+                    process.kill()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1)
         out.seek(0)
         err.seek(0)
         stdout = out.read(MAX_QUERY_BYTES + 1) if process.returncode == 0 else b""
@@ -123,11 +181,11 @@ def _query_process(command, sql, deadline, expired):
 def _run_query(command, sql, timeout):
     # Windows process creation can block before Popen returns a killable handle.
     deadline = time.perf_counter() + timeout
-    outcome = Queue()
+    outcome, tree = Queue(), _QueryTree()
 
     def run():
         try:
-            outcome.put(_query_process(command, sql, deadline, subprocess.TimeoutExpired(command, timeout)))
+            outcome.put(_query_process(command, sql, deadline, subprocess.TimeoutExpired(command, timeout), tree))
         except Exception as exc:
             outcome.put(exc)
 
@@ -136,6 +194,8 @@ def _run_query(command, sql, timeout):
         result = outcome.get(timeout=max(0, deadline - time.perf_counter()))
     except Empty:
         raise subprocess.TimeoutExpired(command, timeout) from None
+    finally:
+        tree.stop()
     if isinstance(result, Exception):
         raise result
     return result
