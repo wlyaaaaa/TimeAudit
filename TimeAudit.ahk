@@ -70,12 +70,10 @@ ShowQuickClipboard(prev_hwnd) {
 }
 
 #UseHook
-#HotIf QuickController() || FileExist(quickExe)
-#v:: {
+^#v:: {
     ShowQuickClipboard(DllCall("GetForegroundWindow", "Ptr"))
     KeyWait("v")
 }
-#HotIf
 
 ^#b:: {
     static last := -3000
