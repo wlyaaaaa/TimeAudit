@@ -160,13 +160,15 @@ hardware, available frame readings and process snapshots go straight to the
 existing writers without temporary sample files. At startup, during a database
 failure or when a fifth sample would wait for confirmation, the collector saves
 new and unconfirmed samples in `E:\Data\TimeAudit\PendingTelemetry`. An
-orderly shutdown saves unconfirmed samples as well. Up to four samples still
-waiting in memory can be lost if the process is forcibly stopped. A database
+orderly shutdown saves unconfirmed samples as well. A forced stop can lose up
+to four ordinary direct writes and any unsaved startup counters. A database
 step that hangs, including transaction cleanup, triggers a reconnect after 15
 seconds.
 
-Pending file writes, reads and removals use the existing worker pool. Each
-producer waits for its own file to be flushed and renamed. The database writer
+Pending file writes, reads and removals use the existing worker pool. Startup
+counters reserve their queue positions and flush one at a time in the
+background. The first full hardware tick also starts the process baseline.
+Other producers wait for their own file to be flushed and renamed. The database writer
 normally follows queue order even when files finish out of order, and waits for an
 in-flight save before removing a committed head. A blocked process, window
 or lifecycle file no longer occupies the hardware loop. A slow hardware file

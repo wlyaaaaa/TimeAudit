@@ -30,6 +30,35 @@ def test_start_all_uses_crlf_line_endings_for_cmd_exe():
     assert b"\n" not in content.replace(b"\r\n", b"")
 
 
+def test_logon_without_sessionname_only_skips_wmi_for_the_current_console(tmp_path):
+    import pytest
+    if os.name != "nt":
+        pytest.skip("Windows script host")
+    source = (ROOT / "start_all_hidden.vbs").read_text(encoding="ascii")
+    # Run the session check alone. The fallback marker stops before any WMI lookup.
+    check = source[source.index("Function InAiChildSession()"):]
+    check = check.replace("For Each process In GetObject", "WScript.Quit 17\n    For Each process In GetObject")
+    check = check.replace(r"%SystemRoot%\System32\qwinsta.exe", "type sessions.txt")
+    script = tmp_path / "check.vbs"
+    script.write_text('Set shell = CreateObject("WScript.Shell")\n'
+                      'If InAiChildSession() Then WScript.Quit 9\nWScript.Quit 0\n' + check, encoding="ascii")
+    for name, listing, expected in (
+        ("", ">console        local", 0),
+        ("", " console        local\n>rdp-tcp#1     remote", 17),
+        ("", "", 17),
+        ("RDP-Tcp#1", ">console        local", 17),
+        ("Console", "", 0),
+    ):
+        (tmp_path / "sessions.txt").write_text(listing + "\n", encoding="ascii")
+        env = dict(os.environ)
+        env.pop("SESSIONNAME", None)
+        if name:
+            env["SESSIONNAME"] = name
+        result = subprocess.run(["cscript.exe", "//NoLogo", str(script)], cwd=tmp_path, env=env,
+                                capture_output=True, timeout=12, creationflags=subprocess.CREATE_NO_WINDOW)
+        assert result.returncode == expected, (name, listing, result.stderr)
+
+
 def test_postgres_host_port_stays_outside_windows_dynamic_pool():
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
     db_config = (ROOT / "db_config.py").read_text(encoding="utf-8")

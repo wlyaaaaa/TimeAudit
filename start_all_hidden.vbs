@@ -9,7 +9,7 @@ Set shell = CreateObject("WScript.Shell")
 ' use and would kill this start (0x40010004). Skip it.
 If InAiChildSession() Then WScript.Quit 0
 StartBootCounters
-exitCode = shell.Run("cmd.exe /c """ & here & "\start_all.bat""", 0, True)
+exitCode = shell.Run("%ComSpec% /d /c """ & here & "\start_all.bat""", 0, True)
 WScript.Quit exitCode
 
 ' Cover Python cold start with native Windows counters. Only main.py submits samples.
@@ -24,15 +24,21 @@ Sub StartBootCounters()
 End Sub
 
 ' The computer MCP's AI background desktop is a loopback RDP session whose client
-' name is this computer. Windows runs logon tasks there too and logs it off after
-' use, killing whatever started there. Find this script's own process by command
-' line (WMI, no extra process) and check its session. Unsure means run.
+' name is this computer. A scheduled task may have no SESSIONNAME. Only the
+' current session is marked ">" by qwinsta. Keep the WMI check for RDP and
+' inconclusive probes, without waiting for WMI on a confirmed local console.
 Function InAiChildSession()
-    Dim process, client, seen, i, line, match
+    Dim process, client, seen, i, line, match, session, result
     InAiChildSession = False
-    If LCase(shell.ExpandEnvironmentStrings("%SESSIONNAME%")) = "console" Then Exit Function
+    session = LCase(shell.Environment("PROCESS")("SESSIONNAME"))
+    If session = "console" Then Exit Function
     seen = False
     On Error Resume Next
+    If session = "" Then
+        result = shell.Run("%ComSpec% /d /c %SystemRoot%\System32\qwinsta.exe 2>nul | %SystemRoot%\System32\findstr.exe /i /b /c:"">console "" >nul", 0, True)
+        If Err.Number = 0 And result = 0 Then Exit Function
+        Err.Clear
+    End If
     For Each process In GetObject("winmgmts:\\.\root\cimv2").ExecQuery( _
             "SELECT SessionId, CommandLine FROM Win32_Process WHERE Name='wscript.exe' OR Name='cscript.exe'")
         line = LCase(process.CommandLine & "")
