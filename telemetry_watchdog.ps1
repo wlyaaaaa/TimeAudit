@@ -59,7 +59,7 @@ $ingesterHeartbeatMaxAgeSeconds = 45
 $sidecarGraceSeconds = 15
 $startupGraceSeconds = 15
 $autoStartMaxGraceSeconds = 240
-# Cold bootstrap registers every live PID before the first 1 Hz hardware row.
+# A cold start can collect locally well before the first database heartbeat.
 # This is deliberately bounded: an old, live-but-stuck collector is still
 # restarted after this grace plus the normal stale confirmation window.
 $mainStartupHeartbeatGraceSeconds = 180

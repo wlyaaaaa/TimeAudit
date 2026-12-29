@@ -56,6 +56,20 @@ class PendingTelemetry:
         self.pending = deque(_Slot(path) for path in sorted(self.root.glob("*.json")))
         self._direct = False
         self._buffered = {}
+        self._startup_writer = asyncio.Lock()
+
+    def record_startup(self, timestamp, rows):
+        # Reserve each observed tick in order. A cold start can hand over a
+        # minute of counters at once. Only one such flush may use a worker at
+        # a time, leaving the sampler free to collect live hardware and PIDs.
+        slot = _Slot(("hardware", timestamp, rows))
+        self.pending.append(slot)
+        self._buffered[slot] = None
+        slot.saving = asyncio.create_task(self._persist_startup(slot))
+
+    async def _persist_startup(self, slot):
+        async with self._startup_writer:
+            await self._persist(slot)
 
     async def record(self, kind, timestamp, rows, *, durable=False):
         # Reserve FIFO position before yielding. Each producer waits for its

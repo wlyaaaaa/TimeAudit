@@ -777,6 +777,74 @@ class PendingPublisherTest(unittest.IsolatedAsyncioTestCase):
         self.now = datetime.datetime.now(datetime.timezone.utc)
         self.receipt = Mock()
 
+    async def test_cold_start_records_live_hardware_and_processes_while_first_counter_flush_waits(self):
+        import os
+        from collections import deque
+        tree = _module_tree()
+        env = dict(asyncio=asyncio, datetime=datetime, time=time, os=os, __file__=str(self.root / "main.py"))
+        # Use the real loop and pending files, with inert sensor, database and
+        # desktop boundaries. Do not import the live collector or open its log.
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                if isinstance(node.value, ast.Constant):
+                    env[node.targets[0].id] = node.value.value
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("_"):
+                exec(compile(ast.Module(body=[node], type_ignores=[]), "main.py", "exec"), env)
+        pending = PendingTelemetry(self.root)
+        start = self.now - datetime.timedelta(seconds=60)
+        samples = [(start + datetime.timedelta(seconds=i), None if not i else 24, 35) for i in (0, 2, 3)]
+        blocked, release = threading.Event(), threading.Event()
+        saved = pending._save
+        activity_saved = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def save(sample):
+            kind, at, _ = sample
+            if at == start:
+                blocked.set()
+                release.wait(10)
+            result = saved(sample)
+            if kind == "activity":
+                loop.call_soon_threadsafe(activity_saved.set)
+            return result
+
+        hardware = Mock(rtss_for_tick=AsyncMock(return_value=None))
+        hardware.collect_hardware_snapshot.return_value = {"live": True}
+        tracker = Mock()
+        tracker.check_foreground_window_fast.return_value = None
+        lifecycle = Mock(pool=None, protect_backlog=AsyncMock())
+        activity = Mock()
+        activity.collect_active_processes.return_value = [{"os_pid": 42}]
+        forever = asyncio.Event()
+        env.update(_startup_samples=deque(samples), _restore_collector_priority=Mock(),
+                   TELEMETRY_INTERVAL_SEC=30,  # Only the first tick can satisfy this test.
+                   WindowStateTracker=lambda: tracker, LiveMetrics=lambda: None,
+                   HardwareTelemetryWorker=lambda: hardware, ProcessActivityWorker=lambda _: activity,
+                   ProcessLifecycleWorker=lambda *_: lifecycle, PendingTelemetry=lambda _: pending,
+                   realtime_thread_priority=contextlib.nullcontext, write_lifecycle_health=Mock(),
+                   _sample_pending_foreground=lambda *_: forever.wait(),
+                   _publish_pending_telemetry=lambda *_: forever.wait())
+        pending._save = save
+        task = asyncio.create_task(env["_run_collector"]())
+        try:
+            await asyncio.wait_for(activity_saved.wait(), 5)
+            self.assertTrue(await asyncio.to_thread(blocked.wait, 2))
+            self.assertEqual(1, hardware.collect_hardware_snapshot.call_count)
+            self.assertEqual(1, activity.collect_active_processes.call_count)
+            self.assertEqual(5, len(pending.pending))
+            self.assertFalse(list(self.root.glob(f"{start:%Y%m%dT%H%M%S%f}*.json")))
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.wait_for(task, 5)
+        replay = PendingTelemetry(self.root)
+        rows = [await replay.first(slot) for slot in replay.pending]
+        self.assertEqual([at for at, _, _ in samples], [at for _, at, _ in rows[:3]])
+        self.assertIsNone(rows[0][2]["cpu_total_usage"])
+        self.assertEqual("windows_startup_counters", rows[1][2]["measurement_quality"]["source"])
+        self.assertEqual({"hardware", "activity"}, {kind for kind, _, _ in rows[3:]})
+        self.assertEqual(rows[3][1], rows[4][1])
+
     async def drain(self, pending, write):
         import asyncpg
         class Drained(Exception):
@@ -870,6 +938,40 @@ class PendingPublisherTest(unittest.IsolatedAsyncioTestCase):
 
 
 class CollectorCadenceWiringTest(unittest.TestCase):
+    def test_empty_first_windows_tick_does_not_discard_earlier_native_counters(self):
+        import ctypes
+        from collections import deque
+        sample = _extract_function(self.tree, "_sample_startup")
+        read = _extract_function(self.tree, "_boot_samples")
+        kernel = Mock()
+        kernel.GetSystemTimes.return_value = False
+        clock = Mock()
+        seconds = 0
+
+        def advance(_):
+            nonlocal seconds
+            seconds += 1
+
+        def memory(buffer):
+            if not seconds:
+                return False
+            buffer._obj[1], buffer._obj[2] = 400, 100
+            return True
+
+        clock.monotonic.side_effect = lambda: seconds
+        clock.sleep.side_effect = advance
+        kernel.GlobalMemoryStatusEx.side_effect = memory
+        captured = deque()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "boot.tmp")
+            path.write_text('"01/01/2020 12:00:00.000","200","35"\n', encoding="ascii")
+            api = Mock(windll=Mock(kernel32=kernel), byref=ctypes.byref,
+                       c_ulonglong=ctypes.c_ulonglong, sizeof=ctypes.sizeof)
+            sample.__globals__.update(ctypes=api, time=clock, _boot_samples=read, _startup_samples=captured,
+                                     os=Mock(environ={"TIMEAUDIT_BOOT_FILE": str(path)}))
+            sample(seconds=3)
+        self.assertEqual([(35, 50), (None, 75), (None, 75)], [row[1:] for row in captured])
+
     def test_native_boot_samples_keep_wall_time_and_leave_gaps(self):
         read = _extract_function(_module_tree(), "_boot_samples")
         first = datetime.datetime(2026, 12, 23, 12, 40, 32).astimezone(datetime.timezone.utc)

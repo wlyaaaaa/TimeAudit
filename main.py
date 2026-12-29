@@ -65,7 +65,6 @@ def _sample_startup(seconds=600):
             ram = round(100 * (1 - memory[2] / memory[1]), 1)
             if boot and first_sample:
                 _startup_samples.extend(_boot_samples(boot, memory[1], at))
-        first_sample = False
         if boot and time.monotonic() >= cleanup:
             try:
                 os.remove(boot)
@@ -73,6 +72,7 @@ def _sample_startup(seconds=600):
             except OSError:
                 cleanup = time.monotonic() + 130
         if cpu is not None or ram is not None:
+            first_sample = False
             _startup_samples.append((at, cpu, ram))
         time.sleep(1)
 
@@ -959,7 +959,9 @@ async def _run_collector():
             if not detected_at_slot_start and abs(wall_anchor - slot_started - activity_wall_offset) > 0.25:
                 activity_wall_offset = wall_anchor - slot_started
                 next_activity_deadline = _next_activity_slot(slot_started, wall_anchor)
-            activity_due = slot_started >= next_activity_deadline
+            # Capture the first process snapshot in the first real hardware slot.
+            # Later scans stay aligned to the usual three-second UTC boundaries.
+            activity_due = last_hardware_at is None or slot_started >= next_activity_deadline
             now_wall = wall_anchor
             if publisher.done():
                 publisher.result()
@@ -1086,10 +1088,9 @@ async def _run_collector():
                 if not detected_after_hardware:
                     for observed, partial in _startup_gap_samples(last_hardware_at, sample_timestamp):
                         hardware_worker.stamp_sample(partial)
-                        await pending_telemetry.record("hardware", observed, partial)
+                        pending_telemetry.record_startup(observed, partial)
                     last_hardware_at = sample_timestamp
                     hardware_worker.stamp_sample(hw_data)
-                    await pending_telemetry.record("hardware", sample_timestamp, hw_data)
                     if not activity_resume_reset_pending:
                         # After a pause the due deadline can still belong to a missed slot.
                         hang_slot = sample_timestamp.timestamp() // ACTIVITY_INTERVAL_SEC * ACTIVITY_INTERVAL_SEC
@@ -1113,6 +1114,9 @@ async def _run_collector():
                                 next_activity_deadline, ACTIVITY_INTERVAL_SEC,
                                 max(slot_started, hang_slot + ACTIVITY_INTERVAL_SEC / 2 - activity_wall_offset),
                             )
+
+                    # record reserves this hardware slot before yielding to the scan.
+                    await pending_telemetry.record("hardware", sample_timestamp, hw_data)
 
                 health_now = loop.time()
                 context_lease_healthy = _health_lease_is_current(
