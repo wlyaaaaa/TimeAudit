@@ -97,12 +97,9 @@ def test_grafana_pool():
 
 def test_main_reconnect_guard():
     print("\n[3] main.py 重连健壮性 (pool.close 超时 + terminate 回退)")
-    try:
-        src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
-    except Exception as e:
-        check("读取 main.py", False, str(e)); return
-    check("pool.close() 已加超时保护 (asyncio.wait_for)", "wait_for(pool.close()" in src)
-    check("超时回退 pool.terminate() 强制拔线", "pool.terminate()" in src)
+    from test_main_cadence import DatabasePoolRecoveryTest
+    case = DatabasePoolRecoveryTest("test_failed_pool_cleanup_is_bounded_and_next_pool_can_close")
+    check("关闭超时强制断开，下一连接池仍可正常关闭", case.run().wasSuccessful())
 
 
 def test_dashboards():

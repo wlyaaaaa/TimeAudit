@@ -189,7 +189,7 @@ from lifecycle_worker import ProcessLifecycleWorker
 from live_metrics import LiveMetrics, realtime_thread_priority
 from runtime_health import BACKFILL_HEARTBEAT_FILE, write_lifecycle_health, write_telemetry_heartbeat, write_telemetry_result
 from process_activity_retention import maintain as maintain_activity_retention
-from telemetry_pending import PendingTelemetry
+from telemetry_pending import MissingSampleField, PendingTelemetry
 
 WARMUP_INTERVAL_SEC = 43200
 TELEMETRY_INTERVAL_SEC = 1.0
@@ -685,6 +685,7 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
     last_connection_error = last_failure = None
     next_backfill_heartbeat = 0.0
     retry_one = False
+    catch_up = False
     # Capture process transitions even if the first connection is unavailable.
     lifecycle.start_kernel_listener(None)
     try:
@@ -702,6 +703,8 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                     await _await_database_step(pool, cleanup_orphan_context_sessions(pool))
                     initial_registration = asyncio.create_task(_register_initial_processes(lifecycle))
                 lifecycle.update_pool(pool)
+                hardware_run = pending.hardware_catchup() if catch_up else None
+                catch_up = False
                 while True:
                     if not pending.pending:
                         if progress.get("context_sample", 0) > progress.get("context", 0):
@@ -710,13 +713,18 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                         await asyncio.sleep(0.25)
                         continue
                     stage, backfill = "pending_read", not isinstance(pending.pending[0].value, tuple)
-                    sample = await pending.first()
-                    if sample is None:  # The producer's local write failed.
+                    ahead = await anext(hardware_run, None) if hardware_run is not None else None
+                    if ahead is None:
+                        hardware_run = None
+                        slot, sample = None, await pending.first()
+                    else:
+                        slot, sample = ahead
+                    if sample is None:  # Failed local save or quarantined file.
                         continue
                     kind, sample_at, rows = sample
                     stage, backfill = kind, time.time() - sample_at.timestamp() > fresh_for[kind]
                     following = ()
-                    if (kind == "hardware" and backfill and not retry_one
+                    if (slot is None and kind == "hardware" and backfill and not retry_one
                             and len(pending.pending) > pending.MAX_DIRECT_PENDING):
                         following = await pending.following_hardware(
                             sample_at, rows, time.time() - fresh_for[kind], CN_TZ,
@@ -732,15 +740,20 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                             )
                         else:
                             await _await_database_step(pool, writers[kind](pool, rows, sample_at))
+                    except MissingSampleField as exc:
+                        await pending.quarantine(slot, exc)
+                        retry_one = False
+                        continue
                     except asyncpg.CheckViolationError as exc:
                         if not str(exc).startswith("no partition of relation"):
                             raise
                         await _await_database_step(pool, auto_warmup_partitions(pool, sample_at, kind))
                         await _await_database_step(pool, writers[kind](pool, rows, sample_at))
                     for _ in range(confirmed):
-                        await pending.acknowledge()
+                        await pending.acknowledge(slot)
                     retry_one = False
-                    if last_connection_error is not None:
+                    # A successful hardware write does not resolve the failed head.
+                    if slot is None and last_connection_error is not None:
                         await asyncio.to_thread(write_telemetry_result, *last_connection_error, failed=last_failure)
                         print("[数据库] 已恢复写入，按时间补回本机待写样本。")
                         last_connection_error = last_failure = None
@@ -752,6 +765,8 @@ async def _publish_pending_telemetry(pending, tracker, hardware, activity, lifec
                                                 sample_at=datetime.datetime.now(datetime.timezone.utc))
                         next_backfill_heartbeat = loop.time() + 10.0
             except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, RuntimeError, asyncio.TimeoutError) as exc:
+                if stage in ("activity", "context") and isinstance(exc, asyncio.TimeoutError):
+                    catch_up = True
                 reason = type(exc).__name__
                 failure = (stage, reason, backfill)
                 if failure != last_connection_error:

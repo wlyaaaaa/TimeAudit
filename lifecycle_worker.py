@@ -668,9 +668,13 @@ class ProcessLifecycleWorker:
             return await self._take_batch()
 
     async def _take_batch(self):
-        if self.pending is not None and self.pending.pending:
+        while self.pending is not None and self.pending.pending:
             if not self._replay:
-                _, _, rows = await self.pending.first()
+                sample = await self.pending.first(lifecycle=True)
+                if sample is None:  # A quarantined file cannot be acknowledged later.
+                    self._restored_batches = max(0, self._restored_batches - 1)
+                    continue
+                _, _, rows = sample
                 for row in rows:
                     row["timestamp"] = datetime.datetime.fromisoformat(row["timestamp"])
                     row["instance_key"] = tuple(row["instance_key"])
@@ -704,6 +708,8 @@ class ProcessLifecycleWorker:
                 try:
                     if batch is None:
                         batch = await self._next_batch()
+                        if not batch:
+                            break
                         self.write_started_at = time.monotonic()
                     if not committed:
                         while self.pool is None:

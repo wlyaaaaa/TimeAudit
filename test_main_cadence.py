@@ -9,6 +9,9 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from telemetry_pending import MissingSampleField, PendingTelemetry
 
 
 ROOT = Path(__file__).resolve().parent
@@ -745,7 +748,6 @@ class DatabasePoolRecoveryTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(recovered.terminated)
 
     async def test_pending_samples_survive_restart_until_acknowledged(self):
-        from telemetry_pending import PendingTelemetry
         stamp = datetime.datetime(2026, 11, 25, 13, 40, 21, tzinfo=datetime.timezone.utc)
         hardware = {"current_fps": None, "collector_instance_id": "before-restart", "collector_sample_seq": 19}
         activity = [{"os_pid": 123, "cpu": 2.5}]
@@ -767,6 +769,104 @@ class DatabasePoolRecoveryTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(("activity", stamp + datetime.timedelta(seconds=3), activity), await after_restart.first())
             await after_restart.acknowledge()
             self.assertFalse(PendingTelemetry(directory).pending)
+
+
+class PendingPublisherTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.now = datetime.datetime.now(datetime.timezone.utc)
+        self.receipt = Mock()
+
+    async def drain(self, pending, write):
+        import asyncpg
+        class Drained(Exception):
+            pass
+
+        tree = _module_tree()
+        publish = _extract_function(tree, "_publish_pending_telemetry")
+        env = publish.__globals__
+        for name in ("_await_database_step", "_close_database_pool"):
+            env[name] = _extract_function(tree, name)
+            env[name].__globals__.update(DB_STEP_TIMEOUT_SEC=1, DB_CLOSE_TIMEOUT_SEC=1)
+        env.update(asyncpg=asyncpg, MissingSampleField=MissingSampleField, local_dsn=Mock(),
+                   DB_CONNECT_TIMEOUT_SEC=1, DB_RETRY_INTERVAL_SEC=0,
+                   ACTIVITY_HEALTH_MAX_AGE_SEC=30, CONTEXT_HEALTH_MAX_AGE_SEC=15,
+                   ensure_fps_capture_schema=AsyncMock(), ensure_window_hang_probe_schema=AsyncMock(),
+                   cleanup_orphan_context_sessions=AsyncMock(), _register_initial_processes=AsyncMock(),
+                   write_telemetry_result=self.receipt)
+        worker = Mock(write_to_db=write, write_batch_to_db=write)
+        connect = AsyncMock(side_effect=lambda **kw: Mock(close=AsyncMock()))
+        with patch.object(asyncpg, "create_pool", connect), patch.object(pending, "allow_direct", side_effect=Drained):
+            with self.assertRaises(Drained):
+                await asyncio.wait_for(publish(pending, Mock(), worker, worker, Mock(), {}, self.now), 5)
+        self.assertFalse(PendingTelemetry(self.root).pending)
+
+    async def test_timeout_allows_bounded_hardware_replay_without_acknowledging_failed_slots(self):
+        pending = PendingTelemetry(self.root)
+        for i, tag in enumerate(("a1", "h1", "a2", "h2", "h3")):
+            at = self.now - datetime.timedelta(seconds=5-i)
+            if tag.startswith("a"):
+                await pending.record("activity", at, [{"tag": tag}])
+            else:
+                await pending.record("hardware", at, {"tag": tag})
+        pending = PendingTelemetry(self.root)
+        pending.MAX_CATCHUP = 3  # First window includes the as-yet unclassified a2.
+        attempts, committed = [], []
+
+        async def write(pool, rows, at):
+            tag = (rows[0] if isinstance(rows, list) else rows)["tag"]
+            attempts.append(tag)
+            if tag == "a1":
+                self.assertFalse(any(c.kwargs.get("failed") for c in self.receipt.call_args_list))
+                if attempts.count(tag) <= 3:
+                    raise asyncio.TimeoutError
+            if tag == "h1" and attempts.count(tag) == 1:
+                raise asyncio.TimeoutError  # Entire database is briefly unavailable.
+            committed.append(tag)
+
+        await self.drain(pending, write)
+        self.assertEqual(attempts, ["a1", "h1", "a1", "h1", "h2", "a1", "h3", "a1", "a2"])
+        self.assertEqual(committed, ["h1", "h2", "h3", "a1", "a2"])
+        self.assertTrue(self.receipt.call_args.kwargs["failed"])
+
+    async def test_bad_file_is_preserved_once_and_next_sample_commits(self):
+        bad = self.root / "01.json"
+        raw = b'["hardware","truncated'
+        bad.write_bytes(raw)
+        await PendingTelemetry(self.root).record("hardware", self.now, {"seq": 2})
+        write = AsyncMock()
+        with contextlib.redirect_stdout(io.StringIO()) as log:
+            await self.drain(PendingTelemetry(self.root), write)
+        self.assertEqual(write.await_count, 1)
+        self.assertEqual(write.await_args.args[1:], ({"seq": 2}, self.now))
+        self.assertIn(bad.name, log.getvalue())
+        self.assertIn("缺口", log.getvalue())
+        self.assertEqual([p.read_bytes() for p in self.root.iterdir()], [raw])
+
+    async def test_sharing_violation_retries_same_file(self):
+        pending = PendingTelemetry(self.root)
+        await pending.record("hardware", self.now, {"seq": 1})
+        path = pending.pending[0].value
+        with patch.object(Path, "read_text", side_effect=PermissionError), self.assertRaises(PermissionError):
+            await pending.first()
+        self.assertEqual(list(self.root.iterdir()), [path])
+        self.assertEqual(await pending.first(), ("hardware", self.now, {"seq": 1}))
+        await pending.acknowledge()
+        self.assertFalse(pending.pending)
+
+    async def test_invalid_timestamp_shape_and_missing_field_survive_failed_quarantine(self):
+        from hardware_worker import HardwareTelemetryWorker
+        pending = PendingTelemetry(self.root)
+        (self.root / "01.json").write_bytes(b'["hardware","bad",{}]')
+        await pending.record("activity", self.now, [None])
+        await pending.record("hardware", self.now, {"wrong": 1})
+        pending = PendingTelemetry(self.root)
+        with patch.object(Path, "rename", side_effect=PermissionError), self.assertRaises(PermissionError):
+            await pending.first()
+        self.assertEqual(len(pending.pending), 3)
+        hardware = HardwareTelemetryWorker.__new__(HardwareTelemetryWorker)
+        await self.drain(pending, hardware.write_to_db)
+        self.assertEqual(len(list(self.root.glob("*.corrupt"))), 3)
 
 
 class CollectorCadenceWiringTest(unittest.TestCase):

@@ -10,12 +10,22 @@ from pathlib import Path
 from uuid import uuid4
 
 
+class MissingSampleField(KeyError):
+    """A required field was absent from the saved JSON, not a DB result."""
+
+
+class _SavedRow(dict):
+    def __missing__(self, key):
+        raise MissingSampleField(key)
+
+
 class _Slot:
-    __slots__ = ("value", "saving")
+    __slots__ = ("value", "saving", "kind")
 
     def __init__(self, value):
         self.value = value
         self.saving = None
+        self.kind = value[0] if isinstance(value, tuple) else None
 
     async def ready(self):
         # A publisher cancellation must not cancel a producer's file write.
@@ -26,14 +36,16 @@ class _Slot:
 
 class PendingTelemetry:
     MAX_DIRECT_PENDING = 4
+    MAX_CATCHUP = 32
 
     def __init__(self, root):
         self.root = Path(root)
         # A restart can interrupt the rename after a complete sample was flushed.
         for temporary in self.root.glob("*.tmp"):
             try:
-                self._read(temporary)
-            except (TypeError, ValueError):
+                # Recover complete JSON before applying the replay schema.
+                json.loads(temporary.read_text(encoding="utf-8"))
+            except ValueError:
                 temporary.unlink()
                 continue
             published = temporary.with_suffix(".json")
@@ -112,11 +124,44 @@ class PendingTelemetry:
             temporary.unlink(missing_ok=True)
         return path
 
-    async def first(self):
-        item = await self.pending[0].ready()
+    async def first(self, slot=None, *, lifecycle=False):
+        slot = slot or self.pending[0]
+        item = await slot.ready()
         if item is None or isinstance(item, tuple):
             return item
-        return await asyncio.to_thread(self._read, item)
+        try:
+            sample = await asyncio.to_thread(self._read, item)
+            if (sample[0] == "lifecycle") != lifecycle:
+                raise ValueError("wrong queue")
+        except (TypeError, ValueError, OverflowError, RecursionError) as exc:
+            await self.quarantine(slot, exc)
+            return None
+        slot.kind = sample[0]
+        return sample
+
+    async def quarantine(self, slot, exc):
+        # Rename first. Sharing violations and other I/O errors, including
+        # a failed rename, must reach the publisher with the slot intact.
+        slot = slot or self.pending[0]
+        path = slot.value
+        target = path.with_suffix(f".json.{uuid4().hex}.corrupt")
+        await asyncio.to_thread(path.rename, target)
+        self.pending.remove(slot)
+        print(f"[本机采样] 采集缺口：待写文件 {path.name} 损坏 ({type(exc).__name__})，已原样隔离为 {target.name}。")
+
+    async def hardware_catchup(self):
+        # Freeze a bounded window before yielding. Restarted slots learn their
+        # kind once, so older activity files cannot hide hardware forever.
+        possible = (s for s in self.pending if s.kind in (None, "hardware"))
+        candidates = list(islice(possible, self.MAX_CATCHUP))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 2.0
+        for slot in candidates:
+            if slot.saving is not None or loop.time() >= deadline:
+                break
+            sample = await self.first(slot)
+            if sample is not None and sample[0] == "hardware":
+                yield slot, sample
 
     async def following_hardware(self, first_at, first_rows, stale_before, timezone):
         """Peek at a contiguous, durable run behind the head without claiming it."""
@@ -144,13 +189,12 @@ class PendingTelemetry:
                         # formats still go through first() when they reach it.
                         if not handle.peek(12).startswith(b'["hardware",'):
                             break
-                        _, stamp, rows = json.load(handle)
-                    at = datetime.fromisoformat(stamp)
+                        _, at, rows = self._decode(json.load(handle))
                     if (at.timestamp() >= stale_before or not regular(rows)
                             or at.astimezone(timezone).timetuple()[:2] != month):
                         break
                     result.append((at, rows))
-                except (OSError, TypeError, ValueError, AttributeError, OverflowError):
+                except (OSError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
                     break  # Let first() report this file after the valid prefix.
             return result
 
@@ -158,15 +202,68 @@ class PendingTelemetry:
 
     @staticmethod
     def _read(path):
-        kind, stamp, rows = json.loads(path.read_text(encoding="utf-8"))
-        return kind, datetime.fromisoformat(stamp), rows
+        return PendingTelemetry._decode(json.loads(path.read_text(encoding="utf-8"), object_hook=_SavedRow))
 
-    async def acknowledge(self):
+    @staticmethod
+    def _decode(value):
+        if not isinstance(value, list) or len(value) != 3:
+            raise ValueError("invalid sample")
+        kind, stamp, rows = value
+
+        def timestamp(text):
+            at = datetime.fromisoformat(text)
+            if at.tzinfo is None:
+                raise ValueError("missing sample offset")
+            return at
+
+        at = timestamp(stamp)
+        if kind == "hardware":
+            if not isinstance(rows, dict) or not isinstance(rows.get("measurement_quality"), (dict, type(None))):
+                raise ValueError("invalid hardware")
+        elif kind in ("activity", "lifecycle"):
+            if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+                raise ValueError("invalid rows")
+            if kind == "lifecycle":
+                if not rows:
+                    raise ValueError("empty event file")
+                for row in rows:
+                    timestamp(row.get("timestamp"))
+                    if (row.get("type") not in ("START", "EXIT") or "os_pid" not in row
+                            or not isinstance(row.get("instance_key"), list) or len(row["instance_key"]) != 2):
+                        raise ValueError("invalid process instance")
+            elif rows and "hang_probe" in rows[-1]:
+                probe = rows[-1]["hang_probe"]
+                if not isinstance(probe, list) or len(probe) != 3:
+                    raise ValueError("invalid hang probe")
+                for seconds in probe[:2]:
+                    try:
+                        datetime.fromtimestamp(seconds, at.tzinfo)
+                    except OSError as exc:  # Windows reports invalid epoch values this way.
+                        raise ValueError("invalid probe time") from exc
+        elif kind == "context":
+            if not isinstance(rows, list) or len(rows) != 2:
+                raise ValueError("invalid context")
+            for batch, required in zip(rows, (("window_title", "window_mode"), ("end_timestamp", "duration_ms"))):
+                if not isinstance(batch, list):
+                    raise ValueError("invalid context batch")
+                for row in batch:
+                    if not isinstance(row, dict) or not all(k in row for k in ("os_pid", *required)):
+                        raise ValueError("invalid context row")
+                    if row.get("metadata") is not None and not isinstance(row["metadata"], dict):
+                        raise ValueError("invalid context metadata")
+                    timestamp(row.get("timestamp"))
+                    if "end_timestamp" in row:
+                        timestamp(row["end_timestamp"])
+        else:
+            raise ValueError("unknown sample kind")
+        return kind, at, rows
+
+    async def acknowledge(self, slot=None):
         # A direct head can move to disk while its transaction commits.
-        slot = self.pending[0]
+        slot = slot or self.pending[0]
         item = await slot.ready()
         if isinstance(item, tuple):
             self._buffered.pop(slot)
         else:
             await asyncio.to_thread(item.unlink)
-        self.pending.popleft()
+        self.pending.remove(slot)

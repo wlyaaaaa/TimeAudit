@@ -90,6 +90,8 @@ class TelemetryEngineTestSuite(unittest.TestCase):
             # 并不反映引擎稳态。这里用 mock 连接池跑两拍 collect+write 把缓存精确焐到生产稳态(<300ms)。
             mock_conn = AsyncMock()
             mock_conn.fetchval = AsyncMock(return_value=99)
+            mock_conn.fetchmany.side_effect = lambda sql, args: [(i,) for i, _ in enumerate(args, 1)]
+            mock_conn.fetchrow.return_value = {"minute_covered_until": None, "earliest": datetime.datetime.now(datetime.timezone.utc)}
             mock_conn.executemany = AsyncMock()
             mock_conn.transaction = MagicMock()
             class _Txn:
@@ -178,6 +180,11 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         # 开启差分轮询监控
         scan_thread = threading.Thread(target=worker._differential_scanner_loop, args=(self.loop,), daemon=True)
         scan_thread.start()
+        # A process already in the baseline has no queued START or tracked handle.
+        deadline = time.monotonic() + 5
+        while worker.last_scan_at is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(worker.last_scan_at)
         
         # 1. 子进程存活 4.0 秒：差分扫描器为 1s 轮询，系统繁忙时单个扫描周期(含逐新进程签名校验)可能
         #    超过 1s，2s 寿命会偶发地整体落在两次快照之间而完全漏采(实测 1/3 抖动失败)。拉长到 4s 可稳定
@@ -231,6 +238,7 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         # 模拟数据库物理连接池和事务对象
         mock_conn = AsyncMock()
         mock_pool = MagicMock()
+        mock_conn.fetchrow.return_value = {"minute_covered_until": None, "earliest": test_timestamp}
         
         # 将 transaction 覆盖声明为同步 MagicMock。解决 Python 3.11 RuntimeWarning
         mock_conn.transaction = MagicMock()
