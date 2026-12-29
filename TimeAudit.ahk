@@ -70,7 +70,7 @@ ShowQuickClipboard(prev_hwnd) {
 }
 
 #UseHook
-^#v:: {
+^!v:: {
     ShowQuickClipboard(DllCall("GetForegroundWindow", "Ptr"))
     KeyWait("v")
 }

@@ -1,4 +1,4 @@
-"""Legacy Tk picker retained for regression tests. Ctrl+Win+V uses QuickClipboard.exe."""
+"""Legacy Tk picker retained for regression tests. Ctrl+Alt+V uses QuickClipboard.exe."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing

@@ -1,4 +1,4 @@
-"""Return to the window that invoked Ctrl+Win+V and issue one standard paste."""
+"""Return to the window that invoked Ctrl+Alt+V and issue one standard paste."""
 import ctypes as c
 from ctypes import wintypes as w
 
