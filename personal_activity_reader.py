@@ -222,7 +222,7 @@ def _decode_rows(sql, lines):
 def query(sql, after, until, *, timeout=25):
     timeout = min(25, timeout)
     if timeout <= 0:
-        raise ActivityQueryError("docker_unavailable", "docker_exec", subprocess.TimeoutExpired("docker", timeout))
+        raise ActivityQueryError("reader_timeout", "query", TimeoutError())
     statement_ms = max(1, min(20000, int(timeout * 800)))
     # Keep a caller's shorter prelude limit inside the source deadline.
     statement_ms = min([statement_ms, *(int(cap) for cap in STATEMENT_LIMIT.findall(sql))])
@@ -234,6 +234,9 @@ def query(sql, after, until, *, timeout=25):
                           limit=MAX_QUERY_BYTES)
         if rows is not None:
             return _decode_rows(sql, rows)
+        timeout = deadline-time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError
     except QueryFailure as exc:
         stage = "lock_wait" if exc.sqlstate == "55P03" else "execute_sql"
         reason = "query_timeout" if exc.sqlstate == "57014" and "statement timeout" in str(exc) else "query_failed"
@@ -242,13 +245,13 @@ def query(sql, after, until, *, timeout=25):
             after_utc=format_utc(after), until_utc=format_utc(until),
             query_kind="retention_bounds" if sql == RANGE_SQL else "activity") from None
     except TimeoutError as exc:
+        raise ActivityQueryError("reader_timeout", "query", exc, query_id=query_id,
+                                 statement_timeout_ms=statement_ms) from None
+    except ConnectionRefusedError as exc:
         raise ActivityQueryError("docker_unavailable", "connection", exc, query_id=query_id,
                                  statement_timeout_ms=statement_ms) from None
     except ValueError as exc:
         raise ActivityQueryError("query_failed", "serialization", exc) from None
-    timeout = deadline-time.monotonic()
-    if timeout <= 0:
-        raise ActivityQueryError("docker_unavailable", "connection", TimeoutError())
     docker = shutil.which("docker.exe") or shutil.which("docker")
     if not docker:
         raise ActivityQueryError("docker_unavailable", "docker_exec", FileNotFoundError("Docker executable not found"))
@@ -286,7 +289,13 @@ SELECT set_config('statement_timeout', greatest(1, least(
         result = _run_query(command, setup + sql, timeout)
     except (subprocess.TimeoutExpired, OSError) as exc:
         message = f"Docker exec exceeded {exc.timeout}s" if isinstance(exc, subprocess.TimeoutExpired) else str(exc)
-        raise ActivityQueryError("docker_unavailable", "docker_exec", exc, message=message,
+        if isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            reason = "reader_timeout"
+        elif isinstance(exc, (FileNotFoundError, PermissionError, ConnectionRefusedError)):
+            reason = "docker_unavailable"
+        else:
+            reason = "query_failed"
+        raise ActivityQueryError(reason, "docker_exec", exc, message=message,
                                  query_id=query_id, statement_timeout_ms=statement_ms) from None
     except UnicodeError as exc:
         raise ActivityQueryError("query_failed", "serialization", exc) from None
@@ -296,12 +305,22 @@ SELECT set_config('statement_timeout', greatest(1, least(
                        lines[0] if lines else f"Docker exec/psql exited {result.returncode} without stderr")
         code = re.search(r"(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5}):", message)
         stage = "lock_wait" if "lock timeout" in message else "execute_sql"
-        if "Error response from daemon" in message or "Cannot connect to the Docker daemon" in message:
-            stage = "docker_exec"
-        if result.returncode == 2 or "FATAL:" in message or "error during connect" in message:
+        if result.returncode == 2 or "FATAL:" in message:
             stage = "connection"
-        timeout = "statement timeout" in message
-        raise ActivityQueryError("query_timeout" if timeout else "query_failed", stage,
+        reason = "query_failed"
+        if "statement timeout" in message:
+            reason = "query_timeout"
+        elif result.returncode == 124:
+            reason, stage = "reader_timeout", "docker_exec"
+        elif re.search(r"Cannot connect to the Docker daemon|error during connect|"
+                       r"failed to connect to the docker (?:API|daemon)|no such container|"
+                       r"container (?:.* )?(?:not running|stopped)", message, re.I):
+            reason, stage = "docker_unavailable", "docker_exec"
+        elif "connection refused" in message.lower():
+            reason, stage = "docker_unavailable", "connection"
+        elif "Error response from daemon" in message:
+            stage = "docker_exec"
+        raise ActivityQueryError(reason, stage,
             subprocess.CalledProcessError(result.returncode, command), message=message,
             sqlstate=code.group(1) if code else None, exit_code=result.returncode,
             query_id=query_id, statement_timeout_ms=statement_ms,

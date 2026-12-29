@@ -23,7 +23,6 @@ class QueryFailure(RuntimeError):
 _lock = threading.Lock()
 _loop = None
 _idle = {}
-_slots = None
 IDLE_TTL_SECONDS = 90
 _options = re.compile(r"(?i)^\s*SET\s+(jit\s*=\s*off|work_mem\s*=\s*'\d+MB')\s*;")
 _safe_head = re.compile(r"(?is)^(?:\s|--[^\n]*(?:\n|$)|/\*.*?\*/|\()*(?:SELECT|WITH)\b")
@@ -141,19 +140,32 @@ async def _psql(conn, setup, sql, marker, limit):
             rows.append(line.decode())
 
 
+@lru_cache(maxsize=2)
+def _slots(use_psql):
+    # Both limits belong to the single reader loop. Only psql needs Docker pipes.
+    return asyncio.Semaphore(6 if use_psql else 12)
+
+
 async def _fetch(stmts, deadline, statement_ms, lock_ms, name, limit, options):
-    global _slots
-    if _slots is None:
-        _slots = asyncio.Semaphore(6)
-    async with _slots:
+    asyncpg = _driver()
+    try:
+        dsn = local_dsn() if asyncpg else None
+    except RuntimeError:
+        dsn = None
+    args = stmts, deadline, statement_ms, lock_ms, name, limit, options
+    if dsn is not None:
+        rows = await _session_rows(*args, asyncpg, dsn)
+        if rows is not None:
+            return rows
+    # A failed direct connection must also queue for a Docker slot.
+    return await _session_rows(*args, None, None)
+
+
+async def _session_rows(stmts, deadline, statement_ms, lock_ms, name, limit, options, asyncpg, dsn):
+    use_psql = dsn is None
+    async with _slots(use_psql):
         if deadline <= time.monotonic():
             raise TimeoutError
-        asyncpg = _driver()
-        try:
-            dsn = local_dsn() if asyncpg else None
-        except RuntimeError:
-            dsn = None
-        use_psql = dsn is None
         conn = None
         for item, (kind, timer) in list(_idle.items()):
             if kind == use_psql:
@@ -223,6 +235,10 @@ def local_rows(sql, window, deadline, statement_ms, lock_ms, name, *, limit=32*1
     stmts = _split_statements(sql)
     if stmts is None:
         return None
+    if "/* timeaudit:parallel-power */" in sql:
+        # Cold daily reads of the wide hardware rows stall on serial heap I/O.
+        # Favor a parallel index scan and timestamp-ordered merge for this transaction only.
+        options += " SET LOCAL cpu_tuple_cost=0.25;"
     bound = []
     for stmt in stmts:
         for key, value in zip(("after_utc", "until_utc"), window):

@@ -1,3 +1,4 @@
+import asyncio
 import datetime as dt
 import contextlib
 import io
@@ -5,11 +6,14 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 from threading import Event, current_thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import personal_activity_reader as reader
+import reader_pg
 
 BASE = reader.parse_utc("2026-09-01T00:00:00Z")
 
@@ -25,7 +29,7 @@ class ActivityTests(unittest.TestCase):
     def test_query_failures_keep_diagnostics_without_success_output(self, direct):
         cases = [(3, 'ERROR: 55P03: canceling statement due to lock timeout\nDETAIL: private-detail\nLINE 1: private-sql', 'private-stdout', 'lock_wait'),
                  (2, 'psql: FATAL: 53300: too many clients already', '', 'connection'),
-                 (1, 'Error response from daemon: container stopped', '', 'docker_exec'),
+                 (1, 'Error response from daemon: invalid exec options', '', 'docker_exec'),
                  (0, '', 'private-row-not-json', 'serialization')]
         for code, stderr, stdout, stage in cases:
             with self.subTest(stage=stage), patch.object(reader.shutil, 'which', return_value='docker'), \
@@ -56,7 +60,7 @@ class ActivityTests(unittest.TestCase):
         with patch.object(reader.shutil, "which", return_value="docker"), \
              patch.object(reader, "_run_query") as run:
             run.side_effect = reader.subprocess.TimeoutExpired("docker", 25)
-            with self.assertRaisesRegex(RuntimeError, "^docker_unavailable$") as timed_out:
+            with self.assertRaisesRegex(reader.ActivityQueryError, "^reader_timeout$") as timed_out:
                 reader.query(reader.SQL, BASE, BASE+dt.timedelta(hours=1))
             self.assertEqual(timed_out.exception.diagnostic['exception_type'], 'TimeoutExpired')
             run.side_effect = None
@@ -64,6 +68,47 @@ class ActivityTests(unittest.TestCase):
                 [], 1, "", "ERROR: canceling statement due to statement timeout")
             with self.assertRaisesRegex(RuntimeError, "^query_timeout$"):
                 reader.query(reader.SQL, BASE, BASE+dt.timedelta(hours=1))
+
+    @patch.object(reader, "local_rows", side_effect=TimeoutError())
+    def test_pool_deadline_is_not_a_docker_failure_or_replayed(self, direct):
+        with patch.object(reader, "_run_query") as docker:
+            with self.assertRaisesRegex(reader.ActivityQueryError, "^reader_timeout$") as caught:
+                reader.query("SELECT 1", BASE, BASE)
+            detail = caught.exception.diagnostic
+            self.assertEqual((detail["stage"], detail["exception_type"]), ("query", "TimeoutError"))
+            self.assertTrue(detail["query_id"].startswith("timeaudit-reader-"))
+            direct.side_effect = None
+            direct.return_value = None
+            with patch.object(reader.time, "monotonic", side_effect=[0, 26]), \
+                 self.assertRaisesRegex(reader.ActivityQueryError, "^reader_timeout$"):
+                reader.query("SELECT 1", BASE, BASE)
+            docker.assert_not_called()
+
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_unreachable_docker_still_has_its_own_error(self, direct):
+        with patch.object(reader.shutil, "which", return_value=None), \
+             self.assertRaisesRegex(reader.ActivityQueryError, "^docker_unavailable$"):
+            reader.query("SELECT 1", BASE, BASE)
+        for message in ("Cannot connect to the Docker daemon", "Error response from daemon: container stopped"):
+            with self.subTest(message=message), patch.object(reader.shutil, "which", return_value="docker"), \
+                 patch.object(reader, "_run_query", return_value=reader.subprocess.CompletedProcess([], 1, "", message)), \
+                 self.assertRaisesRegex(reader.ActivityQueryError, "^docker_unavailable$") as caught:
+                reader.query("SELECT 1", BASE, BASE)
+            self.assertEqual(caught.exception.diagnostic["stage"], "docker_exec")
+        direct.side_effect = ConnectionRefusedError()
+        with self.assertRaisesRegex(reader.ActivityQueryError, "^docker_unavailable$") as caught:
+            reader.query("SELECT 1", BASE, BASE)
+        self.assertEqual(caught.exception.diagnostic["stage"], "connection")
+
+    @patch.object(reader, "local_rows", return_value=None)
+    def test_client_deadline_and_local_io_error_do_not_imply_daemon_failure(self, direct):
+        with patch.object(reader.shutil, "which", return_value="docker"), patch.object(reader, "_run_query") as run:
+            run.return_value = reader.subprocess.CompletedProcess([], 124, "", "")
+            with self.assertRaisesRegex(reader.ActivityQueryError, "^reader_timeout$"):
+                reader.query("SELECT 1", BASE, BASE)
+            run.side_effect = OSError("temporary storage unavailable")
+            with self.assertRaisesRegex(reader.ActivityQueryError, "^query_failed$"):
+                reader.query("SELECT 1", BASE, BASE)
 
     @patch.object(reader, "local_rows", return_value=None)
     def test_query_budget_caps_client_server_and_skips_exhausted_budget(self, direct):
@@ -79,7 +124,7 @@ class ActivityTests(unittest.TestCase):
                 self.assertTrue(any(x.startswith('PGAPPNAME=timeaudit-reader-') for x in command))
             run.reset_mock()
             for budget in (0, -1):
-                with self.assertRaises(reader.ActivityQueryError):
+                with self.assertRaisesRegex(reader.ActivityQueryError, "^reader_timeout$"):
                     reader.query('SELECT 1', BASE, BASE, timeout=budget)
             run.assert_not_called()
 
@@ -356,7 +401,6 @@ class ActivityTests(unittest.TestCase):
             docker.assert_not_called()
 
     def test_reader_pg_splits_readonly_multistatement_and_blocks_unsafe(self):
-        import time, reader_pg
         stmts = reader_pg._split_statements(
             "SELECT json_build_object('panel','a','s',E'x\\';y');\n(SELECT 1) UNION ALL (SELECT 2);\nWITH t AS (SELECT 1) SELECT json_build_object('panel','b'); -- trailing note"
         )
@@ -382,6 +426,55 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(captured["stmts"], ["(SELECT 1)"])
         self.assertIn("SET LOCAL jit=off;", captured["options"])
         self.assertIn("SET LOCAL work_mem='128MB';", captured["options"])
+
+    def test_reader_limits_direct_and_fallback_sessions_separately(self):
+        async def exercise():
+            started = []
+            hold = asyncio.Event()
+
+            async def connect(dsn, **kwargs):
+                if dsn == "refused":
+                    raise ConnectionRefusedError
+                started.append("direct")
+                await hold.wait()
+
+            async def launch(*args, **kwargs):
+                started.append("psql")
+                await hold.wait()
+
+            driver = SimpleNamespace(connect=connect, PostgresError=RuntimeError)
+            with patch.object(reader_pg, "_driver", return_value=driver), \
+                 patch.object(reader_pg, "local_dsn") as config, \
+                 patch.object(reader_pg, "_idle", {}), patch.object(reader_pg.shutil, "which", return_value="docker"), \
+                 patch.object(reader_pg.asyncio, "create_subprocess_exec", launch):
+                for dsn in ("refused", None, "local"):
+                    config.side_effect = RuntimeError("missing") if dsn is None else None
+                    config.return_value = dsn
+                    jobs = [asyncio.create_task(reader_pg._fetch(
+                        ["SELECT 1"], time.monotonic()+5, 4000, 500, "test", 1024, "")) for _ in range(13)]
+                    try:
+                        await asyncio.sleep(0)
+                        self.assertEqual(started, ["direct"]*12 if dsn == "local" else ["psql"]*6)
+                    finally:
+                        for task in jobs:
+                            task.cancel()
+                        await asyncio.gather(*jobs, return_exceptions=True)
+                        started.clear()
+
+        reader_pg._slots.cache_clear()
+        self.addCleanup(reader_pg._slots.cache_clear)
+        asyncio.run(exercise())
+
+    def test_power_calendar_planner_option_is_local_to_its_query(self):
+        path = next(Path(__file__).with_name("grafana_dashboards").glob("addpc9x*.json"))
+        panel = json.loads(path.read_text(encoding="utf-8-sig"))["elements"]["panel-3"]["spec"]
+        sql = panel["data"]["spec"]["queries"][0]["spec"]["query"]["spec"]["rawSql"].rstrip(";")
+        with patch.object(reader_pg, "_fetch", return_value=[]) as fetch:
+            for statement in (f"SELECT row_to_json(p) FROM ({sql}) p;", "SELECT 1"):
+                reader_pg.local_rows(statement, (BASE, BASE), time.monotonic()+5, 4000, 500, "test")
+        power, ordinary = fetch.call_args_list
+        self.assertIn("SET LOCAL cpu_tuple_cost=", power.args[-1])
+        self.assertEqual(ordinary.args[-1], "")
 
     @patch.object(reader, "check_personal_access")
     def test_week_summary_crosses_beijing_midnight_without_losing_days(self, access):
