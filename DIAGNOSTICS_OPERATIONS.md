@@ -62,7 +62,7 @@ database or Grafana result with its own `at` time, so a database age describes
 that observation, not the later timeout. Without a new Grafana result, the
 previous result retains its original time.
 Full health runs the blackbox's coverage-only read in native Windows PowerShell
-to keep the six-second probe usable under CPU load.
+to keep the 15-second probe usable under CPU load.
 `--core-only` deliberately excludes backup/blackbox/previous
 watchdog outcome; it cannot recursively validate itself. Exit 2 denotes a valid
 unavailable/degraded diagnostic result. A recent heartbeat does not establish

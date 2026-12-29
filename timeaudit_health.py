@@ -317,7 +317,7 @@ def blackbox_health() -> dict:
     """Ask the owning reader for closed-log bounds, without sampling payloads."""
     # The same coverage read finished faster in Windows PowerShell under load.
     executable = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-    value = _run([str(executable), "-NoProfile", "-NonInteractive", "-File", r"E:\PCConfig\tools\Get-MemoryFreezeEvidence.ps1", "-CoverageOnly", "-Json"], timeout=6)
+    value = _run([str(executable), "-NoProfile", "-NonInteractive", "-File", r"E:\PCConfig\tools\Get-MemoryFreezeEvidence.ps1", "-CoverageOnly", "-Json"], timeout=15)
     try:
         if not isinstance(value, dict) or value.get("schema") != "pcconfig.memory-freeze-evidence.v1" or value.get("owner_ref") != "pcconfig:memory-freeze-diagnostics":
             raise ValueError()
@@ -435,7 +435,7 @@ def build_health(*, core_only: bool = False) -> dict:
             return {"status": "unavailable", "reason": "probe_failed"}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         # Start slow dependencies while the other workers read small receipts.
-        first = ("grafana", "database") if core_only else ()
+        first = ("grafana", "database") if core_only else ("memory_blackbox", "docker_memory", "grafana", "database")
         order = (*first, *(key for key in jobs if key not in first))
         futures = {executor.submit(safe_probe, jobs[key]): key for key in order}
         components = dict.fromkeys(jobs)
