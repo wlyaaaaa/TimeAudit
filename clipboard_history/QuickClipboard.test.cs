@@ -56,6 +56,12 @@ internal static class Smoke {
     [STAThread] static int Main(string[] args) {
         try {
             if(args.Length==3 && args[2]=="clipboard_history.quick_transfer") {
+                string reply=Path.Combine(Folder,"reply.json");
+                if(File.Exists(reply)) {
+                    Console.In.ReadToEnd();
+                    for(int i=0;i<400 && !File.Exists(reply+".go");i++) Thread.Sleep(10);
+                    Console.Write(File.ReadAllText(reply)); return 0;
+                }
                 File.WriteAllText(Path.Combine(Folder,"blocked.pid"),Process.GetCurrentProcess().Id.ToString());
                 Thread.Sleep(15000); // Never read stdin. Bound the fixture's lifetime even on regression.
                 return 1;
@@ -81,6 +87,10 @@ internal sealed partial class Picker {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd,out uint pid);
     [DllImport("user32.dll")] static extern IntPtr GetFocus();
     [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
+    bool Above(IntPtr other) {
+        for(IntPtr h=GetWindow(other,3);h!=IntPtr.Zero;h=GetWindow(h,3)) if(h==Handle) return true;
+        return false;
+    }
     [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint tid,Visit visit,IntPtr param);
     delegate bool Visit(IntPtr h,IntPtr param);
     static void Assert(bool ok,string test) { Smoke.Check(ok,test); }
@@ -98,6 +108,7 @@ internal sealed partial class Picker {
     }
     internal static int TestRun(string name,bool duplicate) {
         NameKey+="."+name;
+        History.FileName=Path.Combine(Smoke.Folder,"clipboard_history.sqlite3");
         if(duplicate) { Main(); return 0; }
         var lease=Lease.Read();
         Assert(lease!=null,"live state unavailable");
@@ -108,7 +119,7 @@ internal sealed partial class Picker {
         using(var live=new History()) {
             var watch=Stopwatch.StartNew();
             var first=live.Search("",limit:Page);
-            Smoke.Log(String.Format("real_first_page_ms={0:F2} count={1}",watch.Elapsed.TotalMilliseconds,first.Count));
+            Smoke.Log(String.Format("fixture_first_page_ms={0:F2} count={1}",watch.Elapsed.TotalMilliseconds,first.Count));
             watch.Restart();
             var recent=live.Search("");
             double recentMs=watch.Elapsed.TotalMilliseconds; watch.Restart();
@@ -119,24 +130,35 @@ internal sealed partial class Picker {
             double indexMs=watch.Elapsed.TotalMilliseconds; watch.Restart();
             var pics=live.Search("图片").Where(x=>x.Image).ToArray();
             Assert(indexed.Any(c=>c.Image),"indexed picture preview");
-            Smoke.Log(String.Format("real_recent_ms={0:F2} real_incremental_ms={1:F2} real_indexed_ms={2:F2} real_substring_ms={3:F2}",
+            Smoke.Log(String.Format("fixture_recent_ms={0:F2} fixture_incremental_ms={1:F2} fixture_indexed_ms={2:F2} fixture_substring_ms={3:F2}",
                 recentMs,refreshMs,indexMs,watch.Elapsed.TotalMilliseconds));
-            Assert(recent.Count!=0 && pics.Length!=0,"real read-only search");
+            Assert(recent.Count!=0 && pics.Length!=0,"fixture read-only search");
             foreach(var pic in pics) using(var thumb=Clip.Decode(live.Image(pic,true),111,58)) Assert(thumb.Width>0,"live thumbnail");
             var item=recent.First(x=>!x.Image && x.Preview.Length>=5);
             string fragment=item.Preview.Substring(1,3);
             Assert(live.Search(fragment).Count!=0,"live substring");
-            Smoke.Log("real_readonly recent="+recent.Count+" images_decoded="+pics.Length+" substring=pass");
+            Smoke.Log("fixture_readonly recent="+recent.Count+" images_decoded="+pics.Length+" substring=pass");
+            var opposite=live.Search("x == y").First();
+            Assert(live.Body(opposite).Contains("x == y"),"equality ranking");
+            using(var write=new History(true)) {
+                write.Toggle(opposite,lease);
+                foreach(string q in new[]{"x != y","X+y","x 😁 y","égal != ü"}) {
+                    var result=live.Search(q);
+                    Assert(!result[0].Loose && live.Body(result[0]).IndexOf(q,StringComparison.OrdinalIgnoreCase)>=0,"exact "+q);
+                    Assert(live.Search(q,null,true).First().Id==result[0].Id,"indexed preview "+q);
+                    if(q=="x != y") Assert(result.Count==200 && result[1].Pinned && result[1].Loose,"rank before limit");
+                }
+                write.Toggle(opposite,lease);
+            }
         }
         lease.Check();
         Bridge.Python=File.ReadAllText(Path.Combine(Smoke.Folder,"python.txt"));
         object reject=Bridge.Transfer("phone",lease,new Card { Id="fixture" },new string('x',100001),null);
         Assert((string)reject=="文字过长或格式不支持","transfer preflight");
         Smoke.Log("python_pipe=pass (oversize rejection, no transfer)");
-        // All UI transfers below use the non-reading fixture, even if a test fails.
+        // All UI transfers below use the isolated child, even if a test fails.
         Bridge.Python=Application.ExecutablePath;
         Bridge.TransferSeconds=1;
-        History.FileName=Path.Combine(Smoke.Folder,"clipboard_history.sqlite3");
         int code=1;
         EventHandler run=null;
         run=delegate {
@@ -184,12 +206,14 @@ internal sealed partial class Picker {
     void Exercise(string station) {
         using(var sink=new Form())
         using(var field=new TextBox()) {
+            sink.FormBorderStyle=FormBorderStyle.None; sink.StartPosition=FormStartPosition.Manual;
+            sink.Bounds=Screen.FromPoint(Cursor.Position).Bounds;
             sink.Controls.Add(field); sink.Show(); sink.Activate(); field.Focus();
             IntPtr handle=Find(); uint pid;
             uint tid=GetWindowThreadProcessId(handle,out pid);
             Assert(pid==Process.GetCurrentProcess().Id,"wrong process");
             Action toggle=delegate { Assert(PostMessage(handle,ToggleMessage,sink.Handle,IntPtr.Zero),"post toggle"); };
-            Until(()=>home.Count==11,"warm metadata");
+            Until(()=>home.Count==200,"warm metadata");
             string ahk=Path.Combine(Smoke.Folder,"invoke.ahk");
             var functions=File.ReadAllText(ahk).Replace("TimeAudit.QuickClipboard",NameKey);
             File.WriteAllText(ahk,"#Requires AutoHotkey v2.0\n#NoTrayIcon\nglobal quickExe := \"\"\n"+functions+
@@ -198,8 +222,34 @@ internal sealed partial class Picker {
             Until(()=>Visible && edit.Focused,"first open");
             Smoke.Log("AHK_v2_controller=pass");
             Assert(GetActiveWindow()==Handle && GetFocus()==edit.Handle,"edit focus");
+            // The non-input desktop has no system foreground. Observe its actual active window instead.
+            Smoke.Log("station_foreground_null="+(Target.GetForegroundWindow()==IntPtr.Zero)+" active="+(GetActiveWindow()==Handle)+" topmost="+((GetWindowLongW(Handle,-20)&8)!=0)+" above="+Above(sink.Handle));
+            if(Target.GetForegroundWindow()==IntPtr.Zero) foreground=GetActiveWindow;
+            Func<bool> front=()=>FocusedWindow() && edit.Focused && (GetWindowLongW(Handle,-20)&8)!=0 && Above(sink.Handle);
+            Assert(front() && sink.Bounds.Contains(Bounds),"covered first open");
+            SetWindowPos(Handle,new IntPtr(-2),0,0,0,0,0x13);
+            Assert((GetWindowLongW(Handle,-20)&8)==0,"simulate lost topmost");
+            toggle(); Until(front,"restore topmost instead of hiding");
+            opened=Stopwatch.GetTimestamp();
+            sink.Activate(); field.Focus();
+            Assert(Visible && !FocusedWindow(),"visible without focus");
+            toggle(); Until(front,"reactivate instead of hiding");
+            SetWindowPos(sink.Handle,new IntPtr(-1),0,0,0,0,0x13);
+            Assert(!Above(sink.Handle) && FocusedWindow(),"simulate covering topmost window");
+            Smoke.Log("cover_style="+GetWindowLongW(sink.Handle,-16).ToString("x")+" cover_exstyle="+GetWindowLongW(sink.Handle,-20).ToString("x"));
+            Assert(!Presented(),"covered picker cannot count as presented");
+            int request=session;
+            toggle(); Until(()=>session!=request && !opening,"toggle through occlusion");
+            Assert(front(),"raise through occlusion");
+            SetWindowPos(sink.Handle,new IntPtr(-2),0,0,0,0,0x13);
+            Smoke.Log("lost_topmost=restored unfocused_toggle=reactivated occlusion=restored");
             var popup=Handle;
             toggle(); Until(()=>!Visible,"first close");
+            var active=foreground; foreground=()=>IntPtr.Zero;
+            toggle(); Until(()=>Visible,"open without foreground");
+            Until(()=>!Visible,"dismiss without activation");
+            foreground=active;
+            Smoke.Log("never_activated=auto_dismissed");
             int baseline=Windows(tid);
             var opens=new List<double>();
             for(int i=0;i<50;i++) {
@@ -207,7 +257,8 @@ internal sealed partial class Picker {
                 toggle(); Until(()=>Visible && edit.Focused,"show");
                 opens.Add(sw.Elapsed.TotalMilliseconds);
                 uint currentPid; GetWindowThreadProcessId(Find(),out currentPid);
-                Assert(Find()==handle && currentPid==pid && popup==Handle && rows.Count==11,"identity or metadata");
+                Assert(Find()==handle && currentPid==pid && popup==Handle && rows.Count==200,"identity or metadata");
+                Assert(front(),"topmost, z-order and focus on reopen");
                 Assert(!IsHungAppWindow(Handle) && !IsHungAppWindow(handle),"hung");
                 Assert(GetFocus()==edit.Handle && GetActiveWindow()==Handle,"wrong active edit");
                 toggle(); Until(()=>!Visible,"hide");
@@ -226,6 +277,42 @@ internal sealed partial class Picker {
             Key(Keys.PageDown); Assert(index==5,"PageDown"); Key(Keys.PageUp); Assert(index==0,"PageUp");
             ScrollBy(-120); Assert(index==1 && first==1,"wheel");
             Key(Keys.Up); Assert(index==0,"up");
+            edit.Text="a != b";
+            Assert(rows.Single().Preview=="old a != b","raw preview");
+            Until(()=>!searching,"complete long search");
+            Assert(index==0 && rows[0].Preview.Contains("A != B") && rows[2].Loose,"late exact match wins");
+            edit.Text="x != y"; Key(Keys.Enter); edit.Text="x == y";
+            Until(()=>!searching,"superseded enter");
+            Assert(Visible && !busy && rows[0].Preview.Contains("x == y"),"cancel superseded paste");
+            edit.Text="a != b"; Key(Keys.Enter); Until(()=>!Visible && !busy,"long early enter");
+            Assert(Clipboard.GetText().EndsWith(" A != B"),"early enter waited for long match");
+            toggle(); Until(front,"long search reopen");
+            edit.Text="x != y";
+            Assert(rows.Count==0,"opposite operator preview");
+            Key(Keys.Enter); Until(()=>!Visible && !busy,"early enter");
+            Assert(Clipboard.GetText()=="if (x != y) {return y + 3;}","exact paste after async scan");
+            toggle(); Until(()=>Visible && edit.Focused,"search reopen");
+            field.Clear();
+            Smoke.Log("operators_emoji_unicode=pass pinned_loose_after_exact=pass long_tail=pass early_enter=pass");
+            string reply=Path.Combine(Smoke.Folder,"reply.json");
+            File.WriteAllText(reply,"{\"message\":\"laptop receipt\"}");
+            Bridge.TransferSeconds=5;
+            Act("laptop"); sink.Activate(); Until(()=>!Visible,"blur during transfer");
+            toggle(); Until(front,"reopen during transfer");
+            Assert(transferring && message.Contains("正在发给笔记本"),"missing progress");
+            foreach(string op in Commands) { Act(op); Assert(message.Contains("请稍候") && message.Contains(progress),"busy action feedback"); }
+            File.WriteAllText(reply+".go","");
+            Until(()=>!transferring,"delayed response");
+            Assert(message=="laptop receipt","lost receipt");
+            File.Delete(reply+".go");
+            using(var db=new History()) File.WriteAllText(reply,"{\"png\":\""+Convert.ToBase64String(db.Image(home.First(c=>c.Image),true))+"\"}");
+            Act("fetch"); toggle(); Until(()=>!Visible,"hide during fetch");
+            File.WriteAllText(reply+".go","");
+            Until(()=>!transferring,"hidden response");
+            toggle(); Until(front,"reopen after fetch");
+            Assert(phone!=null && SelectedId()==phone.Id && message.Contains("已取回"),"lost hidden image");
+            File.Delete(reply); Bridge.TransferSeconds=1;
+            Smoke.Log("transfer_blur_reopen=pass busy_feedback=pass receipt=pass hidden_fetch=pass");
             edit.Text="https or";
             Until(()=>!searching && rows.Count==1 && rows[0].Kind=="url","FTS prefix");
             edit.Text="日程"; edit.Text="会议";
@@ -265,7 +352,7 @@ internal sealed partial class Picker {
             Lease.Path=Path.Combine(Smoke.Folder,"expired.json");
             if(File.Exists(Lease.Path)) { Assert(Lease.Read()==null,"expired grant"); Smoke.Log("expired_state=closed"); }
             Lease.Path=real;
-            Until(()=>lease!=null && rows.Count==11 && edit.Focused,"unlock");
+            Until(()=>lease!=null && rows.Count==200 && edit.Focused,"unlock");
             Key(Keys.Escape); Assert(!Visible,"escape");
             toggle(); Until(()=>Visible && edit.Focused,"blur open");
             sink.Activate(); field.Focus();

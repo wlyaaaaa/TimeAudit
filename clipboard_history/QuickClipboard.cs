@@ -32,6 +32,16 @@ internal sealed partial class Picker : Form {
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon,int type,out uint x,out uint y);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int key,ref int value,int size);
     [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr h,ref Padding margins);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd,uint cmd);
+    [StructLayout(LayoutKind.Sequential)] struct WindowRect { internal int left,top,right,bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd,out WindowRect rect);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int key,out int value,int size);
+    const int TopmostStyle=0x8;
+    protected override CreateParams CreateParams {
+        get { var p=base.CreateParams; p.ExStyle|=TopmostStyle; return p; }
+    }
     sealed class Controller : NativeWindow {
         internal readonly Picker window;
         internal Controller(Picker p) {
@@ -66,10 +76,12 @@ internal sealed partial class Picker : Form {
     Lease lease;
     TaskCompletionSource<bool> initial;
     Card current,phone;
-    string message="", query="";
+    string message="", query="", progress="";
+    object pendingReceipt;
     int index,first,hover=-1,wheel;
     volatile int session,revision,epoch;
-    bool opening,watching,reading,busy,transferring,verifying,searching,force=true;
+    bool opening,watching,reading,busy,verifying,searching,manual,pastePending,force=true;
+    bool transferring { get { return progress!=""; } }
     long opened;
     float zoom=1;
     uint sequence;
@@ -83,10 +95,11 @@ internal sealed partial class Picker : Form {
         Controls.Add(edit);
         edit.Visible=false;
         edit.TextChanged+=delegate {
-            debounce.Stop(); revision++; first=index=0; query=edit.Text.Trim();
+            debounce.Stop(); revision++; first=index=0; manual=pastePending=false;
+            query=String.IsNullOrWhiteSpace(edit.Text)?"":edit.Text;
             searching=query!="";
             if(searching) {
-                rows=home.Where(c=>c.Preview.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0).ToList();
+                rows=home.Where(c=>c.Raw.IndexOf(query,StringComparison.OrdinalIgnoreCase)>=0).ToList();
                 debounce.Start(); SelectRow(0);
             }
             else Populate(null);
@@ -96,8 +109,11 @@ internal sealed partial class Picker : Form {
             if(e is HandledMouseEventArgs) ((HandledMouseEventArgs)e).Handled=true;
         };
         debounce.Tick+=delegate { debounce.Stop(); Search(); };
-        poll.Tick+=delegate { if(lease!=null && !lease.Active) Apply(null); Watch(); };
-        blur.Tick+=delegate { blur.Stop(); if(Visible && !ContainsFocus && !verifying) Dismiss(false); };
+        poll.Tick+=delegate {
+            if(lease!=null && !lease.Active) Apply(null);
+            ShowReceipt(); Watch();
+        };
+        blur.Tick+=delegate { blur.Stop(); if(Visible && !verifying && !FocusedWindow()) Dismiss(false); };
         receipt.Tick+=delegate { Notice(""); };
         int round=2; var margins=new Padding(1);
         DwmSetWindowAttribute(Handle,33,ref round,4);
@@ -126,7 +142,9 @@ internal sealed partial class Picker : Form {
     }
     int S(int v) { return (int)Math.Round(v*zoom); }
     void Notice(string value) {
-        receipt.Stop(); message=value; if(message!="") receipt.Start(); Invalidate();
+        receipt.Stop(); message=value=="" && lease!=null?progress:value;
+        if(value!="") receipt.Start();
+        Invalidate();
     }
     void Apply(Lease value) {
         if(value!=null && !value.Active) value=null;
@@ -134,16 +152,35 @@ internal sealed partial class Picker : Form {
         epoch++; lease=value; revision++; force=true; sequence=0;
         initial=value==null?null:new TaskCompletionSource<bool>();
         DropFrame();
-        home=new List<Card>(); rows=new List<Card>(); phone=current=null;
+        home=new List<Card>(); rows=new List<Card>(); phone=current=null; pendingReceipt=null;
         foreach(var photo in photos.Values) photo.Dispose();
         photos.Clear(); loading.Clear(); edit.Clear(); edit.ClearUndo(); edit.Visible=value!=null;
         if(value!=null && Visible) edit.Focus();
         first=index=0; Notice("");
     }
+    static Func<IntPtr> foreground=Target.GetForegroundWindow;
+    bool FocusedWindow() {
+        return foreground()==Handle && ContainsFocus;
+    }
+    bool Presented() {
+        if(!Visible || !FocusedWindow() || (GetWindowLongW(Handle,-20)&TopmostStyle)==0) return false;
+        // A non-activating topmost window can cover the picker without changing the foreground.
+        int x=Left+Width/2,y=Top+Height/2;
+        for(IntPtr h=GetWindow(Handle,3);h!=IntPtr.Zero;h=GetWindow(h,3)) { // GW_HWNDPREV
+            WindowRect r; int cloaked;
+            const int visible=0x10000000, minimized=0x20000000, transparent=0x20;
+            if((GetWindowLongW(h,-16)&(visible|minimized))==visible && (GetWindowLongW(h,-20)&transparent)==0 && GetWindowRect(h,out r) &&
+                x>=r.left && x<r.right && y>=r.top && y<r.bottom &&
+                (DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked==0)) return false;
+        }
+        return true;
+    }
     async void Toggle(IntPtr previous) {
-        if(opening || Visible) { Dismiss(true); return; }
+        if(opening) return;
+        if(Presented()) { Dismiss(true); return; }
+        blur.Stop();
         opening=true; int token=++session;
-        target=new Target(previous);
+        if(!Visible || previous!=Handle && previous!=IntPtr.Zero) target=new Target(previous);
         uint seq=0;
         var value=await Task.Run(delegate {
             var access=Lease.Read();
@@ -160,10 +197,17 @@ internal sealed partial class Picker : Form {
         }
         if(current!=null && sequence!=seq) { current=null; Populate(null); }
         Arrange();
-        first=index=0; hover=-1;
+        if(!Visible) first=index=0;
+        hover=-1;
         opened=Stopwatch.GetTimestamp(); opening=false;
-        Show(); Target.SetForegroundWindow(Handle);
+        Show(); TopMost=true;
+        SetWindowPos(Handle,new IntPtr(-1),Left,Top,Width,Height,0x0040); // HWND_TOPMOST, SWP_SHOWWINDOW
+        Target.SetForegroundWindow(Handle); Activate();
         if(lease!=null) edit.Focus();
+        // If activation never happened Windows will not send a subsequent WA_INACTIVE.
+        if(!FocusedWindow()) { blur.Interval=350; blur.Start(); }
+        if(transferring) Notice("");
+        ShowReceipt();
         Update(); poll.Interval=200;
         if(lease!=null) { RefreshHome(); if(seq!=sequence) ReadCurrent(); }
     }
@@ -178,6 +222,7 @@ internal sealed partial class Picker : Form {
         if(m.Msg==6 && Visible) {
             blur.Stop();
             if((m.WParam.ToInt64()&65535)==0 && !verifying) {
+                pastePending=false;
                 int left=180-(int)((Stopwatch.GetTimestamp()-opened)*1000/Stopwatch.Frequency);
                 if(left>0) { blur.Interval=left; blur.Start(); }
                 else Dismiss(false);
@@ -269,6 +314,7 @@ internal sealed partial class Picker : Form {
     }
     async void Search() {
         if(lease==null || query=="") return;
+        searching=true;
         int id=++revision;
         string q=query;
         var authority=lease;
@@ -279,18 +325,22 @@ internal sealed partial class Picker : Form {
                     var list=db.Search(q,null,indexedOnly); authority.Check(); return list;
                 }
             };
-            // Fill a sparse first page from the index before the full substring pass.
+            // A token hit can have the opposite operator. Only show literal hints until the scan finishes.
             if(rows.Count<Page) {
                 var hints=await Task.Run(()=>lookup(true));
                 if(id!=revision) return;
-                string keep=SelectedId();
-                rows=rows.Concat(hints.Where(h=>!rows.Any(c=>c.Id==h.Id))).Take(200).ToList();
-                SelectId(keep);
+                ShowResults(History.Rank(rows.Concat(hints.Where(h=>!h.Loose && !rows.Any(c=>c.Id==h.Id)))));
             }
             var result=await Task.Run(()=>lookup(false));
-            if(id==revision) { string keep=SelectedId(); rows=result; SelectId(keep); }
+            if(id!=revision) return;
+            ShowResults(result);
+            if(pastePending && Visible && ContainsFocus && !edit.Composing) Act("paste");
         } catch { if(id==revision) Notice("搜索暂不可用"); }
-        finally { if(id==revision) { searching=false; Invalidate(); } }
+        finally { if(id==revision) { searching=pastePending=false; Invalidate(); } }
+    }
+    void ShowResults(List<Card> result) {
+        string keep=manual?SelectedId():null;
+        rows=result; SelectId(keep);
     }
     string SelectedId() { return index<rows.Count?rows[index].Id:null; }
     void Populate(string keep) {
@@ -301,7 +351,8 @@ internal sealed partial class Picker : Form {
         SelectId(keep);
     }
     void SelectId(string key) { SelectRow(key==null?0:Math.Max(0,rows.FindIndex(c=>c.Id==key))); }
-    void SelectRow(int n) {
+    void SelectRow(int n,bool user=false) {
+        if(user) { manual=rows.Count>0; pastePending=false; }
         index=Math.Max(0,Math.Min(rows.Count-1,n));
         first=Math.Max(0,Math.Min(Math.Min(index,Math.Max(first,index-Page+1)),rows.Count-Page));
         Thumbnails(); Invalidate();
@@ -329,20 +380,31 @@ internal sealed partial class Picker : Form {
         }
     }
 
+    void ShowReceipt() {
+        if(pendingReceipt==null || !Visible || lease==null || !lease.Active || !FocusedWindow()) return;
+        var answer=pendingReceipt; pendingReceipt=null;
+        if(answer is Card) {
+            phone=(Card)answer; edit.Clear(); Populate(phone.Id); Notice("已取回手机新图");
+        } else Notice((string)answer);
+    }
     async void Act(string what) {
         bool remote=what=="fetch" || what=="phone" || what=="laptop";
-        if((remote?transferring:busy) || lease==null || !lease.Active) return;
+        if(lease==null || !lease.Active) return;
+        if(remote && transferring) { Notice(progress+" 请稍候"); return; }
+        if(!remote && busy) return;
         Card c=what=="fetch"?null:rows.ElementAtOrDefault(index);
         if(c==null && what!="fetch") return;
-        if(remote) transferring=true; else busy=true;
+        if(remote) {
+            progress=what=="fetch"?"正在取手机新图…":what=="phone"?"正在发给手机…":"正在发给笔记本…";
+            Notice("");
+        } else busy=true;
         int old=epoch, token=session;
         IntPtr owner=Handle;
         var authority=lease;
         try {
-            if(remote) { Notice(what=="fetch"?"正在取图…":"正在发送…"); receipt.Stop(); }
             Action check=delegate {
                 authority.Check();
-                if(old!=epoch || token!=session) throw new OperationCanceledException();
+                if(old!=epoch || !remote && token!=session) throw new OperationCanceledException();
             };
             object answer=await Task.Run<object>(delegate {
                 check();
@@ -356,8 +418,9 @@ internal sealed partial class Picker : Form {
                 if(what=="paste" || what=="copy") return Clip.Restore(owner,c.Id,text,png,check);
                 return Bridge.Transfer(what,authority,c,text,png);
             });
-            if(old!=epoch || token!=session || !authority.Active) return;
-            if(answer is bool) {
+            if(old!=epoch || !authority.Active || !remote && token!=session) return;
+            if(remote) pendingReceipt=answer;
+            else if(answer is bool) {
                 if((bool)answer) { if(c==current) current=null; if(c==phone) phone=null; }
                 force=true; RefreshHome(); Notice((bool)answer?"已置顶":"已取消置顶");
             } else if(answer is uint) {
@@ -370,14 +433,18 @@ internal sealed partial class Picker : Form {
                     bool same=await Task.Run(()=>Clip.GetClipboardSequenceNumber()==seq);
                     if(session==after) Toast(same?"已复制，请手动粘贴":"剪贴板已更换，未粘贴");
                 }
-            } else if(answer is Card) {
-                phone=(Card)answer; edit.Clear(); Populate(phone.Id); Notice("已取回手机新图");
-            } else Notice((string)answer);
-        } catch { if(old==epoch && token==session) Notice("操作失败，请重试"); }
-        finally { if(remote) transferring=false; else busy=false; }
+            }
+        } catch {
+            if(old==epoch && authority.Active) {
+                if(remote) pendingReceipt="传输失败，请重试";
+                else if(token==session) Notice("操作失败，请重试");
+            }
+        } finally {
+            if(remote) { progress=""; Notice(""); ShowReceipt(); }
+            else busy=false;
+        }
     }
     sealed class Hint : Form {
-        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int size,uint flags);
         internal void Present() {
             int round=2; DwmSetWindowAttribute(Handle,33,ref round,4);
             SetWindowPos(Handle,new IntPtr(-1),0,0,0,0,0x0053); // SHOWWINDOW | NOACTIVATE | NOMOVE | NOSIZE
@@ -409,15 +476,20 @@ internal sealed partial class Picker : Form {
         if(edit.Composing) return base.ProcessCmdKey(ref msg,key);
         switch(key) {
             case Keys.Escape: Dismiss(true); return true;
-            case Keys.Enter: Act("paste"); return true;
+            case Keys.Enter:
+                if(searching && !manual) {
+                    pastePending=true;
+                    if(debounce.Enabled) { debounce.Stop(); Search(); }
+                } else Act("paste");
+                return true;
             case Keys.Up: case Keys.Down: case Keys.PageUp: case Keys.PageDown:
-                SelectRow(index+(key==Keys.Up?-1:key==Keys.Down?1:key==Keys.PageUp?-Page:Page)); return true;
+                SelectRow(index+(key==Keys.Up?-1:key==Keys.Down?1:key==Keys.PageUp?-Page:Page),true); return true;
         }
         return base.ProcessCmdKey(ref msg,key);
     }
     void ScrollBy(int delta) {
         wheel+=delta; int steps=wheel/120; wheel%=120;
-        if(steps!=0) { hover=-1; first=Math.Max(0,Math.Min(rows.Count-Page,first-steps)); SelectRow(index-steps); }
+        if(steps!=0) { hover=-1; first=Math.Max(0,Math.Min(rows.Count-Page,first-steps)); SelectRow(index-steps,true); }
     }
     protected override void OnMouseWheel(MouseEventArgs e) { ScrollBy(e.Delta); }
     int Hit(int x,int y) {
@@ -438,7 +510,7 @@ internal sealed partial class Picker : Form {
         edit.Focus();
         int n=Hit(x,y);
         if(n>=0) {
-            SelectRow(n);
+            SelectRow(n,true);
             if(e.Button==MouseButtons.Left) Act(x>=378?"copy":x>=340?"pin":"paste");
         } else if(e.Button==MouseButtons.Left && y>=534 && y<578) Act(Commands[Math.Min(2,x/145)]);
     }

@@ -332,12 +332,16 @@ class TransferTests(unittest.TestCase):
                                      clip_sync=self.sync))
         self.client = self.phone.PhoneDirect.return_value
         self.client.device = "mock"
+        self.phone.MEDIA_DIRS = {"camera": ["/sdcard/DCIM/Camera"], "screenshot": [
+            f"/sdcard/{base}/{name}" for base in ("Pictures", "DCIM")
+            for name in ("Screenshots", "Screenshot", "截屏", "截图")]}
         self.row = {"text": "模拟文字 ' \" $test\n多行", "event_id": "evt_sample"}
         self.check = Mock()
 
     def test_phone_stdin_bridge_and_sanitized_failure(self):
         shell = self.bridge.Shell.return_value
-        self.assertEqual(remote.transfer("phone", self.row, self.check), "已发给手机")
+        shell.run.return_value = "Broadcast completed: result=0"
+        self.assertEqual(remote.transfer("phone", self.row, self.check), "已提交给手机")
         self.bridge.Shell.assert_called_once_with("mock")
         self.bridge.broadcast.assert_called_once_with(self.row["text"])
         shell.run.assert_called_once_with(self.bridge.broadcast.return_value)
@@ -361,12 +365,20 @@ class TransferTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder, "sample.png")
             Image.new("RGB", (100, 70)).save(path)
-            self.client.ls.side_effect = [
-                dict(entries=[dict(type="file", mtime="2026-12-01", name="old.jpg", path="/old.jpg")]),
-                dict(entries=[dict(type="file", mtime="2026-12-02", name="new.png", local_path=path)])]
+            self.client.media_entries.return_value = [
+                dict(type="file", size=10, mtime="2026-12-01", name="old.jpg", path="/sdcard/DCIM/Camera/old.jpg"),
+                dict(type="file", size=15, mtime="2026-12-02", name="new.png", path="/sdcard/DCIM/截图/new.png")]
+            self.client.received_screenshot.return_value = path
             row = remote.transfer("fetch", None, self.check)
             self.assertEqual(row["image"].size, (100, 70))
+            for directory in self.phone.MEDIA_DIRS["screenshot"] + self.phone.MEDIA_DIRS["camera"]:
+                self.assertIn(directory, self.client.shell.call_args.args[0])
+            self.client.received_screenshot.assert_called_once_with(self.client.media_entries.return_value[1])
             self.client.pull.assert_not_called()
+            self.client.media_entries.return_value[0].update(mtime="2026-12-03")
+            self.client.pull.return_value = {"files": [{"local": path}]}
+            self.assertEqual(remote.transfer("fetch", None, self.check)["image"].size, (100, 70))
+            self.assertEqual(self.client.pull.call_args.args[0], ["/sdcard/DCIM/Camera/old.jpg"])
         self.client.push.return_value = {"status": "ok"}
         self.assertIn("手机下载目录", remote.transfer("phone", row, self.check))
         self.assertFalse(self.client.push.call_args.args[0].exists())
@@ -374,6 +386,15 @@ class TransferTests(unittest.TestCase):
             self.assertIn("已发给笔记本", remote.transfer("laptop", row, self.check))
             self.assertIn("-Path", run.call_args.args[0])
             self.assertNotIn(self.row["text"], str(run.call_args))
+
+    def test_unsupported_newest_never_fetches_an_older_picture(self):
+        photos = self.client.media_entries.return_value = []
+        self.assertIn("没有找到图片", remote.transfer("fetch", None, self.check))
+        photos.append(dict(type="file", name="new.HEIC", size=12, mtime="2026-12-02"))
+        self.assertRegex(remote.transfer("fetch", None, self.check), "HEIC.*不支持")
+        photos.append(dict(type="file", name="old.jpg", size=10, mtime="2026-12-01"))
+        self.assertRegex(remote.transfer("fetch", None, self.check), "HEIC.*不支持")
+        self.client.pull.assert_not_called()
 
 
 class HotkeyTests(unittest.TestCase):

@@ -3,7 +3,8 @@ import io
 import json
 from contextlib import closing
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -75,16 +76,28 @@ def sync_laptop(row, check):
 
 
 def latest_image(phone, folder, check):
-    photos = []
-    for path in ("/sdcard/Pictures/Screenshots", "/sdcard/DCIM/Camera"):
-        check()
-        photos.extend(e for e in phone.ls(path)["entries"] if e["type"] == "file"
-                      and Path(e["name"]).suffix.lower() in {".jpg", ".jpeg", ".png", ".webp"})
-    if not photos:
-        return "手机里没有找到图片"
-    entry = max(photos, key=lambda e: e["mtime"])
+    from phone_direct import MEDIA_DIRS
+
+    # One live listing across all existing folders. A cached index can predate the last screenshot.
+    folders = shlex.join(MEDIA_DIRS["screenshot"] + MEDIA_DIRS["camera"])
     check()
-    path = entry.get("local_path") or phone.pull([entry["path"]], folder)["files"][0]["local"]
+    raw = phone.shell(f'for d in {folders}; do [ -d "$d" ] || continue; '
+                      'find "$d" -mindepth 1 -maxdepth 1 -type f -exec stat -c \'%F|%s|%Y|%n\' {} + || exit 1; done')
+    check()
+    supported = {".jpg", ".jpeg", ".png", ".webp"}
+    formats = supported | {".heic", ".heif", ".avif", ".gif", ".bmp", ".tif", ".tiff", ".dng"}
+    photos = (e for e in phone.media_entries(raw) if e["type"] == "file" and Path(e["name"]).suffix.lower() in formats)
+    entry = max(photos, key=lambda e: e["mtime"], default=None)
+    if entry is None:
+        return "手机里没有找到图片"
+    suffix = Path(entry["name"]).suffix.lower()
+    if suffix not in supported:
+        return f"最新图片是 {suffix[1:].upper()} 格式，暂不支持"
+    if not entry["size"]:
+        return "最新图片为空，请稍后重试"
+    local = phone.received_screenshot(entry) if str(PurePosixPath(entry["path"]).parent) in MEDIA_DIRS["screenshot"] else None
+    check()
+    path = local or phone.pull([entry["path"]], folder)["files"][0]["local"]
     check()
     with Image.open(path) as image:
         return image_row(ImageOps.exif_transpose(image), "手机新图")
@@ -129,7 +142,7 @@ def transfer(target, row, check):
                 with closing(Shell(phone.device)) as shell:
                     check()
                     shell.run(broadcast(row["text"]))  # Existing bridge's stdin pipe.
-                return "已发给手机"
+                return "已提交给手机"
     except (ConnectionError, FileNotFoundError, ImportError):
         return device + "通道未连接"
     except (TimeoutError, subprocess.TimeoutExpired):

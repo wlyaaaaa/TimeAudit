@@ -99,7 +99,8 @@ internal sealed class Lease {
 }
 
 internal sealed class Card {
-    internal string Id, Kind, Preview, Time, Pin, Source;
+    internal string Id, Kind, Preview, Raw, Time, Pin, Source;
+    internal bool Loose;
     internal byte[] Png, Thumb;
     internal int Width, Height;
     internal bool Image { get { return Kind=="image"; } }
@@ -109,6 +110,10 @@ internal sealed class Card {
 internal sealed class History : IDisposable {
     const string lib="winsqlite3.dll";
     delegate int Progress(IntPtr arg);
+    delegate void Scalar(IntPtr ctx,int argc,IntPtr argv);
+    [DllImport(lib,CharSet=CharSet.Unicode,ExactSpelling=true)] static extern int sqlite3_create_function16(IntPtr db,string name,int argc,int encoding,IntPtr data,Scalar fn,IntPtr step,IntPtr final);
+    [DllImport(lib)] static extern IntPtr sqlite3_value_text16(IntPtr value);
+    [DllImport(lib)] static extern void sqlite3_result_int(IntPtr ctx,int n);
     [DllImport(lib)] static extern int sqlite3_open_v2(byte[] name,out IntPtr db,int flags,IntPtr vfs);
     [DllImport(lib)] static extern int sqlite3_close(IntPtr db);
     [DllImport(lib)] static extern int sqlite3_busy_timeout(IntPtr db,int ms);
@@ -171,12 +176,31 @@ internal sealed class History : IDisposable {
         Run("PRAGMA data_version",()=>v=Text(0));
         return v;
     }
+    // SQLite lower() only folds ASCII. Keep the native scan for the common case.
+    static readonly Scalar FindText=delegate(IntPtr ctx,int argc,IntPtr argv) {
+        string content=Marshal.PtrToStringUni(sqlite3_value_text16(Marshal.ReadIntPtr(argv)))??"";
+        string query=Marshal.PtrToStringUni(sqlite3_value_text16(Marshal.ReadIntPtr(argv,IntPtr.Size)));
+        int start=query==null?-1:content.IndexOf(query,StringComparison.OrdinalIgnoreCase);
+        int pos=start+1;
+        // substr() counts code points, not UTF-16 code units.
+        for(int i=0;i<start;i++) if(Char.IsLowSurrogate(content[i])) pos--;
+        sqlite3_result_int(ctx,pos);
+    };
+    internal static List<Card> Rank(IEnumerable<Card> rows,int limit=200) {
+        return rows.OrderBy(c=>c.Loose).ThenByDescending(c=>c.Pin,StringComparer.Ordinal).ThenByDescending(c=>c.Time,StringComparer.Ordinal)
+            .ThenByDescending(c=>c.Id,StringComparer.Ordinal).Take(limit).ToList();
+    }
     internal List<Card> Search(string query,List<Card> cached=null,bool indexedOnly=false,int limit=200) {
         var rows=new List<Card>();
         string[] words=Regex.Matches(query,@"[\p{L}\p{N}_]+").Cast<Match>().Select(m=>"\""+m.Value+"\"").ToArray();
         string fts=words.Length>0 ? String.Join(" AND ",words)+"*" : "";
-        Action add=()=>rows.Add(new Card { Id=Text(0), Time=Text(1), Kind=Text(2), Preview=Regex.Replace(Text(3),@"\s+"," ").Trim(), Pin=Text(4) });
-        const string cols="SELECT e.event_id,e.observed_at_utc,e.payload_type,substr(b.content_text,1,200),";
+        Action add=delegate {
+            string raw=Text(3), kind=Text(2);
+            rows.Add(new Card { Id=Text(0), Time=Text(1), Kind=kind, Raw=raw, Preview=Regex.Replace(raw,@"\s+"," ").Trim(), Pin=Text(4),
+                Loose=query!="" && (kind=="image"?raw.IndexOf(query,StringComparison.OrdinalIgnoreCase)<0:Text(5)=="0") });
+        };
+        const string fields="SELECT e.event_id,e.observed_at_utc,e.payload_type,";
+        const string cols=fields+"substr(b.content_text,1,200),";
         const string where=" JOIN blobs b ON b.blob_id=e.blob_id WHERE e.event_kind='observation' AND e.observation_kind<>'history_restore'";
         if(query=="") {
             Run(cols+"p.pinned_at FROM clipboard_pins p CROSS JOIN events e USING(event_id)"+where+" ORDER BY p.pinned_at DESC LIMIT 200",add);
@@ -190,19 +214,25 @@ internal sealed class History : IDisposable {
                 (since==null?"":" AND e.observed_at_utc>?")+" ORDER BY e.observed_at_utc DESC,e.event_id DESC LIMIT "+limit,
                 add,since==null?new object[0]:new object[]{since});
         } else if(!indexedOnly || fts!="") {
-            // Scan the contiguous FTS content once, not a random blob lookup per historical event.
-            string matches=indexedOnly?"SELECT event_id FROM content_fts WHERE content_fts MATCH ?1 ORDER BY rowid DESC LIMIT 200":
-                "SELECT event_id FROM content_fts WHERE instr(lower(content),lower(?1))>0"+
-                (fts==""?"":" UNION SELECT event_id FROM content_fts WHERE content_fts MATCH ?2");
-            Run(cols+"p.pinned_at FROM ("+matches+") m CROSS JOIN events e USING(event_id) LEFT JOIN clipboard_pins p USING(event_id)"+
-                where+" ORDER BY p.pinned_at DESC,e.observed_at_utc DESC,e.event_id DESC LIMIT 200",add,
-                indexedOnly?new object[]{fts}:fts==""?new object[]{query}:new object[]{query,fts});
+            string pos="instr(lower(content),lower(?1))";
+            if(query.Any(c=>c>127 && Char.ToLowerInvariant(c)!=Char.ToUpperInvariant(c))) {
+                if(sqlite3_create_function16(db,"find_text",2,4,IntPtr.Zero,FindText,IntPtr.Zero,IntPtr.Zero)!=0) throw new IOException();
+                pos="find_text(content,?1)";
+            }
+            // Rank before LIMIT, using the full text even when the hit lies beyond the home preview.
+            string hits="SELECT event_id,"+pos+" AS pos FROM content_fts WHERE ";
+            string tokens=hits+"content_fts MATCH ?2";
+            string matches=indexedOnly?tokens+" AND pos>0 ORDER BY rowid DESC LIMIT 200":
+                hits+"pos>0"+(fts==""?"":" UNION "+tokens);
+            Run(fields+"CASE WHEN m.pos>13 THEN '…'||substr(b.content_text,m.pos-12,200) ELSE substr(b.content_text,1,200) END,p.pinned_at,m.pos"+
+                " FROM ("+matches+") m CROSS JOIN events e USING(event_id) LEFT JOIN clipboard_pins p USING(event_id)"+
+                where+" ORDER BY m.pos=0,p.pinned_at DESC,e.observed_at_utc DESC,e.event_id DESC LIMIT 200",add,
+                fts==""?new object[]{query}:new object[]{query,fts});
         }
         Run(@"SELECT i.event_id,i.observed_at_utc,'image','图片 ('||width||' × '||height||')',p.pinned_at
               FROM clipboard_images i LEFT JOIN clipboard_pins p USING(event_id)
               WHERE instr('图片('||width||'×'||height||')',?1)>0",add,query.Replace(" ","").ToLowerInvariant().Replace('x','×'));
-        return rows.OrderByDescending(c=>c.Pin,StringComparer.Ordinal).ThenByDescending(c=>c.Time,StringComparer.Ordinal)
-            .ThenByDescending(c=>c.Id,StringComparer.Ordinal).Take(limit).ToList();
+        return Rank(rows,limit);
     }
     internal byte[] Image(Card c,bool small) {
         byte[] result=small?c.Thumb:c.Png;
