@@ -29,6 +29,7 @@ Python 消费方调用 `read_activity(after_datetime, until_datetime, automation
 每个块包含自身区间、查询耗时、`coverage`、`anomalies`、`groups`。每组以 source/process_name/state 分开，返回观察时长的区间并集、原行时长之和、行数、开放行数、窗口模式、首尾观察时刻和至多两个代表原件主键。完整原件集合可用组条件和区间重新定位；代表主键不是完整原件清单。跨块行可重复计数，因此块行数相加表示读取行数，不能声称唯一会话总数。代码默认不选窗口标题、命令行、路径或正文；具体问题确需原上下文时由 TimeAudit 所属读取流程按主键另取。
 
 - `foreground` 来自 `fact_process_context` 的 `is_foreground=1`。闭合会话使用起止时间裁切；`duration_ms` 与起止时间差超过 1 秒时记录异常。开放会话不外推，单列数量；窗口前已存在的开放行由 `unclosed_before_window_count` 提示，不能把旧未闭合行当作整个请求区间都在活动。
+- 整段摘要 `read_activity_summary` 按原件主键去重。前一批读到前台会话未结束或起止相同，后续批次读到同一行补写的结束时刻，就用补全的起止时间算一次。始终没补全的行不计时。
 - `ahk` 来自 `app_usage_logs` 的 start_time 与 duration_seconds。状态包括 physical_idle、display_off、lock、sleep、collection_gap、no_foreground_response、foreground_hung、capture_unknown；其他行为仅称 app_observed。
 - 当前 AHK 从首次观测到键鼠（含串流）和 XInput 手柄都满 120 秒无操作且系统没有音频输出时开始算暂离。此前两分钟和音频豁免期间保留原状态，不倒扣，也不重算旧记录。手柄按键、按住控制或超过死区的摇杆／扳机算活动。逐条记录不保存输入来源、音频豁免标志或历史采集器版本，因此不能从 app_observed 倒推出有物理输入，也不能用当前判定方法反推历史。`Idle` 是无前台响应，`System_Idle` 对应用户暂离。
 - 每组分别做区间并集；同源重叠通过 `overlapping_row_seconds` 提示。它表示重复累计的时长，不是独立重叠墙钟时长。AHK 的 cross_state_overlap_seconds 同理。两来源、不同应用之间都不可直接相加为本人时间。

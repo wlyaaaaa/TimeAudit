@@ -825,6 +825,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
     retention = query_fn(RANGE_SQL, after, until)[0]
     sql_seconds += time.monotonic()-tick
     seen = set()
+    pending = {}
     batch_count = 0
 
     def read_batch(start, end):
@@ -845,9 +846,16 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
         batch_count += 1
         for row in batch:
             key = (row["source"], tuple(sorted(row["id"].items())))
-            if key not in seen:
-                seen.add(key)
-                yield row
+            if key in seen:
+                continue
+            # A later batch can see the exact end replayed over an open row
+            # or the zero-length placeholder left by a collector restart.
+            if row["source"] == "foreground" and row.get("end") in (None, row["start"]):
+                pending[key] = row
+                continue
+            pending.pop(key, None)
+            seen.add(key)
+            yield row
 
     def iter_rows():
         cursor = after
@@ -855,6 +863,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
             end = min(cursor+dt.timedelta(days=7), until)
             yield from read_batch(cursor, end)
             cursor = end
+        yield from pending.values()
 
     summary = _period_summary(iter_rows(), after, until, automation, top_n)
     verify()
@@ -863,7 +872,7 @@ def read_activity_summary(after, until, *, automation=(), top_n=10, query_fn=que
             "observation": {"queried_at_utc": format_utc(dt.datetime.now(UTC)),
                             "reader_elapsed_seconds": round(time.monotonic()-started, 3),
                             "query_elapsed_seconds": round(sql_seconds, 3),
-                            "sql_batch_count": batch_count, "native_row_count": len(seen),
+                            "sql_batch_count": batch_count, "native_row_count": len(seen) + len(pending),
                             "retained_start_bounds": retention,
                             "retention_completeness": "unknown; bounds do not prove continuous collection",
                             "snapshot": "independent read-only queries; open sessions can later close"},
