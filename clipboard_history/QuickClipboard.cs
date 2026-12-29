@@ -12,6 +12,7 @@ using System.Windows.Forms;
 
 internal sealed class SearchEdit : TextBox {
     internal bool Composing;
+    internal void Prepare() { if(!IsHandleCreated) CreateHandle(); }
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] internal static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr w,string l);
     protected override void OnHandleCreated(EventArgs e) {
         base.OnHandleCreated(e);
@@ -31,16 +32,24 @@ internal sealed partial class Picker : Form {
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point p,int flags);
     [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr mon,int type,out uint x,out uint y);
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h,int key,ref int value,int size);
-    [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr h,ref Padding margins);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h,IntPtr rect,IntPtr region,uint flags);
     [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h,int index);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd,uint cmd);
     [StructLayout(LayoutKind.Sequential)] struct WindowRect { internal int left,top,right,bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd,out WindowRect rect);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr hwnd,int key,out int value,int size);
     const int TopmostStyle=0x8;
+    // Form.TopMost makes SetVisibleCore call FocusActiveControlInternal even with
+    // ShowWithoutActivation. Keep the native style without that managed side effect.
     protected override CreateParams CreateParams {
         get { var p=base.CreateParams; p.ExStyle|=TopmostStyle; return p; }
+    }
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override void OnHandleCreated(EventArgs e) {
+        base.OnHandleCreated(e);
+        int round=2;
+        DwmSetWindowAttribute(Handle,33,ref round,4); // DWMWA_WINDOW_CORNER_PREFERENCE
     }
     sealed class Controller : NativeWindow {
         internal readonly Picker window;
@@ -64,7 +73,7 @@ internal sealed partial class Picker : Form {
     }
 
     readonly Controller controller;
-    readonly SearchEdit edit=new SearchEdit { BorderStyle=BorderStyle.None, MaxLength=512, ForeColor=Color.FromArgb(32,33,36) };
+    readonly SearchEdit edit=new SearchEdit { BorderStyle=BorderStyle.None, MaxLength=512, BackColor=Color.White, ForeColor=Color.FromArgb(32,33,36) };
     readonly System.Windows.Forms.Timer poll=new System.Windows.Forms.Timer { Interval=1000 };
     readonly System.Windows.Forms.Timer debounce=new System.Windows.Forms.Timer { Interval=50 };
     readonly System.Windows.Forms.Timer blur=new System.Windows.Forms.Timer { Interval=180 };
@@ -89,11 +98,12 @@ internal sealed partial class Picker : Form {
 
     Picker() {
         Text="TimeAudit 快捷剪贴板";
-        FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false; TopMost=true;
+        FormBorderStyle=FormBorderStyle.None; ShowInTaskbar=false;
         AutoScaleMode=AutoScaleMode.None; StartPosition=FormStartPosition.Manual;
         DoubleBuffered=true; BackColor=Color.FromArgb(247,248,250);
         Controls.Add(edit);
         edit.Visible=false;
+        edit.GotFocus+=delegate { ShowReceipt(); };
         edit.TextChanged+=delegate {
             debounce.Stop(); revision++; first=index=0; manual=pastePending=false;
             query=String.IsNullOrWhiteSpace(edit.Text)?"":edit.Text;
@@ -115,11 +125,11 @@ internal sealed partial class Picker : Form {
         };
         blur.Tick+=delegate { blur.Stop(); if(Visible && !verifying && !FocusedWindow()) Dismiss(false); };
         receipt.Tick+=delegate { Notice(""); };
-        int round=2; var margins=new Padding(1);
-        DwmSetWindowAttribute(Handle,33,ref round,4);
-        DwmExtendFrameIntoClientArea(Handle,ref margins);
-        controller=new Controller(this);
         Arrange();
+        // RefreshHome posts its preview here. Create both HWNDs while still hidden.
+        if(!IsHandleCreated) CreateHandle();
+        edit.Prepare();
+        controller=new Controller(this);
         poll.Start(); Watch();
     }
     protected override void OnFormClosed(FormClosedEventArgs e) {
@@ -155,25 +165,35 @@ internal sealed partial class Picker : Form {
         home=new List<Card>(); rows=new List<Card>(); phone=current=null; pendingReceipt=null;
         foreach(var photo in photos.Values) photo.Dispose();
         photos.Clear(); loading.Clear(); edit.Clear(); edit.ClearUndo(); edit.Visible=value!=null;
-        if(value!=null && Visible) edit.Focus();
+        if(value!=null && Visible && ContainsFocus) edit.Focus();
         first=index=0; Notice("");
     }
     static Func<IntPtr> foreground=Target.GetForegroundWindow;
+    static Func<IntPtr,bool> requestForeground=Target.SetForegroundWindow;
     bool FocusedWindow() {
         return foreground()==Handle && ContainsFocus;
+    }
+    // Z order can change between calls. On an unstable chain, raise rather than hide.
+    static bool Uncovered(IntPtr h,Func<IntPtr,uint,IntPtr> next,Predicate<IntPtr> covers) {
+        var seen=new HashSet<IntPtr> { h };
+        for(int i=0;i<512;i++) {
+            h=next(h,3); // GW_HWNDPREV
+            if(h==IntPtr.Zero) return true;
+            if(!seen.Add(h) || covers(h)) return false;
+        }
+        return false;
     }
     bool Presented() {
         if(!Visible || !FocusedWindow() || (GetWindowLongW(Handle,-20)&TopmostStyle)==0) return false;
         // A non-activating topmost window can cover the picker without changing the foreground.
         int x=Left+Width/2,y=Top+Height/2;
-        for(IntPtr h=GetWindow(Handle,3);h!=IntPtr.Zero;h=GetWindow(h,3)) { // GW_HWNDPREV
+        return Uncovered(Handle,GetWindow,delegate(IntPtr h) {
             WindowRect r; int cloaked;
             const int visible=0x10000000, minimized=0x20000000, transparent=0x20;
-            if((GetWindowLongW(h,-16)&(visible|minimized))==visible && (GetWindowLongW(h,-20)&transparent)==0 && GetWindowRect(h,out r) &&
+            return (GetWindowLongW(h,-16)&(visible|minimized))==visible && (GetWindowLongW(h,-20)&transparent)==0 && GetWindowRect(h,out r) &&
                 x>=r.left && x<r.right && y>=r.top && y<r.bottom &&
-                (DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked==0)) return false;
-        }
-        return true;
+                (DwmGetWindowAttribute(h,14,out cloaked,4)!=0 || cloaked==0);
+        });
     }
     async void Toggle(IntPtr previous) {
         if(opening) return;
@@ -197,18 +217,26 @@ internal sealed partial class Picker : Form {
         }
         if(current!=null && sequence!=seq) { current=null; Populate(null); }
         Arrange();
-        if(!Visible) first=index=0;
         hover=-1;
-        opened=Stopwatch.GetTimestamp(); opening=false;
-        Show(); TopMost=true;
-        SetWindowPos(Handle,new IntPtr(-1),Left,Top,Width,Height,0x0040); // HWND_TOPMOST, SWP_SHOWWINDOW
-        Target.SetForegroundWindow(Handle); Activate();
-        if(lease!=null) edit.Focus();
-        // If activation never happened Windows will not send a subsequent WA_INACTIVE.
-        if(!FocusedWindow()) { blur.Interval=350; blur.Start(); }
+        // Show used to synchronously activate the EDIT before the first client paint.
+        // Prepare the cache while hidden, then flush both HWNDs before asking for focus.
+        if(!Visible) { first=index=0; HomeFrame(); }
+        opened=Stopwatch.GetTimestamp();
+        if(!Visible) Show();
+        if(token!=session || !Visible) return;
+        SetWindowPos(Handle,new IntPtr(-1),0,0,0,0,0x13); // TOPMOST, NOMOVE | NOSIZE | NOACTIVATE
+        RedrawWindow(Handle,IntPtr.Zero,IntPtr.Zero,0x185); // INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW
+        if(token!=session || !Visible) return;
+        opening=false;
+        poll.Interval=200;
+        if(!FocusedWindow()) {
+            // Keep pumping messages even if Windows delays the foreground handoff.
+            blur.Interval=350; blur.Start();
+            var hwnd=Handle;
+            ThreadPool.QueueUserWorkItem(delegate { if(token==session) requestForeground(hwnd); });
+        }
         if(transferring) Notice("");
         ShowReceipt();
-        Update(); poll.Interval=200;
         if(lease!=null) { RefreshHome(); if(seq!=sequence) ReadCurrent(); }
     }
     void Dismiss(bool restore) {
@@ -220,12 +248,15 @@ internal sealed partial class Picker : Form {
     protected override void WndProc(ref Message m) {
         base.WndProc(ref m);
         if(m.Msg==6 && Visible) {
-            blur.Stop();
-            if((m.WParam.ToInt64()&65535)==0 && !verifying) {
+            if((m.WParam.ToInt64()&65535)!=0) {
+                // WA_ACTIVE may arrive after the worker returns, even without actual foreground.
+                if(foreground()==Handle) blur.Stop();
+            } else if(!verifying) {
+                blur.Stop();
                 pastePending=false;
                 int left=180-(int)((Stopwatch.GetTimestamp()-opened)*1000/Stopwatch.Frequency);
-                if(left>0) { blur.Interval=left; blur.Start(); }
-                else Dismiss(false);
+                // Hide outside WM_ACTIVATE, after a possible focus change has settled.
+                blur.Interval=Math.Max(1,left); blur.Start();
             }
         }
     }
@@ -555,20 +586,28 @@ internal sealed partial class Picker : Form {
         if(frame!=null) frame.Dispose();
         frame=null;
     }
-    protected override void OnPaint(PaintEventArgs e) {
+    Bitmap HomeFrame() {
         if(lease!=null && lease.Active && index==0 && hover<0 && query=="" && message=="" && rows.Count==home.Count &&
             home.Count>0 && home.Take(Page).All(c=>!c.Image || photos.ContainsKey(c.Id))) {
             long minute=DateTime.UtcNow.Ticks/TimeSpan.TicksPerMinute;
             if(frame==null || frameMinute!=minute || frame.Size!=ClientSize) {
                 DropFrame(); frameMinute=minute;
-                frame=new Bitmap(Width,Height,System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                frame=new Bitmap(ClientSize.Width,ClientSize.Height,System.Drawing.Imaging.PixelFormat.Format32bppRgb);
                 using(var surface=Graphics.FromImage(frame)) DrawPage(surface);
             }
-            e.Graphics.DrawImageUnscaled(frame,0,0);
-        } else DrawPage(e.Graphics);
+            return frame;
+        }
+        return null;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+        var image=HomeFrame();
+        if(image==null) DrawPage(e.Graphics);
+        else e.Graphics.DrawImageUnscaled(image,0,0);
     }
     void DrawPage(Graphics g) {
-        g.Clear(BackColor); g.ScaleTransform(zoom,zoom);
+        g.Clear(BackColor);
+        using(var edge=new Pen(Line)) g.DrawRectangle(edge,0,0,ClientSize.Width-1,ClientSize.Height-1);
+        g.ScaleTransform(zoom,zoom);
         g.SmoothingMode=SmoothingMode.AntiAlias; g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         if(lease==null || !lease.Active) {
             Box(g,UnlockBox,Green,Green);

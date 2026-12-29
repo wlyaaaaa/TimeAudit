@@ -88,8 +88,60 @@ internal sealed partial class Picker {
     [DllImport("user32.dll")] static extern IntPtr GetFocus();
     [DllImport("user32.dll")] static extern IntPtr GetActiveWindow();
     bool Above(IntPtr other) {
-        for(IntPtr h=GetWindow(other,3);h!=IntPtr.Zero;h=GetWindow(h,3)) if(h==Handle) return true;
+        int steps=0;
+        for(IntPtr h=GetWindow(other,3);h!=IntPtr.Zero && steps++<512;h=GetWindow(h,3)) if(h==Handle) return true;
         return false;
+    }
+    static void CheckZOrder() {
+        int steps=0;
+        Assert(!Uncovered((IntPtr)1,delegate {
+            if(++steps>3) throw new Exception("Z-order cycle");
+            return (IntPtr)(steps==2?3:2);
+        },h=>false) && steps==3,"cycle must raise");
+        steps=0;
+        Assert(!Uncovered((IntPtr)1,delegate {
+            if(++steps>512) throw new Exception("unbounded Z-order scan");
+            return (IntPtr)(steps+1);
+        },h=>false) && steps==512,"unstable order must raise");
+        Smoke.Log("z_order_cycle=bounded z_order_limit="+steps);
+    }
+    void CheckFirstOpen(string station,string ahk,IntPtr previous) {
+        Assert(!Visible && edit.IsHandleCreated,"edit not prewarmed");
+        var imports=typeof(Picker).GetMethods(System.Reflection.BindingFlags.Static|System.Reflection.BindingFlags.NonPublic)
+            .Select(m=>Attribute.GetCustomAttribute(m,typeof(DllImportAttribute)) as DllImportAttribute);
+        Assert(!imports.Any(i=>i!=null && i.EntryPoint=="DwmExtendFrameIntoClientArea"),"glass frame on GDI client");
+        var activate=requestForeground;
+        using(var pending=new ManualResetEventSlim())
+        using(var resume=new ManualResetEventSlim()) {
+            requestForeground=delegate(IntPtr h) {
+                pending.Set();
+                return resume.Wait(4000) && activate(h);
+            };
+            try {
+                Assert(Smoke.Launch(station,true,ahk)==0,"AHK message");
+                Until(()=>pending.IsSet,"foreground request");
+                bool pumped=false;
+                BeginInvoke(new Action(()=>pumped=true));
+                Until(()=>pumped,"message pump during foreground wait");
+                Assert(GetActiveWindow()==previous && !ContainsFocus,"activated before initial paint");
+                // IsWindowVisible also checks the desktop, hidden on this station. Check both HWNDs themselves.
+                const int visible=0x10000000;
+                Assert((GetWindowLongW(Handle,-16)&visible)!=0 && (GetWindowLongW(edit.Handle,-16)&visible)!=0 &&
+                    edit.Visible && ClientRectangle.Contains(edit.Bounds),"native window visibility");
+                Assert(frame!=null && frame.PixelFormat==PixelFormat.Format32bppRgb && frame.Size==ClientSize,"opaque first page");
+                Assert(frame.GetPixel(S(6),S(70)).ToArgb()==Color.FromArgb(247,248,250).ToArgb() &&
+                    frame.GetPixel(S(18),S(110)).ToArgb()==Green.ToArgb() &&
+                    frame.GetPixel(S(275),S(39)).ToArgb()==Color.White.ToArgb(),"first page colors");
+                using(var box=new Bitmap(edit.Width,edit.Height)) {
+                    edit.DrawToBitmap(box,edit.ClientRectangle);
+                    Assert(box.GetPixel(box.Width-6,box.Height/2).ToArgb()==Color.White.ToArgb(),"native edit background");
+                }
+                Smoke.Log("before_activation=visible first_frame="+frame.Width+"x"+frame.Height+" rgb=opaque edit=white pump=responsive");
+            } finally {
+                resume.Set(); requestForeground=activate;
+            }
+            Until(()=>Visible && edit.Focused,"first open");
+        }
     }
     [DllImport("user32.dll")] static extern bool EnumThreadWindows(uint tid,Visit visit,IntPtr param);
     delegate bool Visit(IntPtr h,IntPtr param);
@@ -218,8 +270,8 @@ internal sealed partial class Picker {
             var functions=File.ReadAllText(ahk).Replace("TimeAudit.QuickClipboard",NameKey);
             File.WriteAllText(ahk,"#Requires AutoHotkey v2.0\n#NoTrayIcon\nglobal quickExe := \"\"\n"+functions+
                 "\nShowQuickClipboard("+sink.Handle.ToInt64()+")\n",Encoding.UTF8);
-            Assert(Smoke.Launch(station,true,ahk)==0,"AHK message");
-            Until(()=>Visible && edit.Focused,"first open");
+            CheckZOrder();
+            CheckFirstOpen(station,ahk,sink.Handle);
             Smoke.Log("AHK_v2_controller=pass");
             Assert(GetActiveWindow()==Handle && GetFocus()==edit.Handle,"edit focus");
             // The non-input desktop has no system foreground. Observe its actual active window instead.
@@ -346,7 +398,7 @@ internal sealed partial class Picker {
             edit.Text="会议"; string real=Lease.Path;
             Lease.Path=Path.Combine(Smoke.Folder,"locked.json");
             Until(()=>lease==null && rows.Count==0 && !edit.Visible && edit.Text=="" && photos.Count==0,"fail closed");
-            Assert(!busy && home.Count==0,"locked cache");
+            Assert(!busy && home.Count==0 && frame==null,"locked cache");
             Lease.Path=Path.Combine(Smoke.Folder,"missing.json");
             Assert(Lease.Read()==null,"missing state");
             Lease.Path=Path.Combine(Smoke.Folder,"expired.json");

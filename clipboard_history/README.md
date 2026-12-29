@@ -48,7 +48,9 @@
 - 「取手机新图」扫描手机常用截图目录与相机目录取最近一张图片并选中，可复制、置顶或发送；若最新一张是 HEIC/HEIF/AVIF 等暂不支持的格式会直接提示格式，不悄悄回退到旧图。图片发往手机下载目录或笔记本剪贴板，临时文件用完即清。锁定清空当前预览、缩略图和搜索结果。
 - 跨端发送和取图时，写入请求、等待子进程退出和读完输出合计最多等 120 秒。超时会提示并恢复操作。发送超时后可先查看对端是否收到，避免重复发送。
 
-部署时在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`，用系统 .NET Framework 4 的 64 位编译器生成本机程序。安装脚本只编译，不启动、停止或重载进程。更新前须先退出旧版 QuickClipboard.exe。热键入口变动后由维护者按部署安排重载 TimeAudit.ahk。旧的 quick_popover.py 仅留作回归对照。
+部署时在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`，用系统 .NET Framework 4 的 64 位编译器生成本机程序。安装脚本只编译，不启动、停止或重载进程。更新前须先退出旧版 QuickClipboard.exe。只更新浮窗时，由现有 TimeAudit.ahk 在下次呼出时以相同权限拉起新版，保留向管理员窗口粘贴的能力。热键入口变动后由维护者按部署安排重载 TimeAudit.ahk。旧的 quick_popover.py 仅留作回归对照。
+
+浮窗预建主窗和搜索框，先画不透明的首页，再申请焦点。置顶由原生窗口样式和不激活的 SetWindowPos 完成。保留 ShowWithoutActivation 的同时须让 Form.TopMost 保持默认值，否则 .NET Framework 的 Show 仍会同步聚焦搜索框，激活卡住时首帧就画不出来。
 
 后台用系统 winsqlite3 只读查库，库位置先看 `PERSONALOS_CLIPBOARD_DATA_ROOT`，否则取 PCConfig 机器登记。只在手动切换图钉时开写连接。按主库和 WAL 文件时间及数据库变更编号刷新最近记录，查询和解图均在后台。原生窗口直接按共享 v9 状态、开机时间和两种时钟判断解锁期。锁定、过期、状态缺失或无法识别时只显示解锁入口。只有点解锁才启动验证，只有点底栏跨端按钮才调用项目虚拟环境的 `clipboard_history.quick_transfer`，内容通过标准输入输出传递。
 
@@ -62,7 +64,7 @@ python -m compileall -q clipboard_history
 pwsh -NoProfile -File .\clipboard_history\QuickClipboard.test.ps1 -Render "$env:TEMP\QuickClipboard-render"
 ```
 
-原生测试在非交互窗口站的隐藏桌面运行，全部使用独立样本库、系统壁纸和隔离剪贴板，验证搜索、缩略图解码、置顶、恢复、焦点与置顶遮挡恢复、截图及 50 次开关，不读取真实剪贴板历史库。可用 `-Python` 指定项目虚拟环境。实际输入法选词、系统热键与外部程序收键须在交互桌面另验。
+原生测试在非交互窗口站的隐藏桌面运行，使用独立样本库、系统壁纸和隔离剪贴板，不读取真实剪贴板历史库。测试会暂停前台申请，检查首帧像素、搜索框和消息响应，模拟环形窗口顺序，验证搜索、缩略图解码、置顶、恢复、焦点与遮挡恢复、截图及 50 次开关。可用 `-Python` 指定项目虚拟环境。隐藏桌面无法验证实际桌面合成、HDR 与串流画面。实际输入法选词、系统热键与外部程序收键也须在交互桌面另验。
 
 `test_personal_access` 使用已安装 B2 纯判定代码、合成状态文件与界面替身，不打开真实窗口或历史库；
 覆盖已有期复用、四选一结果回读、取消、到期/锁定清屏与迟到结果丢弃。
