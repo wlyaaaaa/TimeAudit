@@ -31,11 +31,12 @@ SetTimer(SampleGamepadInput, 50)
 SetTimer(CaptureActiveWindow, -2000, 1)
 
 #UseHook
-^!+v:: {
+#v:: {
     if hwnd := WinExist("TimeAudit 快捷剪贴板 ahk_class TkTopLevel")
         WinClose(hwnd)
     else {
-        try Run('"' A_ScriptDir '\.venv\Scripts\pythonw.exe" -B -m clipboard_history.quick_popover', A_ScriptDir)
+        prev_hwnd := WinExist("A")
+        try Run('"' A_ScriptDir '\.venv\Scripts\pythonw.exe" -B -m clipboard_history.quick_popover --previous-window ' prev_hwnd, A_ScriptDir)
         catch
             TrayTip("无法启动快捷剪贴板", "TimeAudit")
     }

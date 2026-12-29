@@ -4,17 +4,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import ctypes
 from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
 import tkinter as tk
 from tkinter.font import Font
-from PIL import ImageTk
+from PIL import Image, ImageTk
 
+from .paste import PasteTarget
 from .paths import runtime_paths
 from .personal_access import SharedPersonalAccess, permitted
 from .quick_transfer import TOOLS, clip, copy_image, current_image, transfer
-from .storage import ReadOnlyClipboardStore
+from .storage import ReadOnlyClipboardStore, toggle_pin
 
 CHINA = timezone(timedelta(hours=8))
 INK, GRAY, GREEN = "#202124", "#65686e", "#00A650"
@@ -51,7 +53,9 @@ def caption(row):
     when = datetime.fromisoformat(row["observed_at_utc"].replace("Z", "+00:00")).astimezone(CHINA)
     mins = int((datetime.now(CHINA) - when).total_seconds() // 60)
     age = "刚刚" if mins < 1 else f"{mins} 分钟前" if mins < 60 else when.strftime("%m-%d %H:%M")
-    kind = {"url": "链接", "file_paths": "文件路径"}.get(row["payload_type"], "文本")
+    kind = {"url": "链接", "file_paths": "文件路径", "image": "图片"}.get(row["payload_type"], "文本")
+    if kind == "图片":
+        return age
     return f"{kind} · {age}"
 
 
@@ -63,9 +67,11 @@ def database_path(root):
 
 
 class Popover(tk.Tk):
-    def __init__(self, root=None):
+    def __init__(self, root=None, prev_hwnd=None):
+        self.target = PasteTarget(prev_hwnd)
         super().__init__()
         self.withdraw()
+        self.owner_hwnd = self.winfo_id()
         self.title("TimeAudit 快捷剪贴板")
         self.overrideredirect(True)
         self.attributes("-topmost", True, "-transparentcolor", "#f0f1f2")
@@ -76,7 +82,9 @@ class Popover(tk.Tk):
         self.pool = ThreadPoolExecutor(max_workers=3)
         self.jobs, self.rows, self.lease = {}, [], None
         self.picture = self.photo = self.timer = None
+        self.thumbs = {}
         self.message = ""
+        self.select_after_search = None
         self.index = self.first = 0
         self.body = Font(self, family="Microsoft YaHei UI", size=-17)
         self.c = tk.Canvas(self, bg="#f0f1f2", highlightthickness=0)
@@ -88,8 +96,9 @@ class Popover(tk.Tk):
                                 font=("Microsoft YaHei UI", -16), command=self.verify)
         self.query.trace_add("write", self.search)
         self.c.bind("<Button-1>", self.click)
+        self.c.bind("<Button-3>", self.click)
         self.bind("<Escape>", self.close)
-        self.bind("<Return>", lambda e: self.act("copy"))
+        self.bind("<Return>", lambda e: self.act("paste"))
         self.bind("<Up>", lambda e: self.move(-1))
         self.bind("<Down>", lambda e: self.move(1))
         self.bind("<MouseWheel>", lambda e: self.move(-1 if e.delta > 0 else 1))
@@ -110,6 +119,10 @@ class Popover(tk.Tk):
 
     def close(self, event=None):
         self.lease = None
+        self.thumbs.clear()
+        self.photo = self.picture = None
+        self.rows.clear()
+        self.jobs.clear()
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.destroy()
 
@@ -125,6 +138,10 @@ class Popover(tk.Tk):
 
     def reset(self, lease):
         self.lease = self.picture = self.photo = None
+        if self.timer:
+            self.after_cancel(self.timer)
+            self.timer = None
+        self.thumbs.clear()
         for future in self.jobs.values():
             future.cancel()
         self.jobs.clear()
@@ -156,7 +173,9 @@ class Popover(tk.Tk):
 
     def search(self, *_):
         if self.lease:
+            self.select_after_search = None
             self.rows = []
+            self.thumbs.clear()
             self.index = self.first = 0
             self.submit("search", self.read, self.query.get().strip(), None)
             self.draw()
@@ -164,9 +183,9 @@ class Popover(tk.Tk):
     def read(self, query, event_id, check):
         with closing(ReadOnlyClipboardStore(database_path(self.root))) as store:
             check()
-            if event_id:
-                return store.get_event(event_id)
-            return store.search(query=query, prefix=True, include_restores=False, limit=200)
+            result = store.quick_detail(event_id) if event_id else store.quick_search(query)
+            check()
+            return result
 
     def poll(self):
         if self.auth and self.auth.done():
@@ -186,17 +205,30 @@ class Popover(tk.Tk):
                     break
                 if name == "search":
                     self.rows = result
+                    if self.picture and any(r["event_id"] == self.picture["event_id"] for r in result):
+                        self.picture = self.photo = None
+                    if self.select_after_search:
+                        for i, row in enumerate(self.items()):
+                            if row["event_id"] == self.select_after_search:
+                                self.move(i - self.index)
+                                break
+                        self.select_after_search = None
+                elif isinstance(result, bool):
+                    self.search()
+                    self.notice("已置顶" if result else "已取消置顶")
+                elif isinstance(result, tuple):
+                    return self.paste(result[1])
                 elif name == "image" or isinstance(result, dict):
-                    if name == "image" and (not result or self.picture):
+                    if name == "image" and (not result or self.picture or any(
+                            r["event_id"] == result["event_id"] for r in self.rows)):
                         continue
-                    self.slot = 4 if name == "image" else 0
+                    self.slot = self.index + 1 if name == "image" and self.index else 0
                     self.picture = result
                     self.photo = ImageTk.PhotoImage(result["thumbnail"], master=self)
                     if name == "action":
                         self.query.set("")
+                        self.select_after_search = result["event_id"]
                         self.notice("已取回手机新图")
-                    elif self.index >= self.slot and not self.query.get():
-                        self.move(1)
                 elif result == "copied":
                     return self.close()
                 else:
@@ -207,9 +239,13 @@ class Popover(tk.Tk):
             self.draw()
         self.after(90, self.poll)
 
+    def picture_slot(self):
+        return max(self.slot, sum(bool(r.get("pinned_at")) for r in self.rows))
+
     def items(self):
         if self.picture and not self.query.get() and "search" not in self.jobs:
-            return [*self.rows[:self.slot], self.picture, *self.rows[self.slot:]]
+            slot = self.picture_slot()
+            return [*self.rows[:slot], self.picture, *self.rows[slot:]]
         return self.rows
 
     def move(self, step):
@@ -228,9 +264,9 @@ class Popover(tk.Tk):
             if index < len(self.items()):
                 self.index = index
                 self.draw()
-                if event.x >= 368:
-                    self.act("copy")
-        elif 535 <= event.y < 574:
+                if event.num == 1:
+                    self.act("copy" if event.x >= 378 else "pin" if event.x >= 340 else "paste")
+        elif event.num == 1 and 535 <= event.y < 574:
             self.act(ACTIONS[min(2, event.x // 145)][0])
 
     def act(self, target):
@@ -245,16 +281,37 @@ class Popover(tk.Tk):
         self.draw()
 
     def perform(self, target, row, check):
-        if row and "event_id" in row:
+        if target == "pin":
+            return toggle_pin(database_path(self.root), row, check)
+        if row and "image" not in row:
             row = self.read(None, row["event_id"], check)
             check()
-        if target != "copy":
+        if target not in ("copy", "paste"):
             return transfer(target, row, check)
         if "image" in row:
-            copy_image(row["image"], check)
+            _, sequence = copy_image(row["image"], check, row["event_id"], self.owner_hwnd)
         else:
-            clip.restore_text(row["event_id"], row["text"])
-        return "copied"
+            _, sequence = clip.restore_text(row["event_id"], row["text"], check=check, hwnd=self.owner_hwnd)
+        return ("paste", sequence) if target == "paste" else "copied"
+
+    def paste(self, sequence):
+        self.unbind("<FocusOut>")
+        self.withdraw()
+        lease = self.lease
+        self.reset(None)
+        self.target.activate()
+        def finish():
+            if self.identity() != lease or self.target.send(sequence):
+                return self.close()
+            self.unlock.place_forget()
+            self.geometry("252x54-40-70")
+            self.c.delete("all")
+            self.box(1, 1, 250, 52, 14, "white", "#d8dce1")
+            message = "已复制，请手动粘贴" if clip.sequence_number() == sequence else "剪贴板已更换，未粘贴"
+            self.text(126, 27, message, 15, GRAY, anchor="center")
+            self.deiconify()
+            self.after(1600, self.close)
+        self.after(55, finish)
 
     def notice(self, message=""):
         if self.timer:
@@ -297,15 +354,21 @@ class Popover(tk.Tk):
             self.box(15, y, 406, 84, 11, bg, "#e9ebee")
             if selected:
                 self.box(15, y+1, 6, 82, 3, GREEN, GREEN)
-            picture = "image" in row
+            picture = "thumbnail" in row
             if picture:
-                self.c.create_image(96, y+42, image=self.photo)
+                key = row["event_id"]
+                if "image" not in row and key not in self.thumbs:
+                    with Image.open(io.BytesIO(row["thumbnail"])) as thumb:
+                        self.thumbs[key] = ImageTk.PhotoImage(thumb, master=self)
+                self.c.create_image(96, y+42, image=self.photo if "image" in row else self.thumbs[key])
             x = 160 if picture else 41
-            lines = preview_lines(row["preview"], self.body.measure, 202 if picture else 310)
+            lines = preview_lines(row["preview"], self.body.measure, 174 if picture else 290)
             for j, line in enumerate(lines):
                 self.text(x, y+(22 if len(lines)>1 else 28)+j*22, line, 17)
             self.text(x, y+(67 if len(lines)>1 else 58), caption(row), 15, GRAY)
-            self.text(382, y+39, "\ue8c8", 19, icon=True)
+            pinned = row.get("pinned_at")
+            self.text(350, y+41, "\ue841" if pinned else "\ue718", 18, GREEN if pinned else "#a4aab0", icon=True)
+            self.text(386, y+41, "\ue8c8", 19, icon=True)
         self.c.create_line(2, 532, 434, 532, fill="#dfe3e7")
         for i, (_, symbol, label) in enumerate(ACTIONS):
             x = (23, 171, 301)[i]
@@ -318,4 +381,6 @@ class Popover(tk.Tk):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-root", type=Path)
-    Popover(parser.parse_args().data_root).show()
+    parser.add_argument("--previous-window", type=int)
+    args = parser.parse_args()
+    Popover(args.data_root, args.previous_window).show()

@@ -12,40 +12,42 @@ import time
 from PIL import Image, ImageGrab, ImageOps
 
 from . import win32_clipboard as clip
+from .model import image_id, png_bytes
 
 TOOLS = Path(r"E:\PCConfig\tools")
 BRIDGE = Path(r"E:\Data\PCConfig\PhoneBridge\status.json")
 
 
 def image_row(image, source):
-    return dict(image=image, preview=f"图片 ({image.width} × {image.height})", source=source,
+    return dict(image=image, event_id=image_id(image), preview=f"图片 ({image.width} × {image.height})", source=source,
                 thumbnail=ImageOps.contain(image, (111, 58)))
 
 
 def current_image(check):
+    # A current-only fallback can now be pinned, so honor the collector's source policy too.
+    sequence = clip.user32.GetClipboardSequenceNumber()
+    formats = clip.register_formats()
+    if any(clip.user32.IsClipboardFormatAvailable(formats[key]) for key in ("exclude", "include_history")):
+        if not clip.user32.OpenClipboard(None):
+            return
+        try:
+            if clip.source_exclusion(formats):
+                return
+        finally:
+            clip.user32.CloseClipboard()
     image = ImageGrab.grabclipboard()
-    if isinstance(image, Image.Image):
+    if isinstance(image, Image.Image) and sequence == clip.user32.GetClipboardSequenceNumber():
         check()
         return image_row(image, "本机剪贴板")
 
 
-def copy_image(image, check):
+def copy_image(image, check, event_id=None, hwnd=None):
     data = io.BytesIO()
     image.convert("RGB").save(data, "BMP")
-    check()
-    handle = clip._new_hglobal(data.getvalue()[14:])  # CF_DIB omits the BMP file header.
-    try:
-        if not clip.user32.OpenClipboard(None):
-            raise OSError
-        try:
-            if not clip.user32.EmptyClipboard() or not clip.user32.SetClipboardData(8, handle):
-                raise OSError
-            handle = None
-        finally:
-            clip.user32.CloseClipboard()
-    finally:
-        if handle:
-            clip.kernel32.GlobalFree(handle)
+    # PNG keeps alpha. CF_DIB omits the BMP file header for older paste targets.
+    return clip.restore_formats(event_id or image_id(image), [
+        (clip.register_formats()["png"], png_bytes(image)), (clip.CF_DIB, data.getvalue()[14:])
+    ], check, hwnd)
 
 
 def laptop_count():

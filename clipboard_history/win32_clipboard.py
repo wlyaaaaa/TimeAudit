@@ -7,7 +7,7 @@ import uuid
 from ctypes import wintypes
 from dataclasses import dataclass
 
-from .model import CAPTURE_LIMIT_BYTES, CaptureDecision, classify_file_paths, classify_text
+from .model import CAPTURE_LIMIT_BYTES, IMAGE_LIMIT, CaptureDecision, classify_file_paths, classify_text
 
 
 if not hasattr(wintypes, "LRESULT"):
@@ -19,6 +19,7 @@ shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 
 CF_UNICODETEXT = 13
 CF_HDROP = 15
+CF_DIB, CF_DIBV5 = 8, 17
 GMEM_MOVEABLE = 0x0002
 
 EXCLUDE_FORMAT = "ExcludeClipboardContentFromMonitorProcessing"
@@ -72,6 +73,7 @@ class ClipboardRead:
     sequence: int
     decision: CaptureDecision
     marker: RestoreMarker | None
+    picture: bytes | None = None
 
 
 def register_formats() -> dict[str, int]:
@@ -80,6 +82,7 @@ def register_formats() -> dict[str, int]:
         "include_history": user32.RegisterClipboardFormatW(INCLUDE_HISTORY_FORMAT),
         "cloud": user32.RegisterClipboardFormatW(CLOUD_FORMAT),
         "restore": user32.RegisterClipboardFormatW(RESTORE_FORMAT),
+        "png": user32.RegisterClipboardFormatW("PNG"),
     }
 
 
@@ -166,6 +169,14 @@ def _read_marker(fmt: int) -> RestoreMarker | None:
         return None
 
 
+def source_exclusion(formats):
+    if user32.IsClipboardFormatAvailable(formats["exclude"]):
+        return "excluded_by_source"
+    if user32.IsClipboardFormatAvailable(formats["include_history"]) and _read_dword(formats["include_history"]) == 0:
+        return "history_disallowed_by_source"
+    return None
+
+
 def read_clipboard(hwnd: int, formats: dict[str, int]) -> ClipboardRead:
     opened = False
     for delay in (0.005, 0.010, 0.020, 0.040, 0.080):
@@ -181,20 +192,9 @@ def read_clipboard(hwnd: int, formats: dict[str, int]) -> ClipboardRead:
             None,
         )
     try:
-        if user32.IsClipboardFormatAvailable(formats["exclude"]):
-            return ClipboardRead(
-                current_sequence,
-                CaptureDecision(None, None, "excluded_by_source"),
-                None,
-            )
-        if user32.IsClipboardFormatAvailable(formats["include_history"]):
-            include = _read_dword(formats["include_history"])
-            if include == 0:
-                return ClipboardRead(
-                    current_sequence,
-                    CaptureDecision(None, None, "history_disallowed_by_source"),
-                    None,
-                )
+        excluded = source_exclusion(formats)
+        if excluded:
+            return ClipboardRead(current_sequence, CaptureDecision(None, None, excluded), None)
         marker = _read_marker(formats["restore"])
         if user32.IsClipboardFormatAvailable(CF_HDROP):
             decision = _read_file_paths()
@@ -202,6 +202,16 @@ def read_clipboard(hwnd: int, formats: dict[str, int]) -> ClipboardRead:
             decision = _read_unicode()
         else:
             decision = CaptureDecision(None, None, "unsupported_format")
+        # Release the clipboard before decoding or compressing a screenshot.
+        for fmt in (formats["png"], CF_DIBV5, CF_DIB):
+            if fmt and user32.IsClipboardFormatAvailable(fmt):
+                data = _copy_hglobal_bytes(fmt, IMAGE_LIMIT if fmt == formats["png"] else 96 * 1024 * 1024)
+                if data:
+                    if decision.reason in ("unsupported_format", "image_too_large"):
+                        decision = CaptureDecision("image", None, None)
+                    return ClipboardRead(current_sequence, decision, marker, data)
+                if decision.reason == "unsupported_format":
+                    decision = CaptureDecision(None, None, "image_too_large")
         return ClipboardRead(current_sequence, decision, marker)
     finally:
         user32.CloseClipboard()
@@ -222,8 +232,11 @@ def _new_hglobal(data: bytes) -> int:
     return int(handle)
 
 
-def restore_text(event_id: str, text: str) -> tuple[str, int]:
-    formats = register_formats()
+def restore_text(event_id: str, text: str, *, check=None, hwnd=None) -> tuple[str, int]:
+    return restore_formats(event_id, [(CF_UNICODETEXT, text.encode("utf-16-le") + b"\x00\x00")], check, hwnd)
+
+
+def restore_formats(event_id, payloads, check=None, hwnd=None):
     request_id = f"req_{uuid.uuid4().hex}"
     marker = json.dumps(
         {
@@ -234,28 +247,28 @@ def restore_text(event_id: str, text: str) -> tuple[str, int]:
         ensure_ascii=True,
         separators=(",", ":"),
     ).encode("utf-8") + b"\x00"
-    unicode_payload = text.encode("utf-16-le") + b"\x00\x00"
-    if not user32.OpenClipboard(None):
-        raise OSError("clipboard_locked")
-    unicode_handle = 0
-    marker_handle = 0
+    payloads.insert(1, (register_formats()["restore"], marker))
+    handles = []
     try:
-        if not user32.EmptyClipboard():
-            raise OSError("empty_clipboard_failed")
-        unicode_handle = _new_hglobal(unicode_payload)
-        if not user32.SetClipboardData(CF_UNICODETEXT, unicode_handle):
-            raise OSError("set_unicode_failed")
-        unicode_handle = 0
-        marker_handle = _new_hglobal(marker)
-        if not user32.SetClipboardData(formats["restore"], marker_handle):
-            raise OSError("set_marker_failed")
-        marker_handle = 0
+        for fmt, data in payloads:
+            handles.append((fmt, _new_hglobal(data)))
+        if check:
+            check()
+        if not user32.OpenClipboard(hwnd):
+            raise OSError("clipboard_locked")
+        try:
+            if not user32.EmptyClipboard():
+                raise OSError("empty_clipboard_failed")
+            while handles:
+                fmt, handle = handles[0]
+                if not user32.SetClipboardData(fmt, handle):
+                    raise OSError("set_clipboard_failed")
+                handles.pop(0)
+        finally:
+            user32.CloseClipboard()
     finally:
-        if unicode_handle:
-            kernel32.GlobalFree(unicode_handle)
-        if marker_handle:
-            kernel32.GlobalFree(marker_handle)
-        user32.CloseClipboard()
+        for _, handle in handles:
+            kernel32.GlobalFree(handle)
     return request_id, sequence_number()
 
 

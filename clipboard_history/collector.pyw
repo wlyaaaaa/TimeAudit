@@ -224,6 +224,14 @@ class Collector:
             )
         self.last_sequence = result.sequence
         decision = result.decision
+        if result.picture:
+            try:
+                self.store.record_image(result.picture, result.marker.event_id if result.marker else None)
+            except Exception as error:
+                # A malformed clipboard image must not interrupt text capture or expose its bytes.
+                reason = str(error) if isinstance(error, ValueError) else ""
+                self.store.record_skip(**self.event_identity(), clipboard_sequence=result.sequence,
+                    reason=reason if reason in ("image_too_large", "image_capacity") else "image_unavailable")
         if decision.reason:
             self.store.record_skip(
                 **self.event_identity(),

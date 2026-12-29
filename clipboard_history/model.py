@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import base64
 import json
 import math
@@ -11,6 +12,34 @@ from urllib.parse import urlsplit
 
 CAPTURE_LIMIT_BYTES = 4 * 1024 * 1024
 FILE_LIST_LIMIT = 4096
+IMAGE_LIMIT = 12 * 1024 * 1024
+
+
+def image_id(image):
+    # Hash decoded pixels so PNG and DIB copies share the same card.
+    digest = hashlib.sha256(f"{image.width}x{image.height}:".encode())
+    digest.update(image.convert("RGBA").tobytes())
+    return "evt_img_" + digest.hexdigest()
+
+
+def png_bytes(image):
+    stream = io.BytesIO()
+    image.save(stream, "PNG", compress_level=3)
+    return stream.getvalue()
+
+
+def pack_image(source):
+    from PIL import Image, ImageOps
+    if isinstance(source, bytes):
+        source = Image.open(io.BytesIO(source), formats=("PNG", "DIB"))
+    if source.width * source.height > 24_000_000:
+        raise ValueError("image_too_large")
+    image = source.convert("RGBA" if source.has_transparency_data else "RGB")
+    png = png_bytes(image)
+    if len(png) > IMAGE_LIMIT:
+        raise ValueError("image_too_large")
+    thumbnail = png_bytes(ImageOps.contain(image, (111, 58)))
+    return image_id(image), image.width, image.height, thumbnail, png
 
 
 @dataclass(frozen=True)

@@ -1,15 +1,16 @@
 # TimeAudit 电脑剪贴板历史 sidecar
 
-这是 TimeAudit 的独立 Windows 用户态 sidecar。它只采集当前交互会话中新发生的 Unicode 文本、HTTP(S) URL 和普通文件路径列表，写入带 WAL/FTS5 的私密 SQLite；不依赖 `main.py`、Docker、PostgreSQL 或 Grafana，也不向它们写入剪贴板内容。
+这是 TimeAudit 独立的 Windows 用户态采集器。当前交互会话中新复制的文本、链接、文件路径和图片只写入带 WAL/FTS5 的私密 SQLite，不依赖 main.py、Docker、PostgreSQL 或 Grafana。
 
 ## 不变量
 
 - 采集器使用 `AddClipboardFormatListener` / `WM_CLIPBOARDUPDATE`，不轮询剪贴板，不安装键盘 hook、DLL、驱动或 Session 0 服务。
 - 首次启动、解锁、恢复和从暂停继续时只建立 sequence baseline，不导入此前的当前内容。
-- 每次复制都是独立事件；内容 SHA-256 只复用 blob，不去重事件。
+- 文本、链接和路径每次复制都是独立事件，内容 SHA-256 只复用 blob。图片按尺寸和完整像素去重，正常重复制更新排序，恢复同图不刷屏。
 - `ExcludeClipboardContentFromMonitorProcessing` 和 `CanIncludeInClipboardHistory=0` 会阻止本地保存；`CanUploadToCloudClipboard=0` 不会。
 - 疑似密钥不自动采集。识别常见凭据格式、私钥块、带明确字段的凭据和像密码的独立字符串。普通备注里的随机字符不会单凭字符复杂度被拦，备注里出现明确凭据时整条跳过。只记录跳过原因，原文不入库。
-- 图片、二进制、虚拟文件、私有格式、过大或暂时锁定的内容只留下无 payload 的原因事件。
+- 采集 PNG、CF_DIB 和 CF_DIBV5。图片使用 Pillow 解码，最多 2400 万像素，按无损 PNG 单张最多 12 MiB。图和缩略图合计最多 120 MiB、最多 50 张，优先淘汰最旧未置顶图片。空间全被置顶图占用时跳过新图。不可用或超限项仅记原因。
+- 新采集器启动时在 v1 库中增建 clipboard_images、clipboard_pins 两张表，旧记录不改。备份随库保留，旧查看器和增量协议不导出图片。查询保持只读，手动置顶才用独立写连接。
 - 查看器使用 SQLite `mode=ro` 与 `query_only=ON`；FTS5 缺失时明确失败，不回退为长期全表扫描。
 - “再次复制”写入注册格式 `PersonalOS.ClipboardHistory.RestoreV1`；采集器仅在 marker 与原事件内容一致时标记 `history_restore` 和 `restored_from_event_id`。
 - 私密数据库、WAL、hash、FTS、控制状态和 heartbeat 不得进入本 PUBLIC 仓库、日志、异常文本、浏览器缓存或命令行。
@@ -39,12 +40,12 @@
 
 ## 快捷剪贴板
 
-按 Ctrl+Alt+Shift+V 呼出或收起小窗，Win+V 保持原样。TimeAudit.ahk 用项目虚拟环境运行 `pythonw -B -m clipboard_history.quick_popover`，沿用上述解锁期。默认从 PCConfig 的密码中心机器登记取库位置，显式数据目录及环境变量优先。
+按 Win+V 呼出或收起。TimeAudit.ahk 记录原窗口，用项目虚拟环境运行 `pythonw -B -m clipboard_history.quick_popover --previous-window <窗口句柄>`，沿用上述解锁期。默认从 PCConfig 的密码中心机器登记取库位置，显式数据目录及环境变量优先。Windows 自带剪贴板历史保持原样，停止热键脚本即可退回原生。
 
-输入即搜，支持末词前缀。显示最近 200 条匹配的原始复制记录，正文最多两行。滚轮、↑↓ 或单击选中，回车或点右侧复制图标复制完整内容并关闭。Esc 或点窗外关闭。
+输入即搜，支持末词前缀。搜“图片”或尺寸找图。最多列出 200 条匹配项，正文最多两行。图钉切换置顶，绿色图钉排在最上方，其余按时间倒序。右键、滚轮或 ↑↓ 选中。回车或左键点卡片会复制完整内容并向原窗口发一次 Ctrl+V，无法切回时只复制并提示。右侧双框图标仅复制。Esc 或点窗外关闭。
 
 - 发给手机走手机桥标准输入。发给笔记本会先恢复到本机剪贴板，再由现有三端同步转发，在线手机也可能收到。提示依据桥接计数，无法确认对端已粘贴。文件路径按文字发送。
-- 当前剪贴板图片可直接选用。「取手机新图」从截图和相机目录取最近一张支持的图片并选中，可复制或发送。图片发往手机下载目录或笔记本剪贴板，临时文件用完即清，只在本次小窗里预览，不增加历史采集种类。
+- 「取手机新图」从截图和相机目录取最近一张支持的图片并选中，可复制、置顶或发送。图片发往手机下载目录或笔记本剪贴板，临时文件用完即清。锁定清空当前预览、缩略图和搜索结果。
 
 ## 验证
 

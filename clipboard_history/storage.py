@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,66 @@ from .model import (
     fts_literal_query,
     looks_like_link,
     looks_like_secret,
+    pack_image,
     payload_sha256,
 )
 
 
-SCHEMA_SQL = """
+MAX_IMAGES = 50
+MAX_IMAGE_STORAGE = 120 * 1024 * 1024
+# Additive tables, separate from the append-only v1 export and its checkpoints.
+QUICK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS clipboard_images (
+    event_id TEXT PRIMARY KEY, observed_at_utc TEXT NOT NULL,
+    width INTEGER NOT NULL, height INTEGER NOT NULL, thumbnail BLOB NOT NULL, png BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS clipboard_pins (
+    event_id TEXT PRIMARY KEY, pinned_at TEXT NOT NULL
+) WITHOUT ROWID;
+"""
+
+
+def _save_image(db, packed, observed):
+    db.execute("""INSERT INTO clipboard_images(event_id,width,height,thumbnail,png,observed_at_utc)
+                  VALUES(?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET observed_at_utc=excluded.observed_at_utc""",
+               (*packed, observed))
+    records = db.execute("""SELECT event_id, length(png)+length(thumbnail), pinned_at
+        FROM clipboard_images LEFT JOIN clipboard_pins USING(event_id)
+        ORDER BY pinned_at IS NULL, observed_at_utc DESC, event_id DESC""").fetchall()
+    used = 0
+    for index, (key, size, pinned) in enumerate(records):
+        if not pinned and (index >= MAX_IMAGES or used + size > MAX_IMAGE_STORAGE):
+            if key == packed[0]:
+                raise ValueError("image_capacity")
+            db.execute("DELETE FROM clipboard_images WHERE event_id=?", (key,))
+        else:
+            used += size
+
+
+def toggle_pin(database, row, check):
+    """The only write initiated by the picker. No write access on its read connection."""
+    transient = pack_image(row["image"]) if "image" in row else None
+    key = transient[0] if transient else row["event_id"]
+    check()
+    with closing(sqlite3.connect(Path(database).resolve().as_uri()+"?mode=rw", uri=True)) as db:
+        db.executescript(QUICK_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            check()
+            if db.execute("DELETE FROM clipboard_pins WHERE event_id=?", (key,)).rowcount:
+                return False
+            now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            if transient:
+                _save_image(db, transient, now)
+            elif not db.execute("""SELECT 1 FROM events WHERE event_id=?
+                                 UNION ALL SELECT 1 FROM clipboard_images WHERE event_id=?""", (key, key)).fetchone():
+                raise ValueError("item_missing")
+            check()
+            db.execute("INSERT INTO clipboard_pins VALUES(?,?)", (key, now))
+            return True
+
+
+SCHEMA_SQL = QUICK_SCHEMA + """
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -285,6 +341,16 @@ class ClipboardStore:
     def record_skip(self, **kwargs: Any) -> str:
         return self._record_nonpayload(event_kind="skip", **kwargs)
 
+    def record_image(self, data, restored_from=None):
+        packed = pack_image(data)
+        key = packed[0]
+        with self._connection() as db:
+            if restored_from == key and db.execute(
+                    "SELECT 1 FROM clipboard_images WHERE event_id=?", (key,)).fetchone():
+                return key
+            _save_image(db, packed, self._next_observed_at())
+        return key
+
     def record_gap(self, **kwargs: Any) -> str:
         return self._record_nonpayload(event_kind="gap", **kwargs)
 
@@ -342,6 +408,7 @@ class ReadOnlyClipboardStore:
         *,
         query: str = "",
         prefix: bool = False,
+        pinned_only: bool = False,
         date_from: str | None = None,
         date_to: str | None = None,
         payload_type: str | None = None,
@@ -352,6 +419,8 @@ class ReadOnlyClipboardStore:
         if limit < 1 or limit > 200 or offset < 0:
             raise ValueError("invalid_pagination")
         clauses = ["e.event_kind='observation'"]
+        if pinned_only:
+            clauses.append("e.event_id IN (SELECT event_id FROM clipboard_pins)")
         params: list[Any] = []
         join = ""
         fts_query = fts_literal_query(query)
@@ -385,6 +454,34 @@ class ReadOnlyClipboardStore:
             LIMIT ? OFFSET ?
         """
         return [dict(row) for row in self.connection.execute(sql, params)]
+
+    def quick_search(self, query=""):
+        filters = dict(query=query, prefix=True, include_restores=False, limit=200)
+        rows = self.search(**filters)
+        db = self.connection
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='clipboard_pins'").fetchone():
+            return rows
+        pins = dict(db.execute("SELECT event_id,pinned_at FROM clipboard_pins"))
+        if pins and len(rows) == 200:
+            rows.extend(self.search(**filters, pinned_only=True))
+        for item in db.execute("SELECT event_id,observed_at_utc,width,height,thumbnail FROM clipboard_images"):
+            label = f"图片 ({item['width']} × {item['height']})"
+            if query.replace(" ", "").replace("x", "×") in label.replace(" ", ""):
+                rows.append(dict(item, payload_type="image", preview=label))
+        for row in rows:
+            row["pinned_at"] = pins.get(row["event_id"], "")
+        unique = {row["event_id"]: row for row in rows}
+        return sorted(unique.values(), key=lambda r: (r["pinned_at"], r["observed_at_utc"], r["event_id"]),
+                      reverse=True)[:200]
+
+    def quick_detail(self, key):
+        if not key.startswith("evt_img_"):
+            return self.get_event(key)
+        import io
+        from PIL import Image
+        data, = self.connection.execute("SELECT png FROM clipboard_images WHERE event_id=?", (key,)).fetchone()
+        with Image.open(io.BytesIO(data)) as image:
+            return dict(event_id=key, image=image.copy())
 
     def search_grouped(
         self,
