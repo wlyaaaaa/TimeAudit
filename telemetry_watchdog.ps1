@@ -8,9 +8,16 @@
 # main.py also writes a local heartbeat only after a successful database batch. If that heartbeat is
 # stale, the watchdog waits through a resume/startup grace period and checks again before relaunching.
 # This catches a live-but-stuck collector without false-restarting immediately after system sleep.
+param([int]$LauncherSeconds = 0, [long]$DeadlineTicks = 0)
 $ErrorActionPreference = 'SilentlyContinue'
 $watchdogStartedAt = [DateTimeOffset]::Now
-$log       = 'E:\Projects\Tools\TimeAudit\telemetry_watchdog.log'
+$processStarted = [Diagnostics.Process]::GetCurrentProcess().StartTime.ToUniversalTime()
+$watchdogBudgetSeconds = 150
+$watchdogDeadline = $processStarted.AddSeconds($watchdogBudgetSeconds - [math]::Max(0, $LauncherSeconds))
+if ($DeadlineTicks -and $DeadlineTicks -lt $watchdogDeadline.Ticks) {
+    $watchdogDeadline = [datetime]::new($DeadlineTicks, [DateTimeKind]::Utc)
+}
+$log       = Join-Path $PSScriptRoot 'telemetry_watchdog.log'
 $py        = Join-Path $PSScriptRoot '.venv\Scripts\pythonw.exe'
 $pyConsole = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 $script    = 'E:\Projects\Tools\TimeAudit\main.py'
@@ -60,6 +67,28 @@ $mainScriptPattern = '(?i)(?:^|\s|")' + [regex]::Escape($script) + '(?:"|\s|$)'
 $ahkScriptPattern = '(?i)(?:^|\s|")' + [regex]::Escape($ahkScript) + '(?:"|\s|$)'
 
 function Log($m){ "{0}  {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $m | Out-File -FilePath $log -Append -Encoding utf8 }
+
+function Assert-WatchdogBudget([int]$ReserveSeconds = 0) {
+    if ([datetime]::UtcNow.AddSeconds($ReserveSeconds) -ge $watchdogDeadline) {
+        $script:budgetExhausted = $true
+        throw [TimeoutException]::new('watchdog cycle timeout')
+    }
+}
+
+function Remove-ExpiredBootCounters {
+    $cutoff = [datetime]::UtcNow.AddMinutes(-10)
+    foreach ($file in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'log') -File -Filter 'boot-rad*.tmp') {
+        if ($file.LastWriteTimeUtc -ge $cutoff -or $file.FullName -eq $env:TIMEAUDIT_BOOT_FILE -or
+            $file.Name -notmatch '^boot-rad[a-z0-9]+\.tmp$' -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+        try {
+            # Deny readers/writers until the timestamp recheck and deletion are complete.
+            $handle = [IO.File]::Open($file.FullName, 'Open', 'Read', 'Delete')
+            try {
+                if ([IO.File]::GetLastWriteTimeUtc($file.FullName) -lt $cutoff) { [IO.File]::Delete($file.FullName) }
+            } finally { $handle.Dispose() }
+        } catch [IO.IOException] { } catch [UnauthorizedAccessException] { }
+    }
+}
 
 # Find a running process whose CommandLine matches $cmdMatch (regex).
 function Find-Proc($exeName, $cmdMatch) {
@@ -128,6 +157,7 @@ function Test-AutoStartWithinGrace {
 }
 
 function Test-DatabaseEndpoint {
+    Assert-WatchdogBudget 1
     $client = [Net.Sockets.TcpClient]::new()
     try {
         $pending = $client.ConnectAsync($dbHost, $dbHostPort)
@@ -140,6 +170,106 @@ function Test-DatabaseEndpoint {
     }
 }
 
+# Windows PowerShell cannot kill a process tree via Process.Kill(). Start suspended so
+# even the venv redirector's first child belongs to the probe job. Inherited files,
+# unlike redirected pipes, never wait for EOF from a surviving Docker Desktop process.
+function Initialize-WatchdogProbe {
+    Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+public sealed class WatchdogProbe {
+    [StructLayout(LayoutKind.Sequential)]
+    struct Startup {
+        public int size; public IntPtr reserved, desktop, title;
+        public int x, y, width, height, cols, rows, fill, flags;
+        public short show, count; public IntPtr bytes, input, output, error;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Child { public IntPtr process, thread; public int pid, tid; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct Limits {
+        public long processTime, jobTime; public int flags;
+        public IntPtr min, max; public int active; public IntPtr affinity; public int priority, scheduling;
+        public long reads, writes, others, readBytes, writeBytes, otherBytes;
+        public IntPtr processLimit, jobLimit, processPeak, jobPeak;
+    }
+    const string K = "kernel32.dll";
+    [DllImport(K, SetLastError=true, CharSet=CharSet.Unicode)]
+    static extern bool CreateProcess(string app, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit,
+        int flags, IntPtr env, string cwd, ref Startup startup, out Child child);
+    [DllImport(K, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr attrs, string name);
+    [DllImport(K, SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int info, ref Limits limits, int size);
+    [DllImport(K, SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport(K, SetLastError=true)] static extern int ResumeThread(IntPtr thread);
+    [DllImport(K, SetLastError=true)] static extern int WaitForSingleObject(IntPtr handle, int ms);
+    [DllImport(K, SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out int code);
+    [DllImport(K)] static extern bool TerminateProcess(IntPtr process, int code);
+    [DllImport(K)] static extern bool CloseHandle(IntPtr handle);
+    static FileStream Scratch() {
+        return new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), FileMode.CreateNew,
+            FileAccess.ReadWrite, FileShare.Inheritable, 4096, FileOptions.DeleteOnClose);
+    }
+    static string Read(FileStream file) {
+        file.Seek(0, SeekOrigin.Begin);
+        var bytes = new byte[65537];
+        return Encoding.UTF8.GetString(bytes, 0, file.Read(bytes, 0, bytes.Length));
+    }
+    public int ExitCode;
+    public bool TimedOut;
+    public string Output, Error;
+    public static WatchdogProbe Run(string exe, string args, DateTime deadline, int seconds, bool tree, int priority) {
+        var result = new WatchdogProbe();
+        var until = DateTime.UtcNow.AddSeconds(seconds);
+        if (deadline < until) until = deadline;
+        using (var input = Scratch())
+        using (var output = Scratch())
+        using (var error = Scratch()) {
+            var startup = new Startup { size = Marshal.SizeOf(typeof(Startup)), flags = 0x100,
+                input = input.SafeFileHandle.DangerousGetHandle(), output = output.SafeFileHandle.DangerousGetHandle(),
+                error = error.SafeFileHandle.DangerousGetHandle() };
+            IntPtr job = IntPtr.Zero;
+            Child child;
+            if (DateTime.UtcNow >= until) throw new TimeoutException();
+            const int hiddenSuspended = 0x08000000 | 0x04; // CREATE_NO_WINDOW | CREATE_SUSPENDED
+            if (!CreateProcess(exe, new StringBuilder("\"" + exe + "\" " + args), IntPtr.Zero, IntPtr.Zero,
+                true, hiddenSuspended | priority, IntPtr.Zero, null, ref startup, out child)) throw new Win32Exception();
+            try {
+                if (tree) {
+                    job = CreateJobObject(IntPtr.Zero, null);
+                    var limits = new Limits { flags = 0x2000 }; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                    if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, ref limits, Marshal.SizeOf(limits)) ||
+                        !AssignProcessToJobObject(job, child.process)) throw new Win32Exception();
+                }
+                if (ResumeThread(child.thread) == -1) throw new Win32Exception();
+                int ms;
+                while ((ms = (int)(until - DateTime.UtcNow).TotalMilliseconds) > 0) {
+                    int state = WaitForSingleObject(child.process, Math.Min(ms, 1000));
+                    if (state == 0) break;
+                    if (state != 258) throw new Win32Exception();
+                }
+                result.TimedOut = ms <= 0;
+                if (!GetExitCodeProcess(child.process, out result.ExitCode)) throw new Win32Exception();
+            } finally {
+                if (job != IntPtr.Zero) CloseHandle(job);
+                if (WaitForSingleObject(child.process, 0) == 258) {
+                    TerminateProcess(child.process, 2);
+                    WaitForSingleObject(child.process, 500);
+                }
+                CloseHandle(child.thread);
+                CloseHandle(child.process);
+            }
+            result.Output = Read(output);
+            result.Error = Read(error);
+        }
+        return result;
+    }
+}
+'@
+}
+
 function Test-DatabaseQuery {
     # A port listener alone is insufficient: a PostgreSQL handshake can finish
     # while authentication or a simple query does not. The helper uses the same
@@ -149,13 +279,9 @@ function Test-DatabaseQuery {
         return $false
     }
     try {
-        $probe = Start-Process -FilePath $pyConsole -ArgumentList @('-B', $dbProbeScript) -WindowStyle Hidden -PassThru
-        try { $probe.PriorityClass = [Diagnostics.ProcessPriorityClass]::AboveNormal } catch { }
-        if (-not $probe.WaitForExit(8000)) {
-            try { $probe.Kill() } catch { }
-            return $false
-        }
-        return ($probe.ExitCode -eq 0)
+        Assert-WatchdogBudget
+        $probe = [WatchdogProbe]::Run($pyConsole, ('-B "' + $dbProbeScript + '"'), $watchdogDeadline, 8, $true, [Diagnostics.ProcessPriorityClass]::AboveNormal)
+        return (-not $probe.TimedOut -and $probe.ExitCode -eq 0)
     } catch {
         return $false
     }
@@ -175,31 +301,16 @@ function Test-MainWithinStartupGrace($process) {
 # serialized watchdog, before consumers. A sustained engine API outage permits
 # one bounded Desktop restart and, if needed, one fallback.
 function Invoke-DockerBounded([string]$Arguments, [int]$TimeoutSeconds = 8) {
-    $start = New-Object Diagnostics.ProcessStartInfo
-    $start.FileName = $docker
-    $start.Arguments = $Arguments
-    $start.UseShellExecute = $false
-    $start.CreateNoWindow = $true
-    $start.RedirectStandardOutput = $true
-    $start.RedirectStandardError = $true
-    $process = New-Object Diagnostics.Process
-    $process.StartInfo = $start
+    Assert-WatchdogBudget
+    # Engine/container mutations may launch long-lived processes. Bound only the CLI there.
+    $readOnly = $Arguments -match '^(version|inspect|desktop status|exec audit-postgres psql) '
     try {
-        if (-not $process.Start()) { throw 'docker_start_failed' }
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $process.Kill(); $process.WaitForExit()
-            # A timed-out mutation has an unknown result. The next cycle must
-            # inspect actual state; do not blindly replay it in this cycle.
-            return @{ Success = $false; Output = ''; TimedOut = $true }
-        }
-        $output = $stdout.GetAwaiter().GetResult()
-        $null = $stderr.GetAwaiter().GetResult()
-        return @{ Success = ($process.ExitCode -eq 0); Output = $output.Trim(); TimedOut = $false }
+        $probe = [WatchdogProbe]::Run($docker, $Arguments, $watchdogDeadline, $TimeoutSeconds, $readOnly, 0)
+        if ($probe.TimedOut) { return @{ Success = $false; Output = ''; TimedOut = $true } }
+        return @{ Success = ($probe.ExitCode -eq 0); Output = $probe.Output.Trim(); TimedOut = $false }
     } catch {
         return @{ Success = $false; Output = ''; TimedOut = $false }
-    } finally { $process.Dispose() }
+    }
 }
 
 function Get-DockerDesktopState {
@@ -297,6 +408,7 @@ function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTi
         }
     }
     if ($restart -or $fallback) {
+        Assert-WatchdogBudget 10
         $autostart = Get-ScheduledTask -TaskName 'TimeAudit_AutoStart' -ErrorAction SilentlyContinue
         if (-not $autostart -or $autostart.State -in @('Running', 'Disabled')) {
             Log 'Docker recovery deferred - registered autostart unavailable, disabled or already running'
@@ -347,11 +459,13 @@ function Restore-UnavailableDocker([string]$Status, [long]$NowSeconds = ([DateTi
                 $path = [IO.Path]::GetFullPath($process.Path)
                 if (-not $path.StartsWith($installRoot, [StringComparison]::OrdinalIgnoreCase) -or
                     -not [string]::Equals($path, [IO.Path]::GetFullPath($candidate.ExecutablePath), [StringComparison]::OrdinalIgnoreCase)) { continue }
+                Assert-WatchdogBudget 5
                 Log ("Docker Desktop fallback stopping owned PID {0}: {1}" -f $candidate.ProcessId, $path)
                 Stop-Process -InputObject $process -Force -ErrorAction Stop
             } catch { $process.Refresh(); if (-not $process.HasExited) { throw } }
             finally { $process.Dispose() }
         }
+        Assert-WatchdogBudget
         Start-ScheduledTask -TaskName 'TimeAudit_AutoStart' -ErrorAction Stop
         Log 'Docker Desktop fallback invoked registered autostart - next cycle verifies readiness'
     } catch { Log ("Docker Desktop fallback failed; attempt remains latched: {0}" -f $_.Exception.Message) }
@@ -377,6 +491,7 @@ function Restore-TimeAuditDependencies {
             if ($recoveryBlocked) { Log 'Docker remains unavailable after its one recovery attempt - no repeated bootstrap'; return $false }
             $autostart = Get-ScheduledTask -TaskName 'TimeAudit_AutoStart' -ErrorAction SilentlyContinue
             if ($autostart -and $autostart.State -notin @('Running', 'Disabled')) {
+                Assert-WatchdogBudget
                 Log 'Docker Desktop absent - invoking registered autostart; next cycle verifies readiness'
                 Start-ScheduledTask -TaskName 'TimeAudit_AutoStart' -ErrorAction Stop
             } else {
@@ -427,6 +542,7 @@ Remove-StaleTask 'TimeAudit_WatchdogLhmRestart_tmp' $taskRoot
 # method proven to bring up main.py / LHM / PresentMon with proper elevation AND inside the user's
 # interactive desktop session (required so the AHK engine can read foreground window titles).
 function Restart-ViaTask($taskName, $exe, $arg, $workDir) {
+    Assert-WatchdogBudget 7
     if (-not (Test-Path $exe)) { Log ("ABORT: exe missing -> {0}" -f $exe); return }
     $exeLiteral = "'" + ($exe -replace "'", "''") + "'"
     $argLiteral = "'" + ($arg -replace "'", "''") + "'"
@@ -440,12 +556,15 @@ function Restart-ViaTask($taskName, $exe, $arg, $workDir) {
     $options = @{}
     if ($exe -eq $py) { $options.Settings = New-ScheduledTaskSettingsSet -Priority 4 }
     Register-ScheduledTask -TaskName $taskName -Action $act -Principal $pr @options -Force | Out-Null
+    Assert-WatchdogBudget
     Start-ScheduledTask -TaskName $taskName
+    Assert-WatchdogBudget 6
     Start-Sleep -Seconds 6
     Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
 }
 
 function Test-LhmEndpoint {
+    Assert-WatchdogBudget $lhmProbeTimeoutSeconds
     try {
         $response = Invoke-WebRequest -Uri $lhmEndpoint -UseBasicParsing -TimeoutSec $lhmProbeTimeoutSeconds -ErrorAction Stop
         if ($response.StatusCode -ne 200) { return $false }
@@ -491,7 +610,9 @@ function Restart-Lhm($reason) {
         return
     }
 
-    foreach ($process in @(Get-LhmLiveProjectProcesses)) {
+    $live = @(Get-LhmLiveProjectProcesses)
+    if ($live) { Assert-WatchdogBudget 40 } else { Assert-WatchdogBudget 2 }
+    foreach ($process in $live) {
         Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
     }
     Start-Sleep -Seconds 2
@@ -517,6 +638,7 @@ function Restart-Lhm($reason) {
             Log "RECOVERY FAILED - LibreHardwareMonitor registered task is not ready"
             return
         }
+        Assert-WatchdogBudget
         try { Start-ScheduledTask -TaskName $lhmTaskName -ErrorAction Stop }
         catch { Log "RECOVERY FAILED - LibreHardwareMonitor scheduler did not accept start"; return }
     } else {
@@ -543,6 +665,7 @@ function Stop-MainForRestart($reason) {
         $mainProc = Find-MainProc
         if (-not $mainProc) { return $true }
 
+        Assert-WatchdogBudget 10
         Log ("main.py {0} - stopping existing PID {1} before replacement" -f $reason, $mainProc.ProcessId)
         try {
             Stop-Process -Id $mainProc.ProcessId -Force -ErrorAction Stop
@@ -565,6 +688,7 @@ function Stop-MainForRestart($reason) {
 }
 
 function Restart-Main($reason) {
+    Assert-WatchdogBudget 20
     Log ("main.py {0} - attempting restart" -f $reason)
     if (-not (Test-Path $script)) { Log "ABORT: main.py path missing" }
     else {
@@ -579,6 +703,7 @@ function Restart-Main($reason) {
 $mainProc = Find-MainProc
 if (-not $mainProc) {
     Log ("main.py not running - waiting {0}s for startup race" -f $startupGraceSeconds)
+    Assert-WatchdogBudget $startupGraceSeconds
     Start-Sleep -Seconds $startupGraceSeconds
     $mainProc = Find-MainProc
     if (-not $mainProc) {
@@ -598,6 +723,7 @@ if (-not $mainProc) {
     } else {
         Log ("main.py heartbeat stale - waiting {0}s for startup/resume recovery" -f $heartbeatGraceSeconds)
         $graceStarted = [datetime]::UtcNow
+        Assert-WatchdogBudget $heartbeatGraceSeconds
         Start-Sleep -Seconds $heartbeatGraceSeconds
         $mainProc = Find-MainProc
         if (-not $mainProc) {
@@ -624,6 +750,7 @@ if (-not $mainProc) {
 $dockerReady = Restore-TimeAuditDependencies
 if (-not (Test-LhmEndpoint)) {
     Log ("LibreHardwareMonitor endpoint unavailable - waiting {0}s for startup/resume recovery" -f $lhmGraceSeconds)
+    Assert-WatchdogBudget $lhmGraceSeconds
     Start-Sleep -Seconds $lhmGraceSeconds
     if (-not (Test-LhmEndpoint)) {
         Restart-Lhm 'endpoint unavailable after grace period'
@@ -632,11 +759,13 @@ if (-not (Test-LhmEndpoint)) {
 
 # === 3. TimeAudit.ahk (AutoHotkey screen-time engine) ===
 function Restart-Ahk($reason) {
+    Assert-WatchdogBudget 12
     Log ("TimeAudit.ahk {0} - attempting restart" -f $reason)
     if (-not (Test-Path $ahkScript)) { Log "ABORT: TimeAudit.ahk path missing" }
     else {
         $existing = Find-Proc 'AutoHotkey64.exe' $ahkScriptPattern
         if ($existing) {
+            Assert-WatchdogBudget 10
             Stop-Process -Id $existing.ProcessId -Force -ErrorAction SilentlyContinue
             Start-Sleep -Seconds 2
         }
@@ -655,6 +784,7 @@ $ahkProc = Find-Proc 'AutoHotkey64.exe' $ahkScriptPattern
 if (-not $ahkProc) {
     Restart-Ahk 'NOT running'
 } elseif (-not (Test-HeartbeatFresh $ahkHeartbeat $ahkHeartbeatMaxAgeSeconds)) {
+    Assert-WatchdogBudget $sidecarGraceSeconds
     Start-Sleep -Seconds $sidecarGraceSeconds
     if (-not (Test-HeartbeatFresh $ahkHeartbeat $ahkHeartbeatMaxAgeSeconds)) {
         Restart-Ahk 'heartbeat stale after resume grace'
@@ -683,6 +813,7 @@ function Restart-Ingester($reason) {
         $result = Invoke-DockerBounded ('compose -f "{0}" up -d audit-ingest' -f $compose) 30
     }
     if ($result.TimedOut) { Log 'audit-ingester recovery timed out - next cycle inspects state'; return }
+    Assert-WatchdogBudget 12
     Start-Sleep -Seconds 12
     $running = Test-IngesterRunning
     if (-not (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
@@ -703,6 +834,7 @@ if (-not $dockerReady) {
 } elseif ($false -eq (Test-IngesterRunning)) {
     Restart-Ingester 'NOT running'
 } elseif (-not (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
+    Assert-WatchdogBudget $sidecarGraceSeconds
     Start-Sleep -Seconds $sidecarGraceSeconds
     if (-not (Test-HeartbeatFresh $ingesterHeartbeat $ingesterHeartbeatMaxAgeSeconds)) {
         Restart-Ingester 'heartbeat stale after resume grace'
@@ -746,41 +878,23 @@ function Write-WatchdogOutcome {
 }
 
 function Confirm-WatchdogHealth {
-    $start=New-Object Diagnostics.ProcessStartInfo
-    $start.FileName=$pyConsole
-    $start.Arguments='-B "'+(Join-Path $PSScriptRoot 'timeaudit_health.py')+'" --core-only'
-    $start.EnvironmentVariables['TIMEAUDIT_WATCHDOG_EVIDENCE']='1'
-    $start.UseShellExecute=$false;$start.CreateNoWindow=$true
-    $start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
-    $process=New-Object Diagnostics.Process;$process.StartInfo=$start
-    $launcher=[Diagnostics.Process]::GetCurrentProcess()
+    $arguments='-B "'+(Join-Path $PSScriptRoot 'timeaudit_health.py')+'" --core-only'
     $failureReason = 'health_start_failed'
+    $previous = $env:TIMEAUDIT_WATCHDOG_EVIDENCE
     try {
-        $priority=$launcher.PriorityClass
-        $raisePriority=$priority -in @('Idle','BelowNormal')
-        # The scheduled task's low priority is inherited through the venv launcher.
-        try {
-            if($raisePriority){$launcher.PriorityClass='Normal'}
-            if(-not $process.Start()){throw 'health_start_failed'}
-        } finally {
-            if($raisePriority){$launcher.PriorityClass=$priority}
-        }
-        $out=$process.StandardOutput.ReadToEndAsync();$err=$process.StandardError.ReadToEndAsync()
-        # Include Windows Python startup in addition to the bounded component probes.
-        $failureReason = 'health_timeout'
-        if(-not $process.WaitForExit(20000)){
-            $process.Kill()
-            $process.WaitForExit()
+        $env:TIMEAUDIT_WATCHDOG_EVIDENCE='1'
+        $started = [datetime]::UtcNow
+        $probe = [WatchdogProbe]::Run($pyConsole, $arguments, $watchdogDeadline, 20, $true, [Diagnostics.ProcessPriorityClass]::Normal)
+        if ($probe.TimedOut) {
+            $failureReason = 'health_timeout'
             # Only complete, timestamped results from this probe belong to this receipt.
             $evidence = @{}
-            if ($err.Wait(250)) {
-                foreach ($line in $err.Result -split '\r?\n') {
-                    if ($line -cmatch '^(grafana|database) (\{.+\})$') {
-                        $key = $Matches[1]
-                        $row = $Matches[2] | ConvertFrom-Json -ErrorAction SilentlyContinue
-                        if ($row.at -and $row.status -cin @('healthy','stale','degraded','unavailable')) {
-                            $evidence[$key] = $row
-                        }
+            foreach ($line in $probe.Error -split '\r?\n') {
+                if ($line -cmatch '^(grafana|database) (\{.+\})$') {
+                    $key = $Matches[1]
+                    $row = $Matches[2] | ConvertFrom-Json -ErrorAction SilentlyContinue
+                    if ($row.at -and $row.status -cin @('healthy','stale','degraded','unavailable')) {
+                        $evidence[$key] = $row
                     }
                 }
             }
@@ -788,18 +902,23 @@ function Confirm-WatchdogHealth {
             return $false
         }
         $failureReason = 'health_output_invalid'
-        $text=$out.GetAwaiter().GetResult();$null=$err.GetAwaiter().GetResult()
-        if($text.Length -gt 65536 -or $process.ExitCode -notin @(0,2)){throw 'health_output_invalid'}
+        $text=$probe.Output
+        if($text.Length -gt 65536 -or $probe.ExitCode -notin @(0,2)){throw 'health_output_invalid'}
         $failureReason = 'health_contract_invalid'
         $health=$text|ConvertFrom-Json
         if($health.schema -ne 'timeaudit.runtime-health.v1' -or $health.status -notin @('healthy','degraded')){throw 'health_contract_invalid'}
+        if (($probe.ExitCode -eq 0) -ne ($health.status -eq 'healthy')) { throw 'health_contract_invalid' }
+        $failureReason = 'health_not_fresh'
+        $at = ([DateTimeOffset]$health.generated_at_utc).UtcDateTime
+        if ($at -lt $started -or $at -gt [datetime]::UtcNow) { throw 'health_not_fresh' }
         $failureReason = 'health_receipt_write_failed'
         Write-WatchdogOutcome $health.status $health.degraded_components -Grafana $health.components.grafana -Database $health.components.database
-        return $health.status -eq 'healthy'
+        $script:confirmedDatabase = $health.components.database
+        return ($health.status -eq 'healthy')
     }catch{
         Write-WatchdogOutcome 'unavailable' @() $failureReason
         return $false
-    }finally{$launcher.Dispose();$process.Dispose()}
+    }finally{$env:TIMEAUDIT_WATCHDOG_EVIDENCE=$previous}
 }
 
 # Public power summary for the PCConfig cockpit: same method as the Grafana panel
@@ -849,28 +968,11 @@ function Write-PowerToday {
     } finally { if (Test-Path $temporary) { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue } }
 }
 
-function Start-TimeAuditSnapshotProcess([string[]]$arguments) {
-    $launcher = [System.Diagnostics.Process]::GetCurrentProcess()
-    $restorePriority = $false
-    try {
-        $previousPriority = $launcher.PriorityClass
-        $restorePriority = $previousPriority -in @('Idle', 'BelowNormal')
-        # The venv launcher may spawn the real interpreter before Start-Process returns.
-        if ($restorePriority) { $launcher.PriorityClass = 'Normal' }
-        Start-Process -FilePath $pyConsole -ArgumentList $arguments -WindowStyle Hidden -PassThru -ErrorAction Stop
-    } finally {
-        try {
-            if ($restorePriority) { $launcher.PriorityClass = $previousPriority }
-        } finally { $launcher.Dispose() }
-    }
-}
-
 function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveSnapshotMutex') {
     $liveOutput = Join-Path $PSScriptRoot 'log\live.snapshot.json'
     if (Test-HeartbeatFresh $liveOutput 120) { return 'current' }
     $mutex = $null
     $locked = $false
-    $liveProcess = $null
     try {
         $mutex = [System.Threading.Mutex]::new($false, $mutexName)
         try { $locked = $mutex.WaitOne(0) }
@@ -879,16 +981,12 @@ function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveS
         if (Test-HeartbeatFresh $liveOutput 120) { return 'current' }
         $snapshotStarted = [datetime]::UtcNow
         Log 'live snapshot export started'
-        $liveProcess = Start-TimeAuditSnapshotProcess @('-B', ('"'+(Join-Path $PSScriptRoot 'timeaudit_diagnostic_summary.py')+'"'), '--hours', '24', '--live-output', ('"'+$liveOutput+'"'))
-        $completed = $liveProcess.WaitForExit(35000)
-        if (-not $completed) {
-            $liveProcess.Kill()
-            $liveProcess.WaitForExit()
-            Log 'live snapshot export timed out'
-        }
+        $arguments = '-B "{0}" --hours 24 --live-output "{1}"' -f (Join-Path $PSScriptRoot 'timeaudit_diagnostic_summary.py'), $liveOutput
+        $liveProcess = [WatchdogProbe]::Run($pyConsole, $arguments, $watchdogDeadline, 35, $true, [Diagnostics.ProcessPriorityClass]::Normal)
         $written = Get-Item -LiteralPath $liveOutput -ErrorAction SilentlyContinue
         $updated = $written -and $written.LastWriteTimeUtc -ge $snapshotStarted
-        if (-not $completed) {
+        if ($liveProcess.TimedOut) {
+            Log 'live snapshot export timed out'
             if ($updated) { return 'partial_timeout' }
             return 'timeout'
         }
@@ -903,42 +1001,101 @@ function Write-TimeAuditLiveSnapshot([string]$mutexName = 'Global\TimeAuditLiveS
         Log ('live snapshot export failed: {0}' -f $_.Exception.GetBaseException().GetType().Name)
         return 'failed'
     } finally {
-        if ($liveProcess) { $liveProcess.Dispose() }
         if ($locked) { try { $mutex.ReleaseMutex() } catch { } }
         if ($mutex) { $mutex.Dispose() }
     }
 }
 
+function Get-RecoveryLockReason($path) {
+    try {
+        $owner = Get-Content -LiteralPath $path -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        $started = (Get-Process -Id $owner.pid -ErrorAction Stop).StartTime.ToUniversalTime()
+        if ($started.Ticks -eq $owner.start_ticks -and $owner.deadline_ticks -gt $started.Ticks -and
+            $owner.deadline_ticks -le $started.AddSeconds($watchdogBudgetSeconds).Ticks) {
+            if ($owner.deadline_ticks -le [datetime]::UtcNow.Ticks) { return 'recovery_lock_expired' }
+            return 'recovery_lock_busy'
+        }
+    } catch { }
+    return 'recovery_lock_owner_unknown'
+}
+
 function Invoke-TimeAuditWatchdogCycle([string]$watchdogMutexName) {
     $watchdogMutex = $null
     $watchdogLockAcquired = $false
-    $watchdogExitCode = 0
+    $watchdogExitCode = 2
+    $ownerPath = Join-Path $PSScriptRoot 'log\watchdog_owner.json'
     try {
         $watchdogMutex = [System.Threading.Mutex]::new($false, $watchdogMutexName)
         try { $watchdogLockAcquired = $watchdogMutex.WaitOne(0) }
         catch [System.Threading.AbandonedMutexException] { $watchdogLockAcquired = $true }
         if ($watchdogLockAcquired) {
+            @{ pid=$PID; start_ticks=$processStarted.Ticks; deadline_ticks=$watchdogDeadline.Ticks } |
+                ConvertTo-Json -Compress | Set-Content -LiteralPath $ownerPath -Encoding ASCII
+            Remove-ExpiredBootCounters
+            Assert-WatchdogBudget
             $null = Invoke-TimeAuditWatchdog
-            if (-not (Confirm-WatchdogHealth)) { $watchdogExitCode = 2 }
-            try { $null = Write-PowerToday } catch { }
+            Assert-WatchdogBudget
+            if (Confirm-WatchdogHealth) { $watchdogExitCode = 0 }
+            if ([datetime]::UtcNow -lt $watchdogDeadline) { try { $null = Write-PowerToday } catch { } }
         } else {
-            Log 'watchdog invocation skipped because a live owner holds the recovery mutex'
+            Write-WatchdogOutcome 'unavailable' @() (Get-RecoveryLockReason $ownerPath)
         }
     } catch {
         $watchdogExitCode = 2
-        if ($watchdogLockAcquired) { Write-WatchdogOutcome 'unavailable' @() 'recovery_invocation_failed' }
+        $reason = if ($budgetExhausted -or [datetime]::UtcNow -ge $watchdogDeadline) { 'cycle_timeout' } else { 'recovery_invocation_failed' }
+        Write-WatchdogOutcome 'unavailable' @() $reason
     } finally {
         if ($watchdogLockAcquired -and $watchdogMutex) {
+            Remove-Item -LiteralPath $ownerPath -Force -ErrorAction SilentlyContinue
             try { $watchdogMutex.ReleaseMutex() } catch { }
         }
         if ($watchdogMutex) { $watchdogMutex.Dispose() }
     }
     # A skipped or failed recovery must not prevent this bounded display-only writer.
-    $snapshot = Write-TimeAuditLiveSnapshot
+    $snapshot = if (-not $budgetExhausted -and [datetime]::UtcNow -lt $watchdogDeadline) { Write-TimeAuditLiveSnapshot } else { 'skipped_timeout' }
     if ($snapshot -notin @('current','in_progress')) {
         Log ('live snapshot outcome: started={0:o} ended={1:o} status={2}' -f $watchdogStartedAt, [DateTimeOffset]::Now, $snapshot)
+    }
+    if ($watchdogExitCode -eq 0 -and ($snapshot -like '*timeout' -or [datetime]::UtcNow -ge $watchdogDeadline)) {
+        $reason = if ($snapshot -in @('timeout','partial_timeout')) { 'snapshot_timeout' } else { 'cycle_timeout' }
+        Write-WatchdogOutcome 'unavailable' @() $reason -Database $confirmedDatabase
+        return 2
     }
     return $watchdogExitCode
 }
 
+# A scheduler COM call or CIM provider can hang without offering a timeout. This
+# hidden parent outlives wscript, and stops only its own worker after 5 s of cleanup.
+# Closing the worker's job handles retires probes. Scheduled collectors are unrelated.
+$null = [IO.Directory]::CreateDirectory((Join-Path $PSScriptRoot 'log'))
+if (-not $DeadlineTicks) {
+    $worker = $null
+    try {
+        Assert-WatchdogBudget
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        $limit = ($watchdogDeadline.AddSeconds(5) - [datetime]::UtcNow).TotalMilliseconds
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $start.Arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -DeadlineTicks {1}' -f $PSCommandPath, $watchdogDeadline.Ticks
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $worker = [Diagnostics.Process]::Start($start)
+        while (($ms = [math]::Min($limit - $timer.Elapsed.TotalMilliseconds, ($watchdogDeadline.AddSeconds(5) - [datetime]::UtcNow).TotalMilliseconds)) -gt 0) {
+            if ($worker.WaitForExit([int][math]::Min(1000.0, $ms))) { exit $worker.ExitCode }
+        }
+        $budgetExhausted = $true
+    } catch {
+        Log ('watchdog worker failed: ' + $_.Exception.Message)
+    } finally {
+        if ($worker) {
+            if (-not $worker.HasExited) { $worker.Kill(); $null = $worker.WaitForExit(1000) }
+            $worker.Dispose()
+        }
+    }
+    $reason = if ($budgetExhausted) { 'cycle_timeout' } else { 'worker_start_failed' }
+    Write-WatchdogOutcome 'unavailable' @() $reason
+    exit 2
+}
+try { Initialize-WatchdogProbe }
+catch { Write-WatchdogOutcome 'unavailable' @() 'probe_initialization_failed'; exit 2 }
 exit (Invoke-TimeAuditWatchdogCycle 'Global\TimeAuditTelemetryWatchdogMutex')

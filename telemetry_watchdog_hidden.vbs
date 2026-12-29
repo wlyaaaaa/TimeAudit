@@ -1,5 +1,6 @@
 ' Hidden launcher for the TimeAudit watchdog scheduled task.
-Dim fso, shell, here, command, exitCode
+Dim fso, shell, here, command, exitCode, started
+started = Now
 
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
@@ -9,8 +10,11 @@ here = fso.GetParentFolderName(WScript.ScriptFullName)
 ' loopback RDP session (client name = this computer) that is logged off after
 ' use. Skip it; the owner's session keeps its timed runs.
 If InAiChildSession() Then WScript.Quit 0
-command = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File """ & here & "\telemetry_watchdog.ps1"""
+command = """%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """ & _
+          here & "\telemetry_watchdog.ps1"" -LauncherSeconds " & DateDiff("s", started, Now)
+On Error Resume Next
 exitCode = shell.Run(command, 0, True)
+If Err.Number <> 0 Then WScript.Quit 2
 WScript.Quit exitCode
 
 ' The computer MCP's AI background desktop is a loopback RDP session whose client

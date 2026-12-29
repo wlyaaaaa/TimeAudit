@@ -5,13 +5,14 @@ $ast = [Management.Automation.Language.Parser]::ParseFile(
 if ($parseErrors) { throw ($parseErrors.Message -join '; ') }
 $definitions = $ast.FindAll({ param($node)
     $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
-    $node.Name -in @('Get-DockerDesktopState', 'Restore-UnavailableDocker', 'Restore-TimeAuditDependencies')
+    $node.Name -in @('Assert-WatchdogBudget', 'Get-DockerDesktopState', 'Restore-UnavailableDocker', 'Restore-TimeAuditDependencies')
 }, $true)
 # Exercise the production recovery decision function without touching services.
 foreach ($definition in $definitions) { . ([scriptblock]::Create($definition.Extent.Text)) }
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ('timeaudit-docker-recovery-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $temporaryRoot
 $dockerRecoveryState = Join-Path $temporaryRoot 'state.json'
+$watchdogDeadline = [datetime]::UtcNow.AddMinutes(3)
 $docker = 'C:\Program Files\Docker\Docker\resources\bin\docker.exe'
 $sidecarGraceSeconds = 15
 function Log($message) { }

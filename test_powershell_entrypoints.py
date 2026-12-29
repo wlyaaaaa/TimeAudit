@@ -62,3 +62,111 @@ if($calls.Count -ne 1 -or $logs[-1] -notmatch '^Docker API probe timed out after
     result=subprocess.run([powershell(),'-NoProfile','-NonInteractive','-Command',script],capture_output=True,text=True,encoding='utf-8-sig',timeout=15,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     assert result.returncode==0, result.stderr
     assert 'desktop_status=running' in json.loads(result.stdout)['timeout_log']
+
+
+def test_hidden_watchdog_deadline_lock_and_boot_cleanup(tmp_path):
+    import sys
+    import time
+    import uuid
+    import psutil
+
+    log = tmp_path / "log"
+    log.mkdir()
+    old, writing, recent, current, other = [log / n for n in (
+        "boot-rad111.tmp", "boot-rad222.tmp", "boot-rad333.tmp", "boot-rad444.tmp", "boot-other.tmp")]
+    for path in (old, writing, recent, current, other):
+        path.touch()
+        if path != recent:
+            os.utime(path, (time.time() - 900,) * 2)
+    snapshot = log / "live.snapshot.json"
+    snapshot.touch()
+    source = (ROOT / "telemetry_watchdog.ps1").read_text(encoding="utf-8-sig")
+    # Remove all live recovery and power actions before launching the real hidden entry.
+    source = source[:source.index("function Invoke-TimeAuditWatchdog {")] + r"""
+$pyConsole = $env:TEST_PYTHON
+function Invoke-TimeAuditWatchdog {
+    if ($env:TEST_MODE -eq 'blocked') {
+        [IO.File]::WriteAllText("$PSScriptRoot\blocked.pid", $PID)
+        Start-Sleep -Seconds 45
+    }
+    if ($env:TEST_MODE -eq 'health') {
+        $p = Start-Process "$PSHOME\powershell.exe" -ArgumentList '-NoProfile -NonInteractive -Command "Start-Sleep 120"' -WindowStyle Hidden -PassThru
+        [IO.File]::WriteAllText("$PSScriptRoot\collector.pid", $p.Id)
+    }
+}
+function Write-PowerToday {}
+""" + source[source.index("function Write-WatchdogOutcome {"):source.index("$powerReceipt = ")] + source[source.index("function Write-TimeAuditLiveSnapshot("):]
+    source = source.replace("Global\\TimeAudit", "Local\\" + uuid.uuid4().hex)
+    (tmp_path / "telemetry_watchdog.ps1").write_text(source, encoding="utf-8-sig")
+    vbs = tmp_path / "telemetry_watchdog_hidden.vbs"
+    launcher = (ROOT / vbs.name).read_text().replace("If InAiChildSession() Then WScript.Quit 0", "")
+    vbs.write_text(launcher.replace("started = Now", 'started = DateAdd("s", -CInt(WScript.Arguments(0)), Now)'))
+    (tmp_path / "collector.py").write_text("import time; time.sleep(60)")
+    probe = """
+import datetime, json, os, pathlib, subprocess, sys, time
+mode = os.environ["TEST_MODE"]
+stamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+if (mode == "snapshot" and "--live-output" in sys.argv) or mode == "health":
+    child = subprocess.Popen([sys.executable, "collector.py"], creationflags=subprocess.CREATE_NO_WINDOW)
+    print("database " + json.dumps(dict(status="healthy", at=stamp)), file=sys.stderr, flush=True)
+    pathlib.Path(mode + ".pid").write_text(f"{os.getpid()} {child.pid}")
+    time.sleep(45)
+if "--live-output" in sys.argv:
+    pathlib.Path(sys.argv[-1]).write_text("{}")
+print(json.dumps(dict(schema="timeaudit.runtime-health.v1", generated_at_utc=stamp if mode != "stale" else "2000-01-01T00:00:00Z",
+                      status="healthy", degraded_components=[], components={})))
+"""
+    for name in ("timeaudit_health.py", "timeaudit_diagnostic_summary.py"):
+        (tmp_path / name).write_text(probe)
+
+    def launch(mode):
+        env = dict(os.environ, TEST_MODE=mode, TEST_PYTHON=sys.executable, TIMEAUDIT_BOOT_FILE=str(current))
+        # Consume most of the 150 seconds before PowerShell starts.
+        elapsed = "137" if mode in ("health", "blocked") else "141"
+        return subprocess.Popen(["wscript.exe", "//B", str(vbs), elapsed], env=env, cwd=tmp_path, creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def outcome():
+        return json.loads((log / "watchdog_outcome.json").read_bytes())
+
+    def check_timeout(process, mode):
+        assert process.wait(18) == 2
+        assert outcome()["reason"] == mode + "_timeout"
+        for pid in (tmp_path / (mode + ".pid")).read_text().split():
+            assert not psutil.pid_exists(int(pid))
+        assert collector.is_running()
+
+    with writing.open("ab") as writer:
+        writer.write(b"live")
+        start = time.monotonic()
+        first = launch("health")
+        try:
+            until = time.monotonic() + 8
+            while not (tmp_path / "health.pid").exists() and time.monotonic() < until and first.poll() is None:
+                time.sleep(.05)
+            assert (tmp_path / "health.pid").exists(), first.poll()
+            collector = psutil.Process(int((tmp_path / "collector.pid").read_text()))
+            assert launch("busy").wait(10) == 2
+            assert outcome()["reason"] == "recovery_lock_busy"
+            check_timeout(first, "health")
+            assert time.monotonic() - start < 20
+            assert outcome()["database"]["status"] == "healthy"
+            assert not old.exists() and all(p.exists() for p in (writing, recent, current, other))
+            assert launch("good").wait(12) == 0 and outcome()["status"] == "healthy"
+            assert launch("stale").wait(12) == 2 and outcome()["reason"] == "health_not_fresh"
+            snapshot.unlink()
+            check_timeout(launch("snapshot"), "snapshot")
+            blocked = launch("blocked")
+            until = time.monotonic() + 10
+            while not (tmp_path / "blocked.pid").exists() and time.monotonic() < until:
+                time.sleep(.05)
+            owner = log / "watchdog_owner.json"
+            record = json.loads(owner.read_bytes())
+            record["deadline_ticks"] = record["start_ticks"] + 1
+            owner.write_text(json.dumps(record))
+            assert launch("busy").wait(10) == 2 and outcome()["reason"] == "recovery_lock_expired"
+            assert blocked.wait(19) == 2 and outcome()["reason"] == "cycle_timeout"
+            assert launch("good").wait(12) == 0 and outcome()["status"] == "healthy" and snapshot.exists()
+        finally:
+            if 'collector' in locals() and collector.is_running():
+                collector.kill()
+                collector.wait(3)
