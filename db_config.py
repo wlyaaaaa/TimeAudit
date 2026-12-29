@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import os
+from typing import Callable
 from urllib.parse import quote
 
 
 DEFAULT_DB_HOST = "127.0.0.1"
 DEFAULT_DB_HOST_PORT = 45432
+_password_provider: Callable[[], str | None] | None = None
+
+
+def register_password_provider(provider: Callable[[], str | None] | None) -> None:
+    """Register an optional in-memory fallback password callback for local DSN construction."""
+    global _password_provider
+    _password_provider = provider
 
 
 def local_host_port() -> int:
@@ -26,6 +34,8 @@ def local_host_port() -> int:
 
 def local_dsn() -> str:
     password = os.environ.get("TIMEAUDIT_DB_PASSWORD")
+    if not password and _password_provider is not None:
+        password = _password_provider() or None
     if not password:
         raise RuntimeError("TIMEAUDIT_DB_PASSWORD is required")
     encoded_password = quote(password, safe="")
