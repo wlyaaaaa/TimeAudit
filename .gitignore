@@ -40,3 +40,7 @@ time_audit_perfect_archive.sql
 *.sqlite3-shm
 clipboard_history/runtime/
 live.local.json
+
+# EcoPaste Go build outputs
+clipboard_history/ecopaste/build/
+clipboard_history/ecopaste/*.exe

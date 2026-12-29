@@ -3,10 +3,19 @@
 param([string]$InstallRoot = 'E:\Tools\TimeAuditQuickClipboard')
 
 $ErrorActionPreference = 'Stop'
-$compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$sourceDir = Join-Path $PSScriptRoot 'ecopaste'
 $binary = Join-Path $InstallRoot 'QuickClipboard.exe'
 [void][IO.Directory]::CreateDirectory($InstallRoot)
-$sources = 'QuickClipboard.cs','QuickData.cs','QuickActions.cs' | ForEach-Object { Join-Path $PSScriptRoot $_ }
-& $compiler /nologo /optimize+ /platform:x64 /target:winexe /codepage:65001 /r:System.Web.Extensions.dll "/out:$binary" @sources
-if ($LASTEXITCODE) { throw '快捷剪贴板编译失败' }
+$go = (Get-Command go -ErrorAction Stop).Source
+$ldflags = '-H=windowsgui -X github.com/nsgo-dev/nsgo/core.appID=com.timeaudit.quick-clipboard -X github.com/nsgo-dev/nsgo/core.appName=QuickClipboard -X github.com/nsgo-dev/nsgo/core.appVersion=2.4.1 -X github.com/nsgo-dev/nsgo/core.appRelease=1'
+$prevCgo = $env:CGO_ENABLED
+Push-Location $sourceDir
+try {
+    $env:CGO_ENABLED = '0'
+    & $go build -ldflags $ldflags -o $binary ./cmd/ecopaste
+    if ($LASTEXITCODE) { throw '快捷剪贴板编译失败' }
+} finally {
+    if ($null -eq $prevCgo) { Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue } else { $env:CGO_ENABLED = $prevCgo }
+    Pop-Location
+}
 Get-Item -LiteralPath $binary

@@ -33,48 +33,10 @@ SetTimer(CaptureActiveWindow, -2000, 1)
 ; AHK v2 equivalent of #MenuMaskKey vkE8.
 A_MenuMaskKey := "vkE8"
 global quickExe := "E:\Tools\TimeAuditQuickClipboard\QuickClipboard.exe"
-if FileExist(quickExe) && !QuickController() && !ProcessExist("QuickClipboard.exe")
-    try Run('"' quickExe '"', A_ScriptDir)
-
-QuickController() {
-    return DllCall("FindWindowExW", "Ptr", -3, "Ptr", 0, "Ptr", 0, "Str", "TimeAudit.QuickClipboard", "Ptr")
-}
-
-ShowQuickClipboard(prev_hwnd) {
-    try {
-        hwnd := QuickController()
-        if !hwnd {
-            if !FileExist(quickExe)
-                throw Error("未安装")
-            pid := ProcessExist("QuickClipboard.exe")
-            if !pid
-                Run('"' quickExe '"', A_ScriptDir, , &pid)
-            DllCall("AllowSetForegroundWindow", "UInt", pid)
-            Loop 100 {
-                if hwnd := QuickController()
-                    break
-                if !ProcessExist(pid)
-                    break
-                Sleep(20)
-            }
-        }
-        if !hwnd || DllCall("IsHungAppWindow", "Ptr", hwnd)
-            throw Error("未就绪")
-        DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "UInt*", &pid := 0)
-        DllCall("AllowSetForegroundWindow", "UInt", pid)
-        if !DllCall("PostMessageW", "Ptr", hwnd, "UInt", 0x8047, "Ptr", prev_hwnd, "Ptr", 0)
-            throw Error("切换失败")
-    } catch {
-        TrayTip("快捷剪贴板未就绪。可直接按 Win+V 打开系统剪贴板历史。", "TimeAudit")
-    }
-}
+EnsureQuickClipboard()
+SetTimer(EnsureQuickClipboard, 30000)
 
 #UseHook
-^!v:: {
-    ShowQuickClipboard(DllCall("GetForegroundWindow", "Ptr"))
-    KeyWait("v")
-}
-
 ^#b:: {
     static last := -3000
     tick := DllCall("GetTickCount64", "UInt64")
@@ -91,6 +53,33 @@ ShowQuickClipboard(prev_hwnd) {
     KeyWait("b")
 }
 #UseHook False
+
+EnsureQuickClipboard() {
+    global quickExe
+    static lastLaunchTick := 0
+    static nextAllowedTick := 0
+    static rapidRestarts := 0
+    if !FileExist(quickExe)
+        return
+    now := DllCall("GetTickCount64", "UInt64")
+    if ProcessExist("QuickClipboard.exe") {
+        if (lastLaunchTick && now - lastLaunchTick >= 60000)
+            rapidRestarts := 0
+        return
+    }
+    if (now < nextAllowedTick)
+        return
+    if (lastLaunchTick && now - lastLaunchTick < 90000)
+        rapidRestarts += 1
+    else
+        rapidRestarts := 1
+    lastLaunchTick := now
+    nextAllowedTick := now + (rapidRestarts >= 3 ? 300000 : 30000)
+    try Run('"' quickExe '"', A_ScriptDir)
+    catch {
+        try FileAppend(A_NowUTC " QuickClipboard launch failed" Chr(10), A_ScriptDir "\log\telemetry.log")
+    }
+}
 
 SampleGamepadInput() {
     global lastGamepadInput, suspended
@@ -304,6 +293,7 @@ SessionEventHook(wParam, *) {
 SafeExitHandler(ExitReason, *) {
     Critical(true)
     global tracker, hPowerNotify, sessionNotify, focus
+    SetTimer(EnsureQuickClipboard, 0)
     SetTimer(SampleGamepadInput, 0)
     SetTimer(CaptureActiveWindow, 0)
     tracker.Finish(A_NowUTC, DllCall("GetTickCount64", "UInt64"))

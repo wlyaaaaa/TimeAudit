@@ -40,19 +40,14 @@
 
 ## 快捷剪贴板
 
-按 Ctrl+Alt+V 呼出或收起快捷剪贴板（无 Win 键，本地和 Moonlight 串流都能稳通）。Win+V 始终留给系统剪贴板历史，无需暂停热键脚本。TimeAudit.ahk 启动时预热一个隐藏的 QuickClipboard.exe，按键时把原窗口句柄发给它。进程退出后，下次按键会尝试重新拉起，失败时会提示。
+快捷剪贴板基于 `clipboard_history/ecopaste/` 内的开源 `ayangweb/EcoPaste`（`v2.4.1`，Apache-2.0，纯 Go + NSGo Direct2D）精简分叉编译而成，直接产出 `QuickClipboard.exe`。
 
-输入即搜，支持精确子串和宽松分词末词前缀（精确命中组优先排在宽松分词命中之前，每组内仍按置顶和时间倒序）。搜“图片”或尺寸找图。最多列出 200 条匹配项，正文最多两行。图钉切换置顶，绿色图钉排在最上方，其余按时间倒序。右键、滚轮或 ↑↓ 选中，PgUp、PgDn 翻页。回车或左键点卡片会复制完整内容，确认原窗口已激活、修饰键已松开且剪贴板内容没变后发送一次 Ctrl+V，失败时提示。右侧双框图标仅复制。Esc 或点窗外关闭。中文选词期间，方向键、回车和 Esc 留给输入法。
-
-- 发给手机走手机桥标准输入，文字广播成功后提示“已提交给手机”。发给笔记本会先恢复到本机剪贴板，再由现有三端同步转发，在线手机也可能收到。提示依据桥接计数，无法确认对端已粘贴。文件路径按文字发送。
-- 「取手机新图」扫描手机常用截图目录与相机目录取最近一张图片并选中，可复制、置顶或发送；若最新一张是 HEIC/HEIF/AVIF 等暂不支持的格式会直接提示格式，不悄悄回退到旧图。图片发往手机下载目录或笔记本剪贴板，临时文件用完即清。锁定清空当前预览、缩略图和搜索结果。
-- 跨端发送和取图时，写入请求、等待子进程退出和读完输出合计最多等 120 秒。超时会提示并恢复操作。发送超时后可先查看对端是否收到，避免重复发送。
-
-部署时在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`，用系统 .NET Framework 4 的 64 位编译器生成本机程序。安装脚本只编译，不启动、停止或重载进程。更新前须先退出旧版 QuickClipboard.exe。只更新浮窗时，由现有 TimeAudit.ahk 在下次呼出时以相同权限拉起新版，保留向管理员窗口粘贴的能力。热键入口变动后由维护者按部署安排重载 TimeAudit.ahk。旧的 quick_popover.py 仅留作回归对照。
-
-浮窗预建主窗和搜索框，先画不透明的首页，再申请焦点。置顶由原生窗口样式和不激活的 SetWindowPos 完成。保留 ShowWithoutActivation 的同时须让 Form.TopMost 保持默认值，否则 .NET Framework 的 Show 仍会同步聚焦搜索框，激活卡住时首帧就画不出来。
-
-后台用系统 winsqlite3 只读查库，库位置先看 `PERSONALOS_CLIPBOARD_DATA_ROOT`，否则取 PCConfig 机器登记。只在手动切换图钉时开写连接。按主库和 WAL 文件时间及数据库变更编号刷新最近记录，查询和解图均在后台。原生窗口直接按共享 v9 状态、开机时间和两种时钟判断解锁期。锁定、过期、状态缺失或无法识别时只显示解锁入口。只有点解锁才启动验证，只有点底栏跨端按钮才调用项目虚拟环境的 `clipboard_history.quick_transfer`，内容通过标准输入输出传递。
+- **热键与进程托管**：`QuickClipboard.exe` 原生注册 `Ctrl+Alt+V` 呼出或收起面板（无 Win 键，本地和 Moonlight 串流都能稳通），默认关闭 `Win+V` 接管，系统原生 `Win+V` 始终不受影响。`TimeAudit.ahk` 启动时以相同权限拉起 `QuickClipboard.exe`（保留向管理员窗口粘贴的能力），并通过轻量 30 秒后台定时检测在意外退出时自动补拉。
+- **采集与密文防线**：读取任何剪贴板内容前先检查 Win32 排除格式（`ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`、`CanIncludeInClipboardHistory=0`；不拦截 `CanUploadToCloudClipboard=0`），并复用 TimeAudit 疑似密钥规则（BitLocker 恢复密钥、显式凭据字段、PEM 私钥、高熵密码），默认直接跳过不入库。
+- **数据目录与首启导入**：默认按 `ECOPASTE_HOME` → `PERSONALOS_CLIPBOARD_DATA_ROOT\ecopaste` → PCConfig 机器登记的 `clipboard_history_data_root\ecopaste` → `%LOCALAPPDATA%\PersonalOS\ClipboardHistory\ecopaste` 解析，发布构建落在 `prod\` 子目录（如 `E:\Data\TimeAudit\ClipboardHistory\ecopaste\prod\`）。首次检测到有效个人资料解锁期时，以只读方式（`mode=ro`）一次性从同级 `clipboard_history.sqlite3` 导入最近最多 60 条记录（置顶文本/图片优先，写入 `.timeaudit-seed-v1.done` 标记后不再重复）。
+- **个人资料锁闸门**：原生直接校验共享 v9 状态、系统开机时间、墙上时钟与 `QueryPerformanceCounter` 单调时钟。锁定、过期、状态缺失或异常时立即清屏并隐藏设置/备份/清理/筛选等敏感入口，只保留“解锁个人资料”按钮触发四选一验证。
+- **交互与跨端传输**：默认单击或回车直接复制并等待物理修饰键松开后粘贴回原窗口（若 Alt/Win 超时仍按下则安全取消粘贴）。底栏与右键菜单提供「发给笔记本」「发给手机」「取手机新图」，点击时按标准输入输出 JSON 调用项目虚拟环境的 `clipboard_history.quick_transfer`（上限 120 秒，内容不进命令行参数），前后均复核解锁期。
+- **部署与编译**：在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`（使用 `CGO_ENABLED=0` 与发布 `ldflags` 编译输出至 `E:\Tools\TimeAuditQuickClipboard\QuickClipboard.exe`，并禁用上游自动更新检查以防被覆盖）。安装脚本只编译，不启动、停止或重载进程；更新前须先退出旧版 `QuickClipboard.exe`。
 
 ## 验证
 
@@ -61,10 +56,10 @@ python -m unittest -v test_clipboard_history.py
 python -m unittest -v clipboard_history.test_personal_access
 python -m unittest -v clipboard_history.test_quick_popover
 python -m compileall -q clipboard_history
-pwsh -NoProfile -File .\clipboard_history\QuickClipboard.test.ps1 -Render "$env:TEMP\QuickClipboard-render"
+pwsh -NoProfile -File .\clipboard_history\QuickClipboard.test.ps1
 ```
 
-原生测试在非交互窗口站的隐藏桌面运行，使用独立样本库、系统壁纸和隔离剪贴板，不读取真实剪贴板历史库。测试会暂停前台申请，检查首帧像素、搜索框和消息响应，模拟环形窗口顺序，验证搜索、缩略图解码、置顶、恢复、焦点与遮挡恢复、截图及 50 次开关。可用 `-Python` 指定项目虚拟环境。隐藏桌面无法验证实际桌面合成、HDR 与串流画面。实际输入法选词、系统热键与外部程序收键也须在交互桌面另验。
+`QuickClipboard.test.ps1` 会在 `clipboard_history\ecopaste` 内执行全部 22 个 Windows 包的 `go vet`、`go test -count=1`（覆盖密码中心排除格式、密钥过滤、默认设置、v9 锁闸门与设置/备份防绕过、只读首启导入、修饰键松开防错按、跨端 JSON 协议与面板 UI 交互），并在隔离临时目录中验证 `Install-QuickClipboard.ps1` 的发布构建，不触碰现役 `E:\Tools\TimeAuditQuickClipboard`。实际桌面合成、输入法选词与外部程序粘贴仍须在交互桌面另验。
 
 `test_personal_access` 使用已安装 B2 纯判定代码、合成状态文件与界面替身，不打开真实窗口或历史库；
 覆盖已有期复用、四选一结果回读、取消、到期/锁定清屏与迟到结果丢弃。

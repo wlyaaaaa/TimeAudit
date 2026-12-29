@@ -405,7 +405,12 @@ class HotkeyTests(unittest.TestCase):
     def test_ctrl_alt_v_leaves_win_v_to_windows_and_script_validates(self):
         script = Path(__file__).resolve().parents[1] / "TimeAudit.ahk"
         source = script.read_text("utf-8-sig")
-        self.assertRegex(source, r"(?im)^[ \t]*\^!v::")
+        # QuickClipboard.exe (EcoPaste thin fork) natively registers Ctrl+Alt+V,
+        # while TimeAudit.ahk launches & watches it and leaves Win+V untouched.
+        self.assertIn("QuickClipboard.exe", source)
+        self.assertIn("SetTimer(EnsureQuickClipboard, 30000)", source)
+        self.assertRegex(source, r"(?im)^[ \t]*\^#b::")
+        self.assertNotRegex(source, r"(?im)^[ \t]*\^!v::")
         self.assertNotRegex(source, r"(?im)^[ \t]*\^#v::")
         self.assertNotRegex(source, r"(?im)^[ \t]*#v::")
         exe = Path(r"C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe")
