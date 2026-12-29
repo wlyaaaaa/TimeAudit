@@ -1,6 +1,7 @@
 """Small payload-free project facts, exported by the existing diagnostic producer."""
 from contextlib import closing
 import datetime as dt
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -110,17 +111,90 @@ def daily_records(rows, until):
     return result
 
 
+def _git_head():
+    # Linked worktrees have a private HEAD but share branch refs.
+    git = ROOT / ".git"
+    if git.is_file():
+        git = ROOT / git.read_text("utf-8").strip().removeprefix("gitdir: ")
+    head = (git / "HEAD").read_text("utf-8").strip()
+    if not head.startswith("ref: "):
+        return head
+    ref = head[5:]
+    common = git / "commondir"
+    if common.is_file():
+        git = git / common.read_text("utf-8").strip()
+    try:
+        return (git / ref).read_text("utf-8").strip()
+    except FileNotFoundError:
+        for line in (git / "packed-refs").read_text("utf-8").splitlines():
+            oid, _, name = line.partition(" ")
+            if name == ref:
+                return oid
+        raise
+
+
+def _definition_state(patterns):
+    head = _git_head()
+    files, working = {}, {}
+    for pattern in patterns:
+        for path in ROOT.glob(pattern):
+            name = path.relative_to(ROOT).as_posix()
+            stat = path.stat()
+            files[name] = [stat.st_mtime_ns, stat.st_size]
+            # These text definitions use LF in Git and CRLF on Windows. Detect
+            # even same-size edits with a restored timestamp without git status.
+            data = path.read_bytes().replace(b"\r\n", b"\n")
+            working[name] = hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+    return dict(head=head, patterns=list(patterns), files=files), working
+
+
+def _dirty(working, committed):
+    return {name: working.get(name) for name in working.keys() | committed.keys()
+            if working.get(name) != committed.get(name)}
+
+
 def definition_dates(*extra):
-    history = subprocess.check_output(
-        [GIT, "-C", str(ROOT), "-c", "core.quotePath=false", "log", "--format=@%cI",
-         "--no-renames", "--name-only", "--", "grafana_dashboards/*.json", *extra],
-        encoding="utf-8", timeout=4)
-    dates = {}
-    for line in history.splitlines():
-        if line.startswith("@"):
-            stamp = line[1:]
-        elif line.startswith(("grafana_dashboards/", "grafana_provisioning/", VIEWER)):
-            dates.setdefault(WEBSITE if line.startswith("grafana_provisioning/") else line, stamp)
+    patterns = ("grafana_dashboards/*.json", *extra)
+    cache = ROOT / "log" / "definition_dates.json"
+    try:
+        state, working = _definition_state(patterns)
+    except (OSError, ValueError):
+        state = None
+    if state:
+        try:
+            saved = read(cache)
+            if (saved["state"] == state and saved["dirty"] == _dirty(working, saved["committed"])
+                    and isinstance(saved["dates"], dict)):
+                for stamp in saved["dates"].values():
+                    parse_utc(stamp)
+                return saved["dates"]
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+
+    # A single history walk supplies both dates and committed blob IDs.
+    dates, committed = {}, {}
+    try:
+        history = subprocess.check_output(
+            [GIT, "-C", str(ROOT), "-c", "core.quotePath=false", "log", "--format=@%cI",
+             "--no-renames", "--raw", "--no-abbrev", "--", *patterns],
+            encoding="utf-8", timeout=4)
+        stamp = None
+        for line in history.splitlines():
+            if line.startswith("@"):
+                stamp = line[1:]
+                parse_utc(stamp)
+            elif stamp and line.startswith(":"):
+                metadata, name = line.split("\t", 1)
+                oid = metadata.split()[3]
+                committed.setdefault(name, oid if oid.strip("0") else None)
+                dates.setdefault(WEBSITE if name.startswith("grafana_provisioning/") else name, stamp)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return {}
+    if state:
+        try:
+            write(cache, dict(state=state, dirty=_dirty(working, committed), committed=committed, dates=dates))
+        except (OSError, ValueError):
+            pass
     return dates
 
 
@@ -145,10 +219,6 @@ def dashboard_records(dates=None):
         artifacts.append(dict(at=changed, kind="dashboard", title="看板定义 JSON · "+value["title"], status="completed", public="same",
             open=dict(source="timeaudit.dashboard."+value["uid"], href=definition_href)))
     return records, artifacts
-
-
-def last_change(path):
-    return subprocess.check_output([GIT, "-C", str(ROOT), "log", "-1", "--format=%cI", "--", str(path)], text=True, timeout=4).strip() or None
 
 
 def retain_failed(snapshot, path, *, previous=None):
@@ -392,12 +462,12 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
         attempt("raw_since", retention_start)
         publish("database", ("context", "db_bytes", "raw_since"))
         clipboard_latest = clipboard_sampled_at = clipboard_cursor = None
-        changes = None
+        changes = {}
         def viewer():
             nonlocal changes
             put(dict(viewer=dict(text="还没接上", web_open=False)),
                 "本机开始菜单 TimeAudit 剪贴板历史可打开；共享网页尚无本机启动入口")
-            # On failure, the two dashboard groups still get their independent reads.
+            # Missing history leaves only the event dates unknown.
             changes = definition_dates(VIEWER, WEBSITE)
             snapshot["event_times"]["viewer"] = changes.get(VIEWER)
         attempt("viewer", viewer)
@@ -461,7 +531,7 @@ def export_snapshot(aggregate, after, until, output, *, static=False, config_pat
             snapshot.update(artifacts=artifacts, dashboard_records=records)
         def website_dashboards():
             put(dict(website_dashboards=len(list(ROOT.glob(WEBSITE)))))
-            snapshot["event_times"]["website_dashboards"] = changes.get(WEBSITE) if changes is not None else last_change(WEBSITE)
+            snapshot["event_times"]["website_dashboards"] = changes.get(WEBSITE)
         attempt("dashboards", dashboards)
         attempt("website_dashboards", website_dashboards)
         started = time.monotonic()
