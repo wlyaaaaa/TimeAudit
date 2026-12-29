@@ -15,7 +15,7 @@
 | 查诊断查询接口和缺测定义 | `TIMEAUDIT_DIAGNOSTIC_SUMMARY_CONTRACT.md` |
 | 查卡顿、备份或值守诊断的操作 | `DIAGNOSTICS_OPERATIONS.md` |
 | 安装、换机或恢复面板 | `快速部署.md` |
-| 查 Grafana 面板怎么读 | `使用手册.md` |
+| 查 Grafana 面板怎么读 | `使用手册.md`（78 面板逐项精讲见 `docs/manual-dashboards.md`，6 表全字段词典见 `docs/manual-schema-dictionary.md`） |
 | 维护剪贴板历史 sidecar | `clipboard_history/README.md` |
 | 核本机临时输出与运行文件 | `LOCAL_RUNTIME_FILES.md` |
 | 查进程活动留存 | `PROCESS_ACTIVITY_RETENTION.md` |
