@@ -6,10 +6,14 @@ import asyncio
 import time
 import psutil
 import os
-import re
 
 from game_live_reader import read_focus
-from lifecycle_worker import check_process_elevation, check_file_signature, unknown_executable_path
+from lifecycle_worker import (
+    check_process_elevation,
+    check_file_signature,
+    unknown_executable_path,
+    sanitize_command_line,
+)
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -26,27 +30,6 @@ try:
     kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 except Exception:
     pass
-
-def sanitize_command_line(process_name, cmdline):
-    if not cmdline:
-        return ""
-    proc_lower = process_name.lower()
-    
-    if any(x in proc_lower for x in ["chrome", "msedge", "browser"]):
-        cmdline = re.sub(r'--mojo-platform-channel-handle=\d+', '--mojo-platform-channel-handle=<handle>', cmdline)
-        cmdline = re.sub(r'--renderer-client-id=\d+', '--renderer-client-id=<client-id>', cmdline)
-        cmdline = re.sub(r'--field-trial-handle=[\d,a-zA-Z]+', '--field-trial-handle=<handle>', cmdline)
-        cmdline = re.sub(r'--metrics-shmem-handle=[\d,a-zA-Z]+', '--metrics-shmem-handle=<handle>', cmdline)
-        cmdline = re.sub(r'--pseudonymization-salt-handle=[\d,a-zA-Z]+', '--pseudonymization-salt-handle=<handle>', cmdline)
-        cmdline = re.sub(r'--trace-process-track-uuid=\d+', '--trace-process-track-uuid=<uuid>', cmdline)
-        cmdline = re.sub(r'--launch-time-ticks=\d+', '--launch-time-ticks=<ticks>', cmdline)
-        cmdline = re.sub(r'--time-ticks-at-unix-epoch=-\d+', '--time-ticks-at-unix-epoch=<ticks>', cmdline)
-    elif "multitip" in proc_lower or "360" in proc_lower:
-        cmdline = re.sub(r'/package=[a-f0-9]{32}', '/package=<md5-package>', cmdline)
-        cmdline = re.sub(r'/Message=[a-zA-Z0-9+/=]+', '/Message=<base64-message>', cmdline)
-        cmdline = re.sub(r'/adpopid=[a-f0-9]{32}', '/adpopid=<md5-adpopid>', cmdline)
-        
-    return cmdline
 
 class WindowStateTracker:
     def __init__(self):

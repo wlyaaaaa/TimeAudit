@@ -1,12 +1,18 @@
 import json
+import os
+import runpy
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from clipboard_history.control import ControlState, read_control_state, write_control_state
+from clipboard_history.control import (
+    ControlState, cleanup_stale_status_files, read_control_state, write_control_state, write_status,
+)
+from clipboard_history.paths import runtime_paths
 from clipboard_history.backup import create_backup, restore_backup, verify_backup
 from clipboard_history.model import (
     CAPTURE_LIMIT_BYTES,
@@ -341,6 +347,71 @@ class StorageTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_failed_replace_preserves_original_and_cleans_up(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "heartbeat.json"
+        write_status(path, last_sequence=1)
+        original = path.read_bytes()
+        failure = OSError("replace failed")
+        with patch("os.replace", side_effect=failure), self.assertRaises(OSError) as caught:
+            write_status(path, last_sequence=2)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(list(root.iterdir()), [path])
+        write_status(path, last_sequence=3)
+        self.assertEqual(json.loads(path.read_bytes())["last_sequence"], 3)
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 collector and file sharing")
+    def test_busy_heartbeat_does_not_block_other_status_or_replay_old_values(self):
+        paths = runtime_paths(self.enterContext(tempfile.TemporaryDirectory()))
+        module = runpy.run_path(str(Path(__file__).parent / "clipboard_history" / "collector.pyw"),
+                                run_name="clipboard_history.collector")
+        collector = object.__new__(module["Collector"])
+        collector.paths, collector.hwnd = paths, 1
+        collector.control = ControlState(False, 0)
+        collector.event_identity = dict
+        collector.last_sequence = 1
+        collector.heartbeat("startup_baseline")
+        statuses = (paths.heartbeat, paths.collector_state)
+
+        def sequences():
+            self.assertFalse(list(paths.root.glob("*.tmp")))
+            return [json.loads(path.read_bytes())["last_sequence"] for path in statuses]
+
+        with patch.object(module["user32"], "SetTimer", return_value=2) as timer, \
+                patch.object(module["user32"], "KillTimer"):
+            with paths.heartbeat.open("rb"):
+                collector.last_sequence = 2
+                collector.heartbeat("clipboard_observed")
+                self.assertEqual(sequences(), [1, 2])
+            timer.assert_called_once()
+            collector.retry_status()
+            self.assertEqual(sequences(), [2, 2])
+            with paths.collector_state.open("rb"):
+                collector.last_sequence = 3
+                collector.heartbeat("clipboard_observed")
+                self.assertEqual(sequences(), [3, 2])
+            collector.last_sequence = 4
+            collector.heartbeat("clipboard_observed")
+            collector.retry_status()
+            self.assertEqual(sequences(), [4, 4])
+
+    def test_cleanup_only_expired_status_temps(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        suffix = "." + "a" * 32 + ".tmp"
+        stale = {".heartbeat.json" + suffix, ".collector-state.json" + suffix}
+        keep = {"heartbeat.json", "collector-state.json", "control.json", ".control.json" + suffix,
+                "clipboard_history.sqlite3", ".heartbeat.json" + suffix + ".bak",
+                ".heartbeat.json.bad.tmp", ".collector-state.json." + "C" * 32 + ".tmp"}
+        for name in stale | keep:
+            path = root / name
+            path.touch()
+            os.utime(path, (1, 1))
+        fresh = ".heartbeat.json." + "b" * 32 + ".tmp"
+        (root / fresh).touch()
+        cleanup_stale_status_files(root)
+        self.assertEqual({p.name for p in root.iterdir()}, keep | {fresh})
+
     def test_pause_state_is_atomic_and_persistent(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "control.json"
