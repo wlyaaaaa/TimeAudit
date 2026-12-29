@@ -65,7 +65,7 @@ ShowQuickClipboard(prev_hwnd) {
         if !DllCall("PostMessageW", "Ptr", hwnd, "UInt", 0x8047, "Ptr", prev_hwnd, "Ptr", 0)
             throw Error("切换失败")
     } catch {
-        TrayTip("快捷剪贴板未启动，请检查安装。暂停 TimeAudit 热键可用系统 Win+V。", "TimeAudit")
+        TrayTip("快捷剪贴板未就绪。可直接按 Win+V 打开系统剪贴板历史。", "TimeAudit")
     }
 }
 

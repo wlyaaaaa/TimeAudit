@@ -167,10 +167,22 @@ seconds.
 
 Pending file writes, reads and removals use the existing worker pool. Each
 producer waits for its own file to be flushed and renamed. The database writer
-follows queue order even when files finish out of order, and waits for an
+normally follows queue order even when files finish out of order, and waits for an
 in-flight save before removing a committed head. A blocked process, window
 or lifecycle file no longer occupies the hardware loop. A slow hardware file
 can still cause missed slots. A file still being written is not a saved sample.
+
+Only a process activity or window context write timeout triggers priority
+hardware replay on reconnect. The writer considers up to 32 hardware or
+unclassified entries, one at a time. It stops taking new candidates after two
+seconds or at an unfinished save, then retries the original queue head. Hardware
+success alone does not clear the database failure.
+
+If a published pending file is confirmed malformed or lacks a required field,
+the collector renames it in place to `*.json.<unique-id>.corrupt` without
+changing its contents, removes it from replay and logs a sampling gap. I/O
+errors, including sharing violations and failed renames, leave the entry queued
+for retry.
 
 While hardware sampling is active, the existing jitter thread checks once a
 second for a sample interval over five seconds. At most one `hardware_gap` line

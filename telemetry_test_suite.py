@@ -7,7 +7,7 @@ import os
 import time
 import subprocess
 import threading
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 import psutil
 
 # 控制台编码自愈：默认 GBK(cp936) 控制台无法编码日志里的 emoji，setUpClass 首个 print 即会
@@ -23,6 +23,23 @@ from activity_worker import ProcessActivityWorker
 from hardware_worker import HardwareTelemetryWorker
 from context_worker import WindowStateTracker
 from lifecycle_worker import ProcessLifecycleWorker, check_file_signature, SIGNATURE_CACHE
+
+
+class _SuiteHardware(HardwareTelemetryWorker):
+    """测试不接管游戏浮窗、PresentMon 会话或本机硬件监视器的安装。"""
+
+    def _run_game_overlay(self):
+        pass
+
+    def _start_presentmon_listener(self):
+        pass
+
+    def _cleanup_presentmon_session_once(self):
+        return True  # terminate 也会在进程退出时调用，不能清掉现役会话。
+
+    def _auto_prepare_lhm_async(self):
+        pass
+
 
 class TelemetryEngineTestSuite(unittest.TestCase):
     
@@ -79,7 +96,7 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         hardware_worker = None
         try:
             activity_worker = ProcessActivityWorker()
-            hardware_worker = HardwareTelemetryWorker()
+            hardware_worker = _SuiteHardware()
 
             fg_app = "test_ai_runtime_engine.exe"
 
@@ -230,7 +247,7 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         print("\n[TEST-03] 正确性验证：三工数据流统一时间戳对齐完整性测试...")
         
         activity_worker = ProcessActivityWorker()
-        hardware_worker = HardwareTelemetryWorker()
+        hardware_worker = _SuiteHardware()
         
         # 创建一个对齐时间戳
         test_timestamp = datetime.datetime(2026, 6, 8, 12, 0, 0, tzinfo=datetime.timezone.utc)
@@ -317,70 +334,21 @@ class TelemetryEngineTestSuite(unittest.TestCase):
         self.assertEqual(activity_executed_args[0], hw_executed_args[1], "致命时序对齐 Bug：多轨落库的时间戳存在微小偏离，无法进行 SQL Join 关联！")
         print(f" ✅  时间戳微秒级物理对齐测试成功！对齐时间线: {activity_executed_args[0]}")
 
-    # =========================================================================
-    # 🎯 数据正确性测试：Blackwell/GDDR7 显存结温保护与 Hotspot 合并
-    # =========================================================================
-    def test_04_blackwell_gddr7_hotspot_safety_clamp(self):
-        print("\n[TEST-04] 正确性验证：Blackwell/GDDR7 显存颗粒温控与 Hotspot 合并限制测试...")
-        
-        # 模拟 NVML 物理读取接口，将其进行全防御的 Monkey-Patch
-        import pynvml
-        orig_get_util = pynvml.nvmlDeviceGetUtilizationRates
-        orig_get_temp = pynvml.nvmlDeviceGetTemperature
-        orig_get_power = pynvml.nvmlDeviceGetPowerUsage
-        orig_get_throttle = pynvml.nvmlDeviceGetCurrentClocksThrottleReasons
-        # 与 test_01 一致：必须连同新增 EventReasons 一起 mock，否则真实函数收到 MagicMock 假句柄会 C 层硬崩溃
-        orig_get_event = getattr(pynvml, "nvmlDeviceGetCurrentClocksEventReasons", None)
-        orig_get_clock = pynvml.nvmlDeviceGetClockInfo
-        orig_get_pcie = pynvml.nvmlDeviceGetPcieThroughput
+    def test_04_blackwell_gddr7_junction_is_not_core_hotspot(self):
+        print("\n[TEST-04] 正确性验证：显存结温不能代替 GPU 核心热点温度...")
 
-        mock_util = MagicMock()
-        mock_util.gpu = 40.0
-        pynvml.nvmlDeviceGetUtilizationRates = MagicMock(return_value=mock_util)
-
-        # 模拟：核心温度 55°C，显存（GDDR7）结温极热达 98°C
-        def mock_get_temp(handle, sensor_type):
-            if sensor_type == 0: # GPU Core
-                return 55.0
-            elif sensor_type == 1: # GPU Memory
-                return 98.0
-            return 40.0
-
-        pynvml.nvmlDeviceGetTemperature = mock_get_temp
-        pynvml.nvmlDeviceGetPowerUsage = MagicMock(return_value=180000) # 180W
-        pynvml.nvmlDeviceGetCurrentClocksThrottleReasons = MagicMock(return_value=0)
-        pynvml.nvmlDeviceGetCurrentClocksEventReasons = MagicMock(return_value=0)
-        pynvml.nvmlDeviceGetClockInfo = MagicMock(return_value=2500)
-        pynvml.nvmlDeviceGetPcieThroughput = MagicMock(return_value=10000)
-        
-        worker = None
-        try:
-            worker = HardwareTelemetryWorker()
-            worker.nvml_initialized = True
-            worker.gpu_handle = MagicMock()
-            # 直接调用确定性的纯采样方法，而非 collect_hardware_snapshot —— 后者返回的 GPU 字段由后台
-            # pdh_thread 异步刷入 cached_pdh_data，测试 monkey-patch 与后台线程节拍存在竞态(旧版因此恒读到
-            # 初值 0.0 而失败)，且 collect 还会用 LHM 真实热点覆盖。_sample_nvml_gpu_metrics 同步内联了
-            # max(core+12, mem_junction) 的热点合并逻辑，可在不依赖线程时序的前提下精确校验。
+        # 只采 NVML，避免启动后台线程或混入 LHM 的真实核心热点读数。
+        worker = HardwareTelemetryWorker.__new__(HardwareTelemetryWorker)
+        worker.nvml_initialized = True
+        worker.gpu_handle = object()
+        with patch("hardware_worker.pynvml") as nvml:
+            nvml.nvmlDeviceGetUtilizationRates.return_value.gpu = 40.0
+            nvml.nvmlDeviceGetTemperature.side_effect = lambda handle, sensor: {0: 55.0, 1: 98.0}[sensor]
             metrics = worker._sample_nvml_gpu_metrics()
 
-            # 🚨 验证 1：GPU 核心温度是否准确提取
-            self.assertEqual(metrics["gpu_core_temp"], 55.0)
-            # 🚨 验证 2：板卡热点温度是否自动被温度最高的显存颗粒结温（98°C）实施合并保护
-            self.assertEqual(metrics["gpu_hotspot_temp"], 98.0, "热点温度合并机制失效，未能反映真实的 GDDR7 显存结温过载状态。")
-        finally:
-            if worker is not None:
-                worker.terminate()
-            pynvml.nvmlDeviceGetTemperature = orig_get_temp
-            pynvml.nvmlDeviceGetUtilizationRates = orig_get_util
-            pynvml.nvmlDeviceGetPowerUsage = orig_get_power
-            pynvml.nvmlDeviceGetCurrentClocksThrottleReasons = orig_get_throttle
-            if orig_get_event is not None:
-                pynvml.nvmlDeviceGetCurrentClocksEventReasons = orig_get_event
-            pynvml.nvmlDeviceGetClockInfo = orig_get_clock
-            pynvml.nvmlDeviceGetPcieThroughput = orig_get_pcie
-
-        print(f" ✅  显存结温极限合并保护校验通过！Core: {metrics['gpu_core_temp']}°C | Hotspot: {metrics['gpu_hotspot_temp']}°C (已准确融合 GDDR7 高热红线)")
+        self.assertEqual(metrics["gpu_core_temp"], 55.0)
+        self.assertIsNone(metrics["gpu_hotspot_temp"])
+        print(" ✅  核心温度 55°C，显存结温 98°C，缺少核心热点传感器时热点留空。")
 
     # =========================================================================
     # 🎯 稳定性测试：断线自愈队列 FIFO 纯物理时序悬挂重试

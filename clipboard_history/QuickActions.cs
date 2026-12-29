@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using Map = System.Collections.Generic.Dictionary<string,object>;
 
@@ -167,19 +168,42 @@ internal sealed class Target {
 
 internal static class Bridge {
     internal static string Python=Path.GetFullPath(@".venv\Scripts\python.exe");
+    internal static int TransferSeconds=120;
+    static async Task<string> Exchange(Process p,string input) {
+        using(var stdout=p.StandardOutput)
+        using(var stderr=p.StandardError) {
+            var stdin=p.StandardInput;
+            var output=stdout.ReadToEndAsync();
+            var errors=stderr.BaseStream.CopyToAsync(Stream.Null);
+            // Redirected stdin is a synchronous pipe. Even closing it belongs off the waiting thread.
+            var write=Task.Run(delegate {
+                using(stdin) {
+                    if(input==null) return;
+                    byte[] bytes=Encoding.UTF8.GetBytes(input);
+                    stdin.BaseStream.Write(bytes,0,bytes.Length);
+                }
+            });
+            try { await Task.WhenAll(write,output,errors).ConfigureAwait(false); }
+            catch(IOException) { return null; } // A killed child can break the pending write.
+            return output.Result;
+        }
+    }
     static string Pipe(string exe,string args,string input,int seconds) {
         var start=new ProcessStartInfo(exe,args) { CreateNoWindow=true, UseShellExecute=false,
-            RedirectStandardInput=true, RedirectStandardOutput=true, StandardOutputEncoding=Encoding.UTF8 };
+            RedirectStandardInput=true, RedirectStandardOutput=true, RedirectStandardError=true,
+            StandardOutputEncoding=Encoding.UTF8 };
+        var clock=Stopwatch.StartNew();
+        Func<int> remaining=()=>(int)Math.Max(0,seconds*1000L-clock.ElapsedMilliseconds);
         using(var p=Process.Start(start)) {
-            var output=p.StandardOutput.ReadToEndAsync();
-            if(input!=null) {
-                byte[] bytes=Encoding.UTF8.GetBytes(input);
-                p.StandardInput.BaseStream.Write(bytes,0,bytes.Length);
+            var exchange=Exchange(p,input);
+            if(!p.WaitForExit(remaining()) || !exchange.Wait(remaining())) {
+                try { if(!p.HasExited) p.Kill(); }
+                catch(InvalidOperationException) { } // Exited between the check and Kill.
+                catch(System.ComponentModel.Win32Exception e) { throw new TimeoutException("进程超时",e); }
+                throw new TimeoutException();
             }
-            p.StandardInput.Close();
-            if(!p.WaitForExit(seconds*1000)) { p.Kill(); throw new TimeoutException(); }
-            if(p.ExitCode!=0 || !output.Wait(2000)) throw new IOException();
-            return output.Result;
+            if(p.ExitCode!=0 || exchange.Result==null) throw new IOException();
+            return exchange.Result;
         }
     }
     internal static void Verify() {
@@ -194,7 +218,10 @@ internal static class Bridge {
             png=png==null?null:Convert.ToBase64String(png) };
         string data=json.Serialize(request);
         lease.Check();
-        var answer=(Map)json.DeserializeObject(Pipe(Python,"-B -m clipboard_history.quick_transfer",data,120));
+        string response;
+        try { response=Pipe(Python,"-B -m clipboard_history.quick_transfer",data,TransferSeconds); }
+        catch(TimeoutException) { return "传输超时，结果未确认"; }
+        var answer=(Map)json.DeserializeObject(response);
         lease.Check();
         if(answer.ContainsKey("png")) return Clip.Temporary(Convert.FromBase64String((string)answer["png"]),"手机新图");
         return (string)answer["message"];

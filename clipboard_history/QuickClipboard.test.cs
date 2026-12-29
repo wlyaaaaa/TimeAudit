@@ -55,6 +55,11 @@ internal static class Smoke {
     }
     [STAThread] static int Main(string[] args) {
         try {
+            if(args.Length==3 && args[2]=="clipboard_history.quick_transfer") {
+                File.WriteAllText(Path.Combine(Folder,"blocked.pid"),Process.GetCurrentProcess().Id.ToString());
+                Thread.Sleep(15000); // Never read stdin. Bound the fixture's lifetime even on regression.
+                return 1;
+            }
             if(args.Length==0) {
                 IntPtr station=CreateWindowStation(null,0,0x10000000,IntPtr.Zero);
                 Success(station!=IntPtr.Zero,"CreateWindowStation");
@@ -128,6 +133,9 @@ internal sealed partial class Picker {
         object reject=Bridge.Transfer("phone",lease,new Card { Id="fixture" },new string('x',100001),null);
         Assert((string)reject=="文字过长或格式不支持","transfer preflight");
         Smoke.Log("python_pipe=pass (oversize rejection, no transfer)");
+        // All UI transfers below use the non-reading fixture, even if a test fails.
+        Bridge.Python=Application.ExecutablePath;
+        Bridge.TransferSeconds=1;
         History.FileName=Path.Combine(Smoke.Folder,"clipboard_history.sqlite3");
         int code=1;
         EventHandler run=null;
@@ -156,6 +164,22 @@ internal sealed partial class Picker {
     void Key(Keys key) {
         Message m=Message.Create(edit.Handle,0x100,(IntPtr)key,IntPtr.Zero);
         edit.PreProcessMessage(ref m);
+    }
+    void CheckBlockedTransfer(Card card) {
+        byte[] png=card.Png;
+        card.Png=new byte[4*1024*1024];
+        var clock=Stopwatch.StartNew();
+        Act("phone");
+        Assert(transferring,"transfer did not start");
+        Until(()=>!transferring,"blocked stdin");
+        Assert(message.Contains("超时"),"missing timeout receipt");
+        card.Png=png;
+        int pid=int.Parse(File.ReadAllText(Path.Combine(Smoke.Folder,"blocked.pid")));
+        try {
+            using(var child=Process.GetProcessById(pid))
+                Assert(child.WaitForExit(1000),"blocked child still running");
+        } catch(ArgumentException) { } // The process has already exited.
+        Smoke.Log("blocked_stdin=timeout transfer_released=pass child_exited=pass elapsed_ms="+clock.ElapsedMilliseconds);
     }
     void Exercise(string station) {
         using(var sink=new Form())
@@ -212,6 +236,7 @@ internal sealed partial class Picker {
             edit.Text="图片"; Until(()=>!searching && rows.Count==5 && photos.Count==5,"thumbnails");
             Key(Keys.Down); Notice(""); Snapshot("quick-native-images");
             var selected=rows[index];
+            CheckBlockedTransfer(selected);
             Act("copy"); Until(()=>!Visible && !busy,"copy image");
             Assert(Clipboard.ContainsData("PNG") && Clipboard.ContainsData(DataFormats.Dib),"image formats");
             var fallback=Clip.Current(Clip.GetClipboardSequenceNumber());
