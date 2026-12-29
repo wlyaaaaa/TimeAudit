@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -11,6 +13,7 @@ from typing import Any
 
 CONTROL_SCHEMA = "timeaudit.clipboard-control.v1"
 STATUS_SCHEMA = "timeaudit.clipboard-status.v1"
+_STATUS_TEMP = re.compile(r"\.(?:heartbeat|collector-state)\.json\.[0-9a-f]{32}\.tmp")
 
 
 @dataclass(frozen=True)
@@ -19,17 +22,47 @@ class ControlState:
     generation: int
 
 
+def cleanup_stale_status_files(root: Path) -> None:
+    cutoff = time.time() - 3600
+    with suppress(OSError), os.scandir(root) as entries:
+        for entry in entries:
+            if not _STATUS_TEMP.fullmatch(entry.name):
+                continue
+            with suppress(OSError):
+                if entry.is_file(follow_symlinks=False) and entry.stat().st_mtime < cutoff:
+                    os.unlink(entry.path)
+
+
+def is_sharing_error(error: OSError) -> bool:
+    # Replacing a file opened without FILE_SHARE_DELETE can also return ACCESS_DENIED.
+    return getattr(error, "winerror", None) in (5, 32, 33)
+
+
 def _atomic_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     data = (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
         "utf-8"
     )
-    with temporary.open("xb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    stream = temporary.open("xb")
+    replaced = False
+    try:
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.replace(temporary, path)
+        except OSError as error:
+            if not is_sharing_error(error):
+                raise
+            time.sleep(0)  # Yield to the reader without a timed wait in a UI callback.
+            os.replace(temporary, path)
+        replaced = True
+    finally:
+        if not replaced:
+            with suppress(OSError):
+                temporary.unlink()
 
 
 def read_control_state(path: Path) -> ControlState:

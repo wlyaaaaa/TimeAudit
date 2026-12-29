@@ -15,7 +15,12 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from clipboard_history import SCHEMA_VERSION
-from clipboard_history.control import read_control_state, write_status
+from clipboard_history.control import (
+    cleanup_stale_status_files,
+    is_sharing_error,
+    read_control_state,
+    write_status,
+)
 from clipboard_history.paths import runtime_paths
 from clipboard_history.storage import ClipboardStore
 from clipboard_history.win32_clipboard import (
@@ -29,6 +34,7 @@ WM_DESTROY = 0x0002
 WM_QUERYENDSESSION = 0x0011
 WM_ENDSESSION = 0x0016
 WM_TIMER = 0x0113
+STATUS_RETRY_TIMER = 2
 WM_POWERBROADCAST = 0x0218
 WM_WTSSESSION_CHANGE = 0x02B1
 WM_CLIPBOARDUPDATE = 0x031D
@@ -190,9 +196,35 @@ class Collector:
             "pid": os.getpid(),
             "schema_version": SCHEMA_VERSION,
         }
-        write_status(self.paths.heartbeat, **common)
-        write_status(self.paths.collector_state, **common)
-        self._last_heartbeat = now
+        self._write_statuses(
+            {self.paths.heartbeat: common, self.paths.collector_state: common},
+            retry=bool(self.hwnd) and reason != "collector_stopping",
+        )
+        if not self._pending_status:
+            self._last_heartbeat = now
+
+    def _write_statuses(self, statuses: dict[Path, dict], *, retry: bool) -> None:
+        # A newer heartbeat supersedes any outstanding retry for the previous snapshot.
+        self._pending_status = {}
+        failure = None
+        for path, fields in statuses.items():
+            try:
+                write_status(path, **fields)
+            except OSError as error:
+                if retry and is_sharing_error(error) and user32.SetTimer(
+                    self.hwnd, STATUS_RETRY_TIMER, 20, None
+                ):
+                    self._pending_status[path] = fields
+                else:
+                    failure = failure or error
+        if failure:
+            raise failure
+
+    def retry_status(self) -> None:
+        user32.KillTimer(self.hwnd, STATUS_RETRY_TIMER)
+        if self._pending_status:
+            self._write_statuses(self._pending_status, retry=False)
+            self._last_heartbeat = time.monotonic()
 
     def refresh_control(self) -> None:
         latest = read_control_state(self.paths.control)
@@ -286,15 +318,16 @@ def main() -> int:
     args = parser.parse_args()
     if in_ai_child_session():
         return 0
-    collector = Collector(args.data_root)
+    paths = runtime_paths(args.data_root)
     mutex_name = (
         "Local\\PersonalOSClipboardCollector_"
-        + hashlib.sha256(str(collector.paths.root).lower().encode()).hexdigest()[:24]
+        + hashlib.sha256(str(paths.root).lower().encode()).hexdigest()[:24]
     )
     mutex = kernel32.CreateMutexW(None, True, mutex_name)
     if not mutex or ctypes.get_last_error() == 183:
-        collector.close()
         return 0
+    cleanup_stale_status_files(paths.root)
+    collector = Collector(paths.root)
 
     @WNDPROC
     def window_proc(hwnd, message, wparam, lparam):
@@ -302,7 +335,10 @@ def main() -> int:
             collector.on_clipboard_update()
             return 0
         if message == WM_TIMER:
-            collector.refresh_control()
+            if wparam == STATUS_RETRY_TIMER:
+                collector.retry_status()
+            else:
+                collector.refresh_control()
             return 0
         if message == WM_POWERBROADCAST:
             if wparam == PBT_APMSUSPEND:
