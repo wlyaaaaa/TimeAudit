@@ -30,6 +30,24 @@ OnExit(SafeExitHandler)
 SetTimer(SampleGamepadInput, 50)
 SetTimer(CaptureActiveWindow, -2000, 1)
 
+#UseHook
+^#b:: {
+    static last := -3000
+    tick := DllCall("GetTickCount64", "UInt64")
+    if tick - last < 3000 {
+        KeyWait("b")
+        return
+    }
+    last := tick
+    DllCall("GetSystemTimeAsFileTime", "Int64*", &stamp := 0)
+    try Run('"' A_ScriptDir '\.venv\Scripts\pythonw.exe" -B -m diagnostics.stutter_blackbox --filetime ' stamp, A_ScriptDir, "Hide")
+    catch {
+        try FileAppend(A_NowUTC " blackbox launch failed" Chr(10), A_ScriptDir "\log\telemetry.log")
+    }
+    KeyWait("b")
+}
+#UseHook False
+
 SampleGamepadInput() {
     global lastGamepadInput, suspended
     static xinput := DllCall("LoadLibrary", "Str", A_WinDir "\System32\xinput1_4.dll", "Ptr")
