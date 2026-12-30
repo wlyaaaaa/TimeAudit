@@ -100,7 +100,8 @@ func panelDialogs(cx *core.Scope, state *panelState) core.Node {
 		},
 	}
 	noteEditor := ui.Dialog{
-		Open: func() bool { return state.noteOpen.Get() },
+		Open:            func() bool { return state.noteOpen.Get() },
+		NoCloseOnEscape: true,
 		OnOpenChange: func(open bool, _ base.Reason) {
 			if !open {
 				state.closeNoteEditor()
@@ -111,6 +112,13 @@ func panelDialogs(cx *core.Scope, state *panelState) core.Node {
 		DescriptionFunc: func() string { return i18n.T(i18n.NoteEditBody) },
 		TestID:          "note-editor",
 		Children: []core.Node{
+			core.Show{
+				When: func() bool { return !state.imeComposing.Get() },
+				Then: func(cx *core.Scope) core.Node {
+					cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways}, state.closeNoteEditor)
+					return nil
+				},
+			},
 			ui.Input{
 				Value:               func() string { return state.noteText.Get() },
 				OnChange:            func(value string) { state.noteText.Set(value) },

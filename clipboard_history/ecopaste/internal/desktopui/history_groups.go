@@ -65,6 +65,9 @@ func (s *historyState) closeGroupPrompt() {
 	s.groupPromptOpen.Set(false)
 	s.groupPromptRenameID.Set("")
 	s.groupPromptName.Set("")
+	if s.resetIME != nil {
+		s.resetIME()
+	}
 	if wasOpen {
 		s.returnFocus()
 	}

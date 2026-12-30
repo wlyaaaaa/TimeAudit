@@ -60,6 +60,9 @@ func (s *historyState) closeNoteEditor() {
 	s.noteOpen.Set(false)
 	s.noteTargetID.Set("")
 	s.noteText.Set("")
+	if s.resetIME != nil {
+		s.resetIME()
+	}
 	if wasOpen {
 		s.returnFocus()
 	}

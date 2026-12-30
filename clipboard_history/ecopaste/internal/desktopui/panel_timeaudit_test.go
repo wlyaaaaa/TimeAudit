@@ -383,4 +383,127 @@ func TestPanelChineseIMECompositionYieldsEscEnterBackspaceAndArrows(t *testing.T
 	}
 }
 
+func TestPanelGroupPromptIMECloseRestoresMainShortcuts(t *testing.T) {
+	history := &fakeHistory{
+		items: []presentation.HistoryItem{
+			{ID: "one", Kind: "text", Title: "第一条记录", CanDelete: true, DeleteConfirm: true},
+			{ID: "two", Kind: "text", Title: "第二条记录", CanDelete: true, DeleteConfirm: true},
+		},
+	}
+	hidden := 0
+	app := startPanel(t, Model{History: history, OnHide: func() { hidden++ }})
+	app.WaitFor("text:第一条记录", 2*time.Second)
+
+	// Open group prompt and start Chinese IME composition.
+	app.Key("mod+n")
+	app.WaitFor("id:group-name-input", 2*time.Second)
+	app.Compose("id:group-name-input", "gongzuo")
+
+	// Escape while composing in group-prompt must NOT close the prompt or panel.
+	app.Key("escape")
+	app.Settle()
+	if !app.Exists("id:group-name-input") {
+		t.Fatal("escape closed group prompt while IME was composing")
+	}
+	if hidden != 0 {
+		t.Fatalf("escape hid panel %d times while group prompt IME was composing", hidden)
+	}
+
+	// Clicking a capsule tab dismisses group-prompt while composing without blur/composition-end.
+	app.Press("id:capsule-all")
+	app.WaitForGone("id:group-name-input", 2*time.Second)
+
+	// Main-panel shortcuts (arrows, backspace, enter, escape) must work immediately.
+	app.Key("down")
+	app.WaitUntil(2*time.Second, func() bool {
+		history.mu.Lock()
+		defer history.mu.Unlock()
+		return history.previewedID == "two"
+	})
+	app.Key("backspace")
+	app.WaitFor("id:delete-confirm", 2*time.Second)
+	app.Press("id:delete-cancel")
+	app.WaitForGone("id:delete-confirm", 2*time.Second)
+	waitForSearchFocus(t, app, "cancelling delete after group prompt IME close")
+
+	app.Key("enter")
+	waitForPaste(t, app, history, "two")
+
+	app.Key("escape")
+	app.WaitUntil(2*time.Second, func() bool { return hidden == 1 })
+	if hidden != 1 {
+		t.Fatalf("escape after dismissing group prompt hid panel %d times, want 1", hidden)
+	}
+}
+
+func TestPanelNoteEditorIMEEscapeAndCloseRestoreMainShortcuts(t *testing.T) {
+	history := &fakeHistory{
+		items: []presentation.HistoryItem{
+			{ID: "one", Kind: "text", Title: "第一条记录", CanDelete: true, DeleteConfirm: true},
+			{ID: "two", Kind: "text", Title: "第二条记录", CanDelete: true, DeleteConfirm: true},
+		},
+	}
+	hidden := 0
+	app := startPanel(t, Model{History: history, OnHide: func() { hidden++ }})
+	app.WaitFor("text:第一条记录", 2*time.Second)
+
+	// 1. Escape inside note-editor while composing must NOT close the dialog;
+	//    Escape after composition ends DOES close it cleanly.
+	app.Key("mod+m")
+	app.WaitFor("id:note-editor-input", 2*time.Second)
+	app.Compose("id:note-editor-input", "beizhu")
+	app.Key("escape")
+	app.Settle()
+	if !app.Exists("id:note-editor-input") {
+		t.Fatal("escape closed note editor while IME was composing")
+	}
+	if hidden != 0 {
+		t.Fatalf("escape hid panel %d times while note editor IME was composing", hidden)
+	}
+
+	app.Compose("id:note-editor-input", "")
+	app.Key("escape")
+	app.WaitForGone("id:note-editor-input", 2*time.Second)
+	waitForSearchFocus(t, app, "closing note editor with escape after composition")
+	if hidden != 0 {
+		t.Fatalf("escape hid panel %d times instead of only closing note editor", hidden)
+	}
+
+	// 2. Closing note-editor via Cancel while composing must reset imeComposing
+	//    and immediately restore main-panel shortcuts.
+	app.Key("mod+m")
+	app.WaitFor("id:note-editor-input", 2*time.Second)
+	app.Compose("id:note-editor-input", "quxiao")
+	app.Press("id:note-cancel")
+	app.WaitForGone("id:note-editor-input", 2*time.Second)
+	waitForSearchFocus(t, app, "cancelling note editor while composing")
+
+	app.Key("down")
+	app.WaitUntil(2*time.Second, func() bool {
+		history.mu.Lock()
+		defer history.mu.Unlock()
+		return history.previewedID == "two"
+	})
+
+	// 3. Closing note-editor via Save while composing must also reset imeComposing
+	//    and immediately restore main-panel shortcuts.
+	app.Key("mod+m")
+	app.WaitFor("id:note-editor-input", 2*time.Second)
+	app.Compose("id:note-editor-input", "baocun")
+	app.Press("id:note-save")
+	app.WaitForGone("id:note-editor-input", 2*time.Second)
+	waitForSearchFocus(t, app, "saving note editor while composing")
+
+	app.Key("backspace")
+	app.WaitFor("id:delete-confirm", 2*time.Second)
+	app.Press("id:delete-cancel")
+	app.WaitForGone("id:delete-confirm", 2*time.Second)
+
+	app.Key("escape")
+	app.WaitUntil(2*time.Second, func() bool { return hidden == 1 })
+	if hidden != 1 {
+		t.Fatalf("escape after closing note editor hid panel %d times, want 1", hidden)
+	}
+}
+
 func ptrBounds(b core.Bounds) *core.Bounds { return &b }

@@ -52,12 +52,14 @@ func (s *panelState) syncSearchDeleteShortcuts() {
 	}
 	empty := s.query.Get() == ""
 	options := core.KeyOptions{When: core.KeyAlways, FocusWithin: s.searchRef}
-	for _, key := range reservedShortcutKeys(scope, shortcut.Delete, shortcuts.Delete) {
-		if !empty && isUnmodifiedDeletionKey(key) {
-			continue
+	scope.Run(func() {
+		for _, key := range reservedShortcutKeys(scope, shortcut.Delete, shortcuts.Delete) {
+			if !empty && isUnmodifiedDeletionKey(key) {
+				continue
+			}
+			s.searchDelete = append(s.searchDelete, scope.OnKeySequenceWith([]string{key}, options, s.deleteSelectedItem))
 		}
-		s.searchDelete = append(s.searchDelete, scope.OnKeySequenceWith([]string{key}, options, s.deleteSelectedItem))
-	}
+	})
 }
 
 // isUnmodifiedDeletionKey reports whether key is one of the unmodified keys

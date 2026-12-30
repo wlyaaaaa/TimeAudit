@@ -121,6 +121,7 @@ func newPanelState(cx *core.Scope, model Model) *panelState {
 		hoveredID:         core.NewSignal(cx, ""),
 	}
 	history.restoreFocus = state.restoreSearchFocus
+	history.resetIME = func() { state.setIMEComposing(false) }
 	history.closePreview = state.closePreview
 	history.queryChanged = state.syncSearchDeleteShortcuts
 	history.refreshDisplay = state.refreshDisplay

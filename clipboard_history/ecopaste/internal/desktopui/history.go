@@ -43,6 +43,7 @@ type historyState struct {
 	previewOpen         *core.Signal[bool]
 	closePreview        func()
 	restoreFocus        func()
+	resetIME            func()
 	queryChanged        func()
 	refreshDisplay      func()
 	clearOverlays       func()
@@ -453,6 +454,9 @@ func (s *historyState) loadMore() {
 // openPanel applies the configured open behavior. On macOS the same reset
 // runs whenever the panel becomes visible rather than only when it is created.
 func (s *historyState) openPanel() {
+	if s.resetIME != nil {
+		s.resetIME()
+	}
 	if s.syncPersonalLock() {
 		return
 	}
