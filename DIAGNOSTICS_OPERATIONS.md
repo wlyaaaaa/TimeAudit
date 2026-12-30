@@ -360,6 +360,10 @@ RTSS 和 MSI Afterburner 会自行重建原厂登录任务。检查开始和等�
 
 ## Time-state persistence
 
+TimeAudit.ahk restores normal CPU, disk I/O and memory priorities on startup.
+Each serialized capture schedules the next sample two seconds from its start.
+Slow writes consume that wait. Missed samples are never replayed.
+
 Time-state intervals are UTC. Idle starts at the first qualifying sample.
 The two-minute wait and any audio exemption retain their observed states.
 Timer delay or clock discontinuity becomes

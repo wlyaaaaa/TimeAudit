@@ -3,6 +3,11 @@
 #Include %A_ScriptDir%\timeaudit_state.ahk
 Persistent
 
+; A scheduled launch can lower CPU, disk and memory priorities independently.
+DllCall("SetPriorityClass", "Ptr", -1, "UInt", 0x20) ; NORMAL_PRIORITY_CLASS
+DllCall("ntdll\NtSetInformationProcess", "Ptr", -1, "Int", 33, "UInt*", &ioNormal := 2, "UInt", 4)
+DllCall("ntdll\NtSetInformationProcess", "Ptr", -1, "Int", 39, "UInt*", &memoryNormal := 5, "UInt", 4)
+
 global logPath := "E:\Projects\Tools\TimeAudit\log\buffer.csv"
 global ahkHeartbeatPath := "E:\Projects\Tools\TimeAudit\log\ahk_heartbeat"
 global healthPath := A_ScriptDir . "\log\ahk_health.json"
@@ -110,6 +115,8 @@ SampleGamepadInput() {
 CaptureActiveWindow() {
     global captureErrors, captureFailing
     Critical(true)
+    ; Start the next two-second wait now so a slow flush doesn't add another wait.
+    SetTimer(CaptureActiveWindow, -2000, 1)
     try {
         CaptureActiveWindowCore()
         captureFailing := false
@@ -120,7 +127,6 @@ CaptureActiveWindow() {
     finally {
         WriteAhkHeartbeat()
         WriteAhkHealth()
-        SetTimer(CaptureActiveWindow, -2000, 1)
         Critical(false)
     }
 }
