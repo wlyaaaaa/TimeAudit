@@ -103,6 +103,14 @@ function Find-MainProc {
     }
 }
 
+function Find-AhkProcs {
+    @(Get-CimInstance Win32_Process -Filter "Name='AutoHotkey64.exe'" |
+        Where-Object {
+            $_.CommandLine -match $ahkScriptPattern -or
+            ($_.SessionId -eq 0 -and [string]::IsNullOrWhiteSpace($_.CommandLine))
+        })
+}
+
 function Test-HeartbeatFresh($path, $maxAgeSeconds) {
     $item = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
     if (-not $item) { return $false }
@@ -763,16 +771,18 @@ function Restart-Ahk($reason) {
     Log ("TimeAudit.ahk {0} - attempting restart" -f $reason)
     if (-not (Test-Path $ahkScript)) { Log "ABORT: TimeAudit.ahk path missing" }
     else {
-        $existing = Find-Proc 'AutoHotkey64.exe' $ahkScriptPattern
-        if ($existing) {
+        $existing = @(Find-AhkProcs)
+        if ($existing.Count -gt 0) {
             Assert-WatchdogBudget 10
-            Stop-Process -Id $existing.ProcessId -Force -ErrorAction SilentlyContinue
+            foreach ($proc in $existing) {
+                Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+            }
             Start-Sleep -Seconds 2
         }
         Restart-ViaTask 'TimeAudit_WatchdogAhkRestart_tmp' $ahkExe ('"{0}"' -f $ahkScript) 'E:\Projects\Tools\TimeAudit'
-        $now = Find-Proc 'AutoHotkey64.exe' $ahkScriptPattern
+        $now = Find-AhkProcs | Where-Object { $_.SessionId -gt 0 } | Select-Object -First 1
         if ($now -and (Test-HeartbeatFresh $ahkHeartbeat $ahkHeartbeatMaxAgeSeconds)) {
-            Log ("RESTART OK - TimeAudit.ahk PID {0}" -f $now.ProcessId)
+            Log ("RESTART OK - TimeAudit.ahk PID {0} (Session {1})" -f $now.ProcessId, $now.SessionId)
         }
         else      { Log "RESTART FAILED - TimeAudit.ahk still down" }
     }
@@ -780,8 +790,18 @@ function Restart-Ahk($reason) {
 
 # #SingleInstance Force inside the script makes a relaunch idempotent. A fresh payload-free
 # heartbeat additionally proves that the AHK message loop is making progress.
-$ahkProc = Find-Proc 'AutoHotkey64.exe' $ahkScriptPattern
-if (-not $ahkProc) {
+# Session 0 (S4U/service) instances cannot read interactive input or foreground windows.
+$ahkProcs = @(Find-AhkProcs)
+$session0Ahk = @($ahkProcs | Where-Object { $_.SessionId -eq 0 })
+$ahkProc = $ahkProcs | Where-Object { $_.SessionId -gt 0 } | Select-Object -First 1
+if ($session0Ahk.Count -gt 0) {
+    Assert-WatchdogBudget 10
+    foreach ($proc in $session0Ahk) {
+        Log ("TimeAudit.ahk PID {0} detected in Session 0 - terminating" -f $proc.ProcessId)
+        Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Restart-Ahk 'running in Session 0 (non-interactive)'
+} elseif (-not $ahkProc) {
     Restart-Ahk 'NOT running'
 } elseif (-not (Test-HeartbeatFresh $ahkHeartbeat $ahkHeartbeatMaxAgeSeconds)) {
     Assert-WatchdogBudget $sidecarGraceSeconds

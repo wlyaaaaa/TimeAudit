@@ -24,7 +24,7 @@ if not exist "%PYTHONW%" (
 echo [*] 检查 AHK 守护进程...
 :: Existing healthy activity capture must survive dependency recovery. The
 :: watchdog separately owns recovery of a present but unhealthy AHK instance.
-powershell -NoProfile -NonInteractive -Command "$target=Join-Path $env:PROJECT_DIR 'TimeAudit.ahk'; $pattern='(?i)(?:^|\s|\x22)'+[regex]::Escape($target)+'(?:\x22|\s|$)'; if (Get-CimInstance Win32_Process -Filter \"Name='AutoHotkey64.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $pattern }) { exit 0 }; exit 1" >nul 2>nul
+powershell -NoProfile -NonInteractive -Command "$target=Join-Path $env:PROJECT_DIR 'TimeAudit.ahk'; $pattern='(?i)(?:^|\s|\x22)'+[regex]::Escape($target)+'(?:\x22|\s|$)'; if (Get-CimInstance Win32_Process -Filter \"Name='AutoHotkey64.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -match $pattern -and $_.SessionId -gt 0 }) { exit 0 }; exit 1" >nul 2>nul
 if %errorlevel% neq 0 start "" "%PROJECT_DIR%\TimeAudit.ahk"
 
 echo [*] 启动 Docker Desktop 并等待 Linux engine 就绪...

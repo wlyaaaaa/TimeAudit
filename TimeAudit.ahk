@@ -1,6 +1,16 @@
 ﻿#Requires AutoHotkey v2.0
 #SingleInstance Force
 #Include %A_ScriptDir%\timeaudit_state.ahk
+
+; Interactive desktop session required: Session 0 (S4U/service) breaks GetLastInputInfo() and GetForegroundWindow().
+if (DllCall("kernel32\ProcessIdToSessionId", "UInt", DllCall("kernel32\GetCurrentProcessId", "UInt"), "UInt*", &sessionId := 0) && sessionId == 0) {
+    try {
+        DirCreate(A_ScriptDir "\log")
+        FileAppend(A_NowUTC " TimeAudit.ahk refused to run in Session 0 (non-interactive)" Chr(10), A_ScriptDir "\log\telemetry.log")
+    }
+    ExitApp(2)
+}
+
 Persistent
 
 ; A scheduled launch can lower CPU, disk and memory priorities independently.

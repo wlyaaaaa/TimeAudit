@@ -77,11 +77,15 @@ def test_recovery_bootstrap_preserves_existing_containers_and_exact_ahk():
     line = next(line for line in source.splitlines() if "$target=Join-Path" in line)
     command = line.split('-Command "', 1)[1].rsplit('" >nul', 1)[0].replace('\\"', '"')
     environment = dict(os.environ, PROJECT_DIR=str(ROOT))
-    for path, expected in ((str(ROOT / "TimeAudit.ahk"), 0),
-                           (str(ROOT / "TimeAudit.ahk.backup"), 1),
-                           (str(ROOT.parent / "Other" / "TimeAudit.ahk"), 1)):
+    for path, session_id, expected in ((str(ROOT / "TimeAudit.ahk"), 1, 0),
+                                       (str(ROOT / "TimeAudit.ahk"), 0, 1),
+                                       (str(ROOT / "TimeAudit.ahk.backup"), 1, 1),
+                                       (str(ROOT.parent / "Other" / "TimeAudit.ahk"), 1, 1)):
         commandline = '"C:\\Program Files\\AutoHotkey\\v2\\AutoHotkey64.exe" "' + path + '"'
-        fixture = "function Get-CimInstance { param($Filter,$ErrorAction) [pscustomobject]@{CommandLine='" + commandline.replace("'", "''") + "'} }; "
+        fixture = (
+            "function Get-CimInstance { param($Filter,$ErrorAction) "
+            "[pscustomobject]@{CommandLine='" + commandline.replace("'", "''") + "';SessionId=" + str(session_id) + "} }; "
+        )
         result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", fixture + command],
                                 env=environment, capture_output=True, timeout=15)
         assert result.returncode == expected, result.stderr.decode(errors="replace")
