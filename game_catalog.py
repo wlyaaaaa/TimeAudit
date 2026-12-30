@@ -18,7 +18,9 @@ SIDE_ROLE = re.compile(r"launcher|battleye|anti.?cheat|start_protected_game|"
 EMULATORS = {"dolphin.exe", "retroarch.exe"}
 NON_GAME_STEMS = {"explorer", "dwm", "applicationframehost", "shellexperiencehost",
                   "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "msedgewebview2",
-                  "steam", "steamwebhelper", "wallpaper32", "wallpaper64", "discord", "codex"}
+                  "steam", "steamwebhelper", "wallpaper32", "wallpaper64", "wallpaperui",
+                  "wallpaperservice32", "wallpaperservice64", "webwallpaper64", "edgewallpaper64",
+                  "discord", "codex"}
 # These exact installation identities have a known front-end role.
 APP_PATHS = (
     "Google/Chrome/Application/chrome.exe", "Microsoft/Edge/Application/msedge.exe",
@@ -63,13 +65,48 @@ def steam_tree(data, keys, pos=0):
     return values, pos + 1
 
 
-def steam_catalog(steam_root):
-    data = (steam_root / "appcache/appinfo.vdf").read_bytes()
+def has_steam_appinfo(steam_root):
+    steam_root = Path(steam_root)
+    shard_dir = steam_root / "appcache/appinfo"
+    return ((shard_dir.is_dir() and next(shard_dir.glob("appinfo_*.vdf"), None) is not None)
+            or (steam_root / "appcache/appinfo.vdf").is_file())
+
+
+def find_steam_root(hive, prefix):
+    candidates = []
+    steam_path = registry_value(hive, prefix + r"Software\Valve\Steam", "SteamPath")
+    if steam_path:
+        candidates.append(Path(steam_path))
+    steam_exe = registry_value(hive, prefix + r"Software\Valve\Steam", "SteamExe")
+    if steam_exe:
+        candidates.append(Path(steam_exe).parent)
+    if os.name == "nt":
+        for key in (r"SOFTWARE\WOW6432Node\Valve\Steam", r"SOFTWARE\Valve\Steam"):
+            install_path = registry_value(winreg.HKEY_LOCAL_MACHINE, key, "InstallPath")
+            if install_path:
+                candidates.append(Path(install_path))
+    for var, default in (("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("ProgramFiles", "")):
+        base = os.environ.get(var, default)
+        if base:
+            candidates.append(Path(base) / "Steam")
+    unique, seen = [], set()
+    for candidate in candidates:
+        key = PureWindowsPath(candidate)
+        if key not in seen:
+            seen.add(key)
+            unique.append(candidate)
+    for candidate in unique:
+        if has_steam_appinfo(candidate):
+            return candidate
+    return unique[0] if unique else Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam"
+
+
+def _read_steam_appinfo_v29(data, needed):
     magic, _, offset = struct.unpack_from("<IIQ", data)
     if magic != 0x07564429 or not 16 < offset < len(data):
         raise ValueError("unknown Steam appinfo format")
-    keys = data[offset + 4:].decode("utf-8").split("\0")
-    entries, pos = {}, 16
+    keys = data[offset + 4:].decode("utf-8", errors="replace").split("\0")
+    products, pos = {}, 16
     while pos + 8 < offset:
         app, size = struct.unpack_from("<II", data, pos)
         if not app:
@@ -77,35 +114,112 @@ def steam_catalog(steam_root):
         end = pos + 8 + size
         if not pos + 68 < end <= offset:
             raise ValueError("invalid Steam entry size")
-        entries[app], pos = (pos + 68, end), end
+        if app in needed:
+            try:
+                products[app] = steam_tree(data[pos + 68:end], keys)[0]["appinfo"]
+            except (ValueError, KeyError, IndexError, struct.error):
+                pass
+        pos = end
+    return products
+
+
+def _read_steam_appinfo_v2a(data, needed):
+    if len(data) < 44:
+        raise ValueError("truncated Steam sharded appinfo header")
+    magic, _, _, _, entry_count, index_size, _, string_size, data_size = struct.unpack_from("<9I", data)
+    if magic != 0x0756442a:
+        raise ValueError("unknown Steam appinfo format")
+    index_start = 44
+    string_start = index_start + index_size
+    data_start = string_start + string_size
+    if data_start + data_size > len(data):
+        raise ValueError("invalid Steam sharded appinfo bounds")
+    if not entry_count:
+        return {}
+    if index_size < entry_count * 12 or index_size % entry_count:
+        raise ValueError("invalid Steam sharded appinfo index")
+    record_size = index_size // entry_count
+    keys, products = None, {}
+    for index in range(entry_count):
+        app, offset, size = struct.unpack_from("<III", data, index_start + index * record_size)
+        if app not in needed or size <= 20 or offset + size > data_size:
+            continue
+        if keys is None:
+            keys = data[string_start:data_start].decode("utf-8", errors="replace").split("\0")
+        try:
+            payload = data[data_start + offset + 20:data_start + offset + size]
+            products[app] = steam_tree(payload, keys)[0]["appinfo"]
+        except (ValueError, KeyError, IndexError, struct.error):
+            continue
+    return products
+
+
+def _steam_appinfo_products(steam_root, needed):
+    shard_dir = steam_root / "appcache/appinfo"
+    shards = sorted(shard_dir.glob("appinfo_*.vdf")) if shard_dir.is_dir() else []
+    if shards:
+        products, valid_shards = {}, 0
+        for shard in shards:
+            try:
+                shard_products = _read_steam_appinfo_v2a(shard.read_bytes(), needed)
+            except (OSError, ValueError, struct.error):
+                continue
+            valid_shards += 1
+            products.update(shard_products)
+        if valid_shards:
+            return products
+    data = (steam_root / "appcache/appinfo.vdf").read_bytes()
+    if len(data) < 4:
+        raise ValueError("truncated Steam appinfo file")
+    magic, = struct.unpack_from("<I", data)
+    if magic == 0x07564429:
+        return _read_steam_appinfo_v29(data, needed)
+    if magic == 0x0756442a:
+        return _read_steam_appinfo_v2a(data, needed)
+    raise ValueError("unknown Steam appinfo format")
+
+
+def steam_catalog(steam_root):
+    steam_root = Path(steam_root)
     libraries = [steam_root]
-    library_file = steam_root / "steamapps/libraryfolders.vdf"
-    if library_file.is_file():
-        libraries.extend(Path(path.replace("\\\\", "\\")) for path in
-                         re.findall(r'(?m)^\s*"path"\s+"([^"]+)"', library_file.read_text(encoding="utf-8-sig")))
-    result = {}
+    for relative in ("steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"):
+        library_file = steam_root / relative
+        if library_file.is_file():
+            libraries.extend(Path(path.replace("\\\\", "\\")) for path in
+                             re.findall(r'(?m)^\s*"path"\s+"([^"]+)"', library_file.read_text(encoding="utf-8-sig")))
+            break
+    installed = []
     for library in dict.fromkeys(libraries):
         for manifest in (library / "steamapps").glob("appmanifest_*.acf"):
             try:
                 info = fields(manifest, "appid|name|installdir")
                 directory = PureWindowsPath(library / "steamapps/common" / info["installdir"])
-                app = int(info["appid"])
-                start, end = entries[app]
-                product = steam_tree(data[start:end], keys)[0]["appinfo"]
-                launches = product.get("config", {}).get("launch", {})
-                direct = {}
-                for launch in launches.values():
-                    exe = launch.get("executable", "")
-                    oslist = launch.get("config", {}).get("oslist", "")
-                    if exe.lower().endswith(".exe") and (not oslist or "windows" in oslist):
-                        direct[directory / exe] = bool(SIDE_ROLE.search(exe.lower()) or
-                            launch.get("type") in {"config", "editor"} or launch.get("config", {}).get("ownsdlc"))
-                common = product["common"]
-                title = common.get("name_localized", {}).get("schinese") or info["name"]
-                kind = "application" if re.search(r"desktop pet|desktop buddy|桌宠", title.casefold()) else common["type"].lower()
-                result[directory] = (app, kind, info["name"], direct)
-            except (OSError, ValueError, KeyError, IndexError, struct.error):
+                installed.append((directory, int(info["appid"]), info["name"]))
+            except (OSError, ValueError, KeyError):
                 continue
+    if not installed:
+        return {}
+    products = _steam_appinfo_products(steam_root, {app for _, app, _ in installed})
+    result = {}
+    for directory, app, name in installed:
+        try:
+            product = products[app]
+            launches = product.get("config", {}).get("launch", {})
+            direct = {}
+            for launch in launches.values():
+                if not isinstance(launch, dict):
+                    continue
+                exe = launch.get("executable", "")
+                oslist = launch.get("config", {}).get("oslist", "")
+                if exe.lower().endswith(".exe") and (not oslist or "windows" in oslist):
+                    direct[directory / exe] = bool(SIDE_ROLE.search(exe.lower()) or
+                        launch.get("type") in {"config", "editor"} or launch.get("config", {}).get("ownsdlc"))
+            common = product["common"]
+            title = common.get("name_localized", {}).get("schinese") or name
+            kind = "application" if re.search(r"desktop pet|desktop buddy|桌宠", title.casefold()) else common["type"].lower()
+            result[directory] = (app, kind, name, direct)
+        except (ValueError, KeyError, TypeError):
+            continue
     return result
 
 
@@ -219,8 +333,7 @@ def package_identity(path, _minute):
 @lru_cache(maxsize=2)
 def catalogs(_minute):
     root, hive, prefix = catalog_user()
-    steam_root = Path(registry_value(hive, prefix + r"Software\Valve\Steam", "SteamPath")
-                      or Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Steam")
+    steam_root = find_steam_root(hive, prefix)
     known_apps = {PureWindowsPath(steam_root / "steam.exe")}
     for var in ("ProgramFiles", "ProgramFiles(x86)"):
         if os.environ.get(var):
@@ -241,7 +354,7 @@ def classify(executable, parent_process=None, *, displayed=False):
         return UNKNOWN
     minute = time.monotonic() // 60
     apps, steam, windows, nvidia = catalogs(minute)
-    if path in apps or (displayed and (path.stem.casefold() in NON_GAME_STEMS or SIDE_ROLE.search(path.name.casefold()))):
+    if path in apps or path.stem.casefold() in NON_GAME_STEMS or (displayed and SIDE_ROLE.search(path.name.casefold())):
         return NON_GAME
     if "windowsapps" in (part.casefold() for part in path.parts):
         return package_identity(path, minute)
