@@ -956,7 +956,8 @@ def git_commit_and_push(do_push, dashboard_paths):
             raise GitSyncError(
                 "dashboard allowlist had no staged changes after export; refusing ambiguous commit"
             )
-        msg = "chore(grafana): 自动备份仪表盘快照 " + datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        beijing_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+        msg = "chore(grafana): 自动备份仪表盘快照 " + beijing_now.strftime("%Y-%m-%d %H:%M") + " 北京时间"
         git(["-c", "eagent.commitSource=automation", "commit", "-m", msg, "--", *paths], check=True)
         log("已本地提交仪表盘变更。")
 
