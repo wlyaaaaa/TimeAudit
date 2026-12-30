@@ -140,8 +140,10 @@ CaptureActiveWindowCore() {
     currentProcess := ""
     currentTitle := ""
     
-    ; 键鼠和手柄均无操作达到门槛后，再查音频豁免。
-    isIdleState := (A_TimeIdlePhysical >= maxIdleTime
+    ; #UseHook 只装键盘钩子，A_TimeIdlePhysical 会忽略鼠标与 Sunshine/Moonlight 串流注入输入，
+    ; 必须使用基于 GetLastInputInfo() 的 A_TimeIdle（勿改回 A_TimeIdlePhysical）。
+    ; 键鼠（含串流）和手柄均无操作达到门槛后，再查音频豁免。
+    isIdleState := (A_TimeIdle >= maxIdleTime
         && (!lastGamepadInput || DllCall("GetTickCount64", "UInt64") - lastGamepadInput >= maxIdleTime))
     if (!isLocked && isIdleState && IsSystemAudioPlaying()) {
         isIdleState := false
@@ -232,8 +234,10 @@ WriteAhkHealth() {
     for item in focus.lockStarts
         locks .= (locks = "" ? "" : ",") . '"' . item.started . '"'
     ; 驾驶舱通知读这三项判断人在不在电脑前，见 PCConfig docs/runtime/cockpit-notify.md
+    ; 保留键名 idle_physical_ms 兼容既有 schema；值必须取 A_TimeIdle（GetLastInputInfo），
+    ; 避免 #UseHook 启用时丢失鼠标与 Sunshine/Moonlight 串流注入输入（勿改回 A_TimeIdlePhysical）。
     payload := '{"schema":"timeaudit.ahk-health.v1","state":"' . status
-        . '","idle_physical_ms":' . A_TimeIdlePhysical
+        . '","idle_physical_ms":' . A_TimeIdle
         . ',"locked":' . (isLocked ? "true" : "false")
         . ',"lock_starts_utc":[' . locks . ']'
         . ',"screen_off":' . (isScreenOff ? "true" : "false")

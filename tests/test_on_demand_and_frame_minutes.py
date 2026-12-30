@@ -45,7 +45,7 @@ def test_frame_policy_migration_insert_and_reread():
         (:'a','{"frame_source":{"exe":"Wallpaper32.exe"},"fps_average_frames":5}'),
         (:'a'::timestamptz+'1 minute','{"frame_source":{"exe":"wallpaper64.exe"},"game_frame_histogram":{"bins":[[1008000,1]]}}');
     """ + install + r"""
-    SELECT 'backfill',count(*),count(ft),sum(cur_count),min(lo),max(latest_fps)
+    SELECT 'backfill',count(*),count(ft),sum(cur_count),sum(av_count),min(lo),max(latest_fps),sum(window_sum),sum(measured_seconds)
       FROM hardware_frame_minute WHERE samples>0;
     INSERT INTO fact_system_hardware(timestamp,measurement_quality)
     SELECT :'a'::timestamptz + offset_s * interval '1 second',
@@ -55,14 +55,26 @@ def test_frame_policy_migration_insert_and_reread():
     FROM (VALUES (61,900000,'{"frame_source":{"exe":"wallpaper64.exe"},"frame_peak_excluded":"desktop_renderer"}'::jsonb),
         (62,120000,'{"frame_source":{"exe":"desktop.exe"}}'::jsonb),
         (121,620000,'{"frame_source":{"exe":"game.exe","foreground_match":true},"game_displayed_fps":80}'::jsonb),
-        (181,700000,'{"frame_source":{"exe":"wallpaper64.exe","foreground_match":true},"game_displayed_fps":80}'::jsonb)
+        (181,700000,'{"frame_source":{"exe":"wallpaperui.exe","foreground_match":true},"game_displayed_fps":80}'::jsonb)
     ) x(offset_s,us,q);
-    SELECT 'trigger',array_agg(ft ORDER BY m),sum(window_sum),sum(measured_seconds) FROM hardware_frame_minute WHERE samples>0;
-    -- Simulate an existing installation with a ready, stale peak and one pending slot.
-    ALTER FUNCTION frame_wallpaper(jsonb) RENAME TO previous_policy;
-    UPDATE hardware_frame_minute SET ft=1008, ready=(m<>:'a'::timestamptz) WHERE samples>0;
+    SELECT 'trigger',array_agg(ft ORDER BY m),array_agg(latest_fps ORDER BY m),sum(cur_count),sum(window_sum),sum(measured_seconds)
+      FROM hardware_frame_minute WHERE samples>0;
+    SELECT 'minutes_basis',array_agg(cur ORDER BY m),array_agg(av ORDER BY m),array_agg(lo ORDER BY m),array_agg(ft ORDER BY m)
+      FROM public.frame_minutes(:'a'::timestamptz - interval '1 minute', :'a'::timestamptz + interval '4 minutes', true)
+      WHERE m BETWEEN :'a'::timestamptz AND :'a'::timestamptz + interval '3 minutes';
+    -- Simulate an existing installation on the old wallpaper policy (no v2 comment) with stale metrics and one pending slot.
+    COMMENT ON FUNCTION public.frame_wallpaper(jsonb) IS NULL;
+    UPDATE hardware_frame_minute SET ft=1008, latest_fps=450, cur_count=9, av_count=9, lo=12, window_sum=450, measured_seconds=1,
+      ready=(m<>:'a'::timestamptz) WHERE samples>0;
     """ + install + r"""
-    SELECT 'retry',array_agg(ft ORDER BY m),sum(window_sum),sum(measured_seconds) FROM hardware_frame_minute WHERE samples>0 AND ready;
+    SELECT 'retry',array_agg(ft ORDER BY m),array_agg(latest_fps ORDER BY m),sum(cur_count),sum(window_sum),sum(measured_seconds)
+      FROM hardware_frame_minute WHERE samples>0 AND ready;
+    -- Rerunning when the v2 policy is already installed only fills pending slots and does not re-invalidate ready slots.
+    UPDATE hardware_frame_minute SET ft=777 WHERE m=:'a'::timestamptz + interval '2 minutes';
+    UPDATE hardware_frame_minute SET ready=false WHERE m=:'a'::timestamptz + interval '1 minute';
+    """ + install + r"""
+    SELECT 'idempotent',array_agg(ft ORDER BY m),count(*) FILTER (WHERE NOT ready)
+      FROM hardware_frame_minute WHERE samples>0;
     -- A full half-hour must compute the counter window once, not once per joined row.
     SELECT :'a'::timestamptz + interval '1 day' AS b \gset
     INSERT INTO fact_system_hardware(timestamp,measurement_quality)
@@ -83,9 +95,11 @@ def test_frame_policy_migration_insert_and_reread():
         psql -h /tmp -XAtq -v ON_ERROR_STOP=1
     """], input=sql, text=True, capture_output=True, timeout=90)
     assert run.returncode == 0, run.stderr
-    assert "backfill|2|0|2|50|90" in run.stdout
+    assert "backfill|2|0|0|0|||0|0" in run.stdout
     for stage in ("trigger", "retry"):
-        assert stage + "|{NULL,120,620,700}|320|4" in run.stdout
+        assert stage + "|{NULL,120,620,NULL}|{NULL,80,80,NULL}|2|160|2" in run.stdout
+    assert "minutes_basis|{NULL,80,80,NULL}|{NULL,80,80,NULL}|{NULL,50,50,NULL}|{NULL,120,620,NULL}" in run.stdout
+    assert "idempotent|{NULL,120,777,NULL}|0" in run.stdout
     nodes = [json.loads(run.stdout.split("slot_plan", 1)[1])[0]["Plan"]]
     for node in nodes:
         nodes.extend(node.get("Plans", []))

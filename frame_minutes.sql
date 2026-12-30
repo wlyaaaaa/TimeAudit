@@ -20,10 +20,20 @@ CREATE TABLE IF NOT EXISTS public.frame_submission_evidence (
     recording text NOT NULL, chain text NOT NULL, submissions numeric[] NOT NULL,
     CHECK (ended_at-started_at BETWEEN interval '0.5s' AND interval '2s')
 );
--- First install of this peak policy invalidates the old slots. Rerunning
--- this file after an interruption only fills outstanding half-hour batches.
+-- First install of this wallpaper exclusion policy invalidates the old slots.
+-- Rerunning this file after an interruption only fills outstanding half-hour batches.
 SELECT to_regprocedure('public.frame_seconds(jsonb)') IS NULL
-    OR to_regprocedure('public.frame_wallpaper(jsonb)') IS NULL AS refresh_windows \gset
+    OR to_regprocedure('public.frame_wallpaper(jsonb)') IS NULL
+    OR obj_description(to_regprocedure('public.frame_wallpaper(jsonb)'), 'pg_proc') IS DISTINCT FROM 'wallpaper_exclude_all_v2'
+    AS refresh_windows \gset
+
+-- Exclude dynamic wallpaper renderers and UI from all frame metrics (cur, av, lo, ft).
+CREATE OR REPLACE FUNCTION public.frame_wallpaper(q jsonb)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT (q->>'frame_peak_excluded' = 'desktop_renderer' OR
+        lower(q#>>'{frame_source,exe}') IN ('wallpaper32.exe','wallpaper64.exe','wallpaperui.exe')) IS TRUE
+$$;
+COMMENT ON FUNCTION public.frame_wallpaper(jsonb) IS 'wallpaper_exclude_all_v2';
 CREATE OR REPLACE FUNCTION public.frame_seconds(batch jsonb)
 RETURNS double precision LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
     SELECT seconds FROM (
@@ -43,7 +53,7 @@ CREATE OR REPLACE FUNCTION public.frame_evidence(at_time timestamptz, q jsonb, s
 RETURNS jsonb LANGUAGE plpgsql STABLE PARALLEL SAFE AS $$
 DECLARE batch jsonb := q->'game_frame_histogram';
 BEGIN
-    IF state IS DISTINCT FROM 'active' OR q IS NULL OR q ? 'fps_identity_pending' THEN RETURN NULL; END IF;
+    IF state IS DISTINCT FROM 'active' OR q IS NULL OR q ? 'fps_identity_pending' OR public.frame_wallpaper(q) THEN RETURN NULL; END IF;
     IF public.frame_seconds(batch) IS NOT NULL THEN
         IF batch ? 'seconds' AND q ? 'game_displayed_fps' AND q->>'game_displayed_fps' IS NULL THEN RETURN NULL; END IF;
         RETURN batch;
@@ -62,7 +72,8 @@ END $$;
 -- A legacy multiframe estimate is only useful when the source never recorded a game counter.
 CREATE OR REPLACE FUNCTION public.frame_window(q jsonb, av real, state text, raw_fps real, jitter real)
 RETURNS double precision LANGUAGE sql STABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN q ?| ARRAY['fps_identity_pending','game_displayed_fps','game_frame_reject_reason','game_frame_histogram'] THEN NULL
+    SELECT CASE WHEN public.frame_wallpaper(q)
+              OR q ?| ARRAY['fps_identity_pending','game_displayed_fps','game_frame_reject_reason','game_frame_histogram'] THEN NULL
          WHEN state='active' AND av>0
          AND (CASE WHEN q ? 'fps_average_frames' THEN (q->>'fps_average_frames')::int>=2
                    ELSE jitter>0 AND raw_fps>0 AND av<>raw_fps END) THEN av::double precision END
@@ -120,7 +131,8 @@ $$;
 CREATE OR REPLACE FUNCTION public.frame_valid(current_fps real, average_fps real,
     frametime_ms real, fps_capture_status text, fps_capture_detail text, measurement_quality jsonb)
 RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE WHEN fps_capture_status='active' AND fps_capture_detail='rtss_shared_memory_frame'
+    SELECT CASE WHEN public.frame_wallpaper(measurement_quality) THEN false
+        WHEN fps_capture_status='active' AND fps_capture_detail='rtss_shared_memory_frame'
                      AND frametime_ms BETWEEN 0.1 AND 1 AND current_fps BETWEEN 1000 AND 10000
                 THEN abs(frametime_ms-1000.0/nullif(current_fps,0)) < 0.001
         WHEN current_fps BETWEEN 0.5 AND 1000 THEN
@@ -132,15 +144,6 @@ RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
         AND ((fps_capture_detail = 'rtss_shared_memory_frame' AND measurement_quality IS NULL)
              OR ABS(frametime_ms - 1000.0 / current_fps) <= GREATEST(3.0, (1000.0 / current_fps) * 0.35))
         ELSE false END
-$$;
-
--- frame_valid also gates low FPS and the legacy FPS averages. Only exclude
--- wallpaper in the peak path shared by frame_add_sample and frame_slot_stats.
-CREATE OR REPLACE FUNCTION public.frame_wallpaper(q jsonb)
-RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT (q->>'frame_peak_excluded' = 'desktop_renderer' OR
-        (lower(q#>>'{frame_source,exe}') IN ('wallpaper32.exe','wallpaper64.exe')
-         AND NOT (q ? 'game_displayed_fps' AND q @> '{"frame_source":{"foreground_match":true}}'))) IS TRUE
 $$;
 
 -- Historical bins retain tenths of a millisecond. No frames means no peak.
