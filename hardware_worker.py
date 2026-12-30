@@ -268,6 +268,12 @@ class HardwareTelemetryWorker:
     RTSS_FRAME_FRESH_MILLISECONDS = 2000
     RTSS_PRESENTMON_SUPPRESS_SECONDS = 3.0
     RTSS_DESKTOP_RENDERERS = frozenset({"wallpaper32.exe", "wallpaper64.exe"})
+    RTSS_IGNORED_OVERLAYS = frozenset({
+        "quickclipboard.exe",
+        "clickshow.exe",
+        "pixpin.exe",
+        "dwm.exe",
+    })
     _overlay_probe = _overlay_key = _overlay_observation = None
 
     def __init__(self):
@@ -857,6 +863,10 @@ class HardwareTelemetryWorker:
     def _rtss_entry_is_desktop_renderer(cls, entry_prefix):
         return cls._rtss_entry_executable(entry_prefix).casefold() in cls.RTSS_DESKTOP_RENDERERS
 
+    @classmethod
+    def _rtss_entry_is_ignored_overlay(cls, entry_prefix):
+        return cls._rtss_entry_executable(entry_prefix).casefold() in cls.RTSS_IGNORED_OVERLAYS
+
     async def rtss_for_tick(self, process_id):
         """One in-flight read. Never carry a late frame into another sample."""
         if self._rtss_pending is not None and not self._rtss_pending.done():
@@ -991,6 +1001,8 @@ class HardwareTelemetryWorker:
                     entry_prefix = copy(candidate, 264)
                     candidate_pid = struct.unpack_from("<I", entry_prefix, 0)[0]
                     if not candidate_pid:
+                        continue
+                    if self._rtss_entry_is_ignored_overlay(entry_prefix):
                         continue
                     addresses[candidate_pid] = candidate
                     # A verified foreground frame needs no unrelated (possibly paged-out) slots.

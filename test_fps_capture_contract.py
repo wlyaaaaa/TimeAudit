@@ -412,6 +412,27 @@ class FpsCaptureContractTest(unittest.TestCase):
             hardware_worker.HardwareTelemetryWorker._rtss_entry_is_desktop_renderer(other)
         )
 
+    def test_rtss_ignored_overlay_skips_transient_desktop_utilities_only(self):
+        for path in (
+            b"E:\\Tools\\QuickClipboard\\quickclipboard.exe",
+            b"C:\\Tools\\ClickShow\\ClickShow.exe",
+            b"E:\\Program Files\\PixPin\\PixPin.exe",
+            b"C:\\Windows\\System32\\dwm.exe",
+        ):
+            entry = bytearray(264)
+            entry[4:4 + len(path)] = path
+            self.assertTrue(
+                hardware_worker.HardwareTelemetryWorker._rtss_entry_is_ignored_overlay(entry),
+                msg=path,
+            )
+        for path in (b"E:\\Steam\\wallpaper64.exe", b"E:\\Games\\Frostpunk2.exe", b"C:\\Bench\\3DMark.exe"):
+            entry = bytearray(264)
+            entry[4:4 + len(path)] = path
+            self.assertFalse(
+                hardware_worker.HardwareTelemetryWorker._rtss_entry_is_ignored_overlay(entry),
+                msg=path,
+            )
+
     def test_schema_bootstrap_runs_once_without_ddl_on_reconnect(self):
         source = (ROOT / "main.py").read_text(encoding="utf-8-sig")
         schema = (ROOT / "schema.sql").read_text(encoding="utf-8-sig")
