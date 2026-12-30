@@ -6,14 +6,15 @@ import (
 )
 
 // applyAppearance maps the stored theme to the appearance NSGo forces on
-// every app window. "auto" follows the system again.
+// every app window. "auto" follows the system; unset or unknown values default
+// to light.
 func applyAppearance(app *core.Scope, theme settings.Theme) {
 	switch theme {
-	case settings.ThemeLight:
-		app.SetAppearance(core.AppearanceLight)
 	case settings.ThemeDark:
 		app.SetAppearance(core.AppearanceDark)
-	default:
+	case settings.ThemeAuto:
 		app.SetAppearance(core.AppearanceSystem)
+	default:
+		app.SetAppearance(core.AppearanceLight)
 	}
 }

@@ -16,6 +16,23 @@ type shortcutHelpItem struct {
 	keys  string
 }
 
+func (s *panelState) isIMEComposing() bool {
+	return s != nil && s.imeComposing != nil && s.imeComposing.GetUntracked()
+}
+
+// setIMEComposing updates the active IME composition flag and removes/restores
+// KeyAlways bindings so Esc, Backspace, Delete, Up, Down, PageUp, PageDown,
+// and Enter reach the input method instead of closing the panel, deleting rows,
+// scrolling the list, or pasting prematurely.
+func (s *panelState) setIMEComposing(composing bool) {
+	if s == nil || s.imeComposing == nil || s.imeComposing.GetUntracked() == composing {
+		return
+	}
+	s.imeComposing.Set(composing)
+	s.syncIMEKeyBindings()
+	s.rebindShortcuts()
+}
+
 func (s *panelState) shortcutBlocked() bool {
 	return s.isLocked() || s.shortcutHelpOpen.Get() || s.filterMenuOpen.Get() || s.groupPromptOpen.Get() ||
 		s.groupDeleteOpen.Get() || s.clearOpen.Get() || s.deleteOpen.Get() || s.noteOpen.Get()
@@ -73,43 +90,8 @@ func reservedShortcutKeys(cx *core.Scope, action shortcut.Action, values ...stri
 // bindPanelShortcuts installs the fixed panel navigation keys, the Escape
 // overlay handling, and the configurable window shortcut set.
 func bindPanelShortcuts(cx *core.Scope, state *panelState) {
-	always := core.KeyOptions{When: core.KeyAlways}
 	state.keyScope = cx
 
-	escape := func() {
-		if state.clearOpen.Get() || state.deleteOpen.Get() || state.noteOpen.Get() || state.groupDeleteOpen.Get() {
-			return
-		}
-		switch {
-		case state.filterMenuOpen.Get():
-			state.setFilterMenuOpen(false)
-		case state.groupPromptOpen.Get():
-			state.setGroupPromptOpen(false)
-		case state.shortcutHelpOpen.Get():
-			state.setShortcutHelpOpen(false)
-		case state.previewOpen.Get():
-			state.closePreview()
-		default:
-			if !state.shortcuts.Get().CloseEnabled {
-				return
-			}
-			if state.model.OnHide != nil {
-				state.model.OnHide()
-			}
-		}
-	}
-	cx.OnKeyWith("escape", always, escape)
-	// A focused view with a tooltip binds Escape itself to hide the tooltip
-	// (core.mountTooltip); like the macOS key monitor the panel handles Escape
-	// first, so it hides the preview or panel instead of only the tooltip.
-	cx.OnKeyWith("escape", core.KeyOptions{When: core.KeyAlways, FocusWithin: state.rootRef}, escape)
-
-	// While the search field owns the keyboard, Up/Down move through the
-	// results the way the macOS panel's field forwards them, and Enter
-	// pastes through the field's OnSubmit.
-	inSearch := core.KeyOptions{
-		When: core.KeyAlways, Repeat: true, FocusWithin: state.searchRef,
-	}
 	navigate := func(enabled func(presentation.PanelShortcuts) bool, run func()) func() {
 		return func() {
 			if !enabled(state.shortcuts.Get()) || state.shortcutBlocked() {
@@ -130,14 +112,7 @@ func bindPanelShortcuts(cx *core.Scope, state *panelState) {
 	jumpLast := navigate(func(s presentation.PanelShortcuts) bool { return s.JumpLastEnabled }, func() {
 		state.jumpSelection(true)
 	})
-	pageUp := navigate(func(s presentation.PanelShortcuts) bool { return s.PageUpEnabled }, func() {
-		state.pageSelection(-1)
-	})
-	pageDown := navigate(func(s presentation.PanelShortcuts) bool { return s.PageDownEnabled }, func() {
-		state.pageSelection(1)
-	})
-	cx.OnKeyWith("up", inSearch, moveUp)
-	cx.OnKeyWith("down", inSearch, moveDown)
+
 	// The macOS panel's key monitor claims panel keys before any focused
 	// control sees them, whether the search field, a list row or a toolbar
 	// button has focus. KeyNotEditing takes the keys from any focused control
@@ -149,15 +124,96 @@ func bindPanelShortcuts(cx *core.Scope, state *panelState) {
 	cx.OnKeyWith("down", notEditing, moveDown)
 	cx.OnKeyWith("home", notEditing, jumpFirst)
 	cx.OnKeyWith("end", notEditing, jumpLast)
-	// macOS keeps Page Up/Down and Command-Up/Down navigating the list while
-	// the query is being typed, so these stay active over the search field.
+	// macOS keeps Command-Up/Down navigating the list while the query is being
+	// typed, so these stay active over the search field.
 	alwaysRepeat := core.KeyOptions{When: core.KeyAlways, Repeat: true}
 	cx.OnKeyWith("mod+up", alwaysRepeat, jumpFirst)
 	cx.OnKeyWith("mod+down", alwaysRepeat, jumpLast)
-	cx.OnKeyWith("pageup", alwaysRepeat, pageUp)
-	cx.OnKeyWith("pagedown", alwaysRepeat, pageDown)
 
+	state.syncIMEKeyBindings()
 	state.rebindShortcuts()
+}
+
+// syncIMEKeyBindings binds Escape, search Up/Down, and PageUp/PageDown only
+// while no input method is composing, so an active CJK IME receives those keys
+// directly before NSGo's surface keymap can consume them.
+func (s *panelState) syncIMEKeyBindings() {
+	if s.keyScope == nil {
+		return
+	}
+	for _, remove := range s.imeKeyRemovers {
+		remove()
+	}
+	s.imeKeyRemovers = nil
+	if s.isIMEComposing() {
+		return
+	}
+	cx := s.keyScope
+	always := core.KeyOptions{When: core.KeyAlways}
+	alwaysRepeat := core.KeyOptions{When: core.KeyAlways, Repeat: true}
+	inSearch := core.KeyOptions{
+		When: core.KeyAlways, Repeat: true, FocusWithin: s.searchRef,
+	}
+	escape := func() {
+		if s.isIMEComposing() {
+			return
+		}
+		if s.clearOpen.Get() || s.deleteOpen.Get() || s.noteOpen.Get() || s.groupDeleteOpen.Get() {
+			return
+		}
+		switch {
+		case s.filterMenuOpen.Get():
+			s.setFilterMenuOpen(false)
+		case s.groupPromptOpen.Get():
+			s.setGroupPromptOpen(false)
+		case s.shortcutHelpOpen.Get():
+			s.setShortcutHelpOpen(false)
+		case s.previewOpen.Get():
+			s.closePreview()
+		default:
+			if !s.shortcuts.Get().CloseEnabled {
+				return
+			}
+			if s.model.OnHide != nil {
+				s.model.OnHide()
+			}
+		}
+	}
+	navigate := func(enabled func(presentation.PanelShortcuts) bool, run func()) func() {
+		return func() {
+			if s.isIMEComposing() || !enabled(s.shortcuts.Get()) || s.shortcutBlocked() {
+				return
+			}
+			run()
+		}
+	}
+	moveUp := navigate(func(p presentation.PanelShortcuts) bool { return p.MoveUpEnabled }, func() {
+		s.moveSelection(-1)
+	})
+	moveDown := navigate(func(p presentation.PanelShortcuts) bool { return p.MoveDownEnabled }, func() {
+		s.moveSelection(1)
+	})
+	pageUp := navigate(func(p presentation.PanelShortcuts) bool { return p.PageUpEnabled }, func() {
+		s.pageSelection(-1)
+	})
+	pageDown := navigate(func(p presentation.PanelShortcuts) bool { return p.PageDownEnabled }, func() {
+		s.pageSelection(1)
+	})
+	bind := func(key string, opts core.KeyOptions, fn func()) {
+		s.imeKeyRemovers = append(s.imeKeyRemovers, cx.OnKeySequenceWith([]string{key}, opts, fn))
+	}
+	bind("escape", always, escape)
+	// A focused view with a tooltip binds Escape itself to hide the tooltip
+	// (core.mountTooltip); like the macOS key monitor the panel handles Escape
+	// first, so it hides the preview or panel instead of only the tooltip.
+	bind("escape", core.KeyOptions{When: core.KeyAlways, FocusWithin: s.rootRef}, escape)
+	// While the search field owns the keyboard, Up/Down move through the
+	// results the way the macOS panel's field forwards them, and Enter
+	// pastes through the field's OnSubmit.
+	bind("up", inSearch, moveUp)
+	bind("down", inSearch, moveDown)
+	bind("pageup", alwaysRepeat, pageUp)
+	bind("pagedown", alwaysRepeat, pageDown)
 }
 
 // rebindShortcuts removes the previous window action bindings and installs
@@ -198,13 +254,14 @@ func (s *panelState) bindWindowShortcuts(cx *core.Scope) {
 	// control that is not editing text, so a focused toolbar button cannot
 	// keep Enter, Space or an arrow for itself, and while the search field is
 	// editing only keys the field editor does not own still reach the action.
+	composing := s.isIMEComposing()
 	windowAction := func(action shortcut.Action, enabled bool, value string, fn func()) {
 		if !enabled {
 			return
 		}
 		for _, key := range reservedShortcutKeys(cx, action, value) {
 			bind(key, notEditing, fn)
-			if !searchEditingKey(key) {
+			if !composing && !searchEditingKey(key) {
 				bind(key, inSearch, fn)
 			}
 		}
@@ -310,7 +367,7 @@ func (s *panelState) bindWindowShortcuts(cx *core.Scope) {
 		defaultPaste := shortcut.Same(shortcuts.Paste, shortcut.DefaultKeys(shortcut.Paste))
 		for _, key := range reservedShortcutKeys(cx, shortcut.Paste, shortcuts.Paste) {
 			bind(key, notEditing, paste)
-			if !defaultPaste {
+			if !composing && !defaultPaste {
 				// The macOS search-mode handler activates on a customized paste
 				// key while the query is being edited; only the default binding
 				// leaves Control+V and modified Return to the field.
@@ -349,9 +406,13 @@ func (s *panelState) bindWindowShortcuts(cx *core.Scope) {
 }
 
 // submitSearch runs when the search field receives Enter. Plain Enter only
-// pastes while the Paste shortcut is enabled with its default Enter key.
+// pastes while unlocked, not composing in an IME, and the Paste shortcut is
+// enabled with its default Enter key.
 func submitSearch(state *panelState) func(string) {
 	return func(string) {
+		if state.isLocked() || state.isIMEComposing() {
+			return
+		}
 		shortcuts := state.shortcuts.Get()
 		if !shortcuts.PasteEnabled || !shortcut.Same(shortcuts.Paste, shortcut.DefaultKeys(shortcut.Paste)) {
 			return

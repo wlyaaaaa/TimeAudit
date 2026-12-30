@@ -42,11 +42,12 @@
 
 快捷剪贴板基于 `clipboard_history/ecopaste/` 内的开源 `ayangweb/EcoPaste`（`v2.4.1`，Apache-2.0，纯 Go + NSGo Direct2D）精简分叉编译而成，直接产出 `QuickClipboard.exe`。
 
-- **热键与进程托管**：`QuickClipboard.exe` 原生注册 `Ctrl+Alt+V` 呼出或收起面板（无 Win 键，本地和 Moonlight 串流都能稳通），默认关闭 `Win+V` 接管，系统原生 `Win+V` 始终不受影响。`TimeAudit.ahk` 启动时以相同权限拉起 `QuickClipboard.exe`（保留向管理员窗口粘贴的能力），并通过轻量 30 秒后台定时检测在意外退出时自动补拉。
+- **热键与进程托管**：`QuickClipboard.exe` 原生注册 `Ctrl+Alt+V`（`MOD_NOREPEAT`）呼出或收起面板（无 Win 键，本地和 Moonlight 串流都能稳通，松键后面板保持常开），默认关闭 `Win+V` 接管（`winV: false`），系统原生 `Win+V` 始终不受影响。`TimeAudit.ahk` 启动时以相同权限拉起 `QuickClipboard.exe`（保留向管理员窗口粘贴的能力），并通过轻量 30 秒后台定时检测在意外退出时自动补拉。
+- **外观与语言默认**：默认固定浅色主题（`appearance.theme = "light"`，对应 `settings.ThemeLight`）、简体中文（`zh-CN`）与 `#00A650` 正绿强调色；系统切换深色模式不会自动把面板翻成深色，设置页仍保留「浅色 / 深色 / 跟随系统」三项可选。
 - **采集与密文防线**：读取任何剪贴板内容前先检查 Win32 排除格式（`ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`、`CanIncludeInClipboardHistory=0`；不拦截 `CanUploadToCloudClipboard=0`），并复用 TimeAudit 疑似密钥规则（BitLocker 恢复密钥、显式凭据字段、PEM 私钥、高熵密码），默认直接跳过不入库。
 - **数据目录与首启导入**：默认按 `ECOPASTE_HOME` → `PERSONALOS_CLIPBOARD_DATA_ROOT\ecopaste` → PCConfig 机器登记的 `clipboard_history_data_root\ecopaste` → `%LOCALAPPDATA%\PersonalOS\ClipboardHistory\ecopaste` 解析，发布构建落在 `prod\` 子目录（如 `E:\Data\TimeAudit\ClipboardHistory\ecopaste\prod\`）。首次检测到有效个人资料解锁期时，以只读方式（`mode=ro`）一次性从同级 `clipboard_history.sqlite3` 导入最近最多 60 条记录（置顶文本/图片优先，写入 `.timeaudit-seed-v1.done` 标记后不再重复）。
-- **个人资料锁闸门**：原生直接校验共享 v9 状态、系统开机时间、墙上时钟与 `QueryPerformanceCounter` 单调时钟。锁定、过期、状态缺失或异常时立即清屏并隐藏设置/备份/清理/筛选等敏感入口，只保留“解锁个人资料”按钮触发四选一验证。
-- **交互与跨端传输**：默认单击或回车直接复制并等待物理修饰键松开后粘贴回原窗口（若 Alt/Win 超时仍按下则安全取消粘贴）。底栏与右键菜单提供「发给笔记本」「发给手机」「取手机新图」，点击时按标准输入输出 JSON 调用项目虚拟环境的 `clipboard_history.quick_transfer`（上限 120 秒，内容不进命令行参数），前后均复核解锁期。
+- **个人资料锁闸门**：原生直接校验共享 v9 状态、系统开机时间、墙上时钟与 `QueryPerformanceCounter` 单调时钟。锁定、过期、状态缺失或异常时立即清屏并禁用搜索、设置、备份、清理、筛选、建组和跨端传输等敏感入口，只保留“解锁个人资料”按钮触发四选一验证。
+- **交互、中文输入法与跨端传输**：默认单击或回车直接复制并等待物理修饰键松开后粘贴回原窗口（若 Alt/Win 超时仍按下则安全取消粘贴）。搜索框、分组名与备注输入框在中文输入法组词期间自动让出 `Esc`、`Enter`、`Backspace`、`Delete`、`↑`/`↓` 和 `PageUp`/`PageDown`，取消或选词不会误关面板、误删条目或提前粘贴。底栏与右键菜单提供「发给笔记本」「发给手机」「取手机新图」三项动作，点击时按标准输入输出 JSON 调用项目虚拟环境的 `clipboard_history.quick_transfer`（上限 120 秒，内容不进命令行参数），前后均复核解锁期。
 - **部署与编译**：在项目根目录运行 `pwsh -NoProfile -File .\clipboard_history\Install-QuickClipboard.ps1`（使用 `CGO_ENABLED=0` 与发布 `ldflags` 编译输出至 `E:\Tools\TimeAuditQuickClipboard\QuickClipboard.exe`，并禁用上游自动更新检查以防被覆盖）。安装脚本只编译，不启动、停止或重载进程；更新前须先退出旧版 `QuickClipboard.exe`。
 
 ## 验证

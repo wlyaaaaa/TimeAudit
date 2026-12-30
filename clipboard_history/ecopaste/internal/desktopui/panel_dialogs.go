@@ -112,12 +112,14 @@ func panelDialogs(cx *core.Scope, state *panelState) core.Node {
 		TestID:          "note-editor",
 		Children: []core.Node{
 			ui.Input{
-				Value:     func() string { return state.noteText.Get() },
-				OnChange:  func(value string) { state.noteText.Set(value) },
-				Multiline: true,
-				AutoFocus: true,
-				TestID:    "note-editor-input",
-				Style:     core.Style{Height: core.Pt(132), MinHeight: core.Pt(132)},
+				Value:               func() string { return state.noteText.Get() },
+				OnChange:            func(value string) { state.noteText.Set(value) },
+				OnCompositionChange: func(e core.Composition) { state.setIMEComposing(e.Composing) },
+				OnBlur:              func() { state.setIMEComposing(false) },
+				Multiline:           true,
+				AutoFocus:           true,
+				TestID:              "note-editor-input",
+				Style:               core.Style{Height: core.Pt(132), MinHeight: core.Pt(132)},
 			},
 		},
 		Footer: []core.Node{

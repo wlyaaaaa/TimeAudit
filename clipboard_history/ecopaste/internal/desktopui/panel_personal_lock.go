@@ -47,6 +47,7 @@ func (s *historyState) syncPersonalLock() bool {
 		s.locked.Set(false)
 		s.reload()
 		s.reloadGroups()
+		s.returnFocus()
 	}
 	return false
 }

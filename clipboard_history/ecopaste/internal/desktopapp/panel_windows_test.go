@@ -10,6 +10,7 @@ import (
 	"github.com/ayangweb/EcoPaste/internal/settings"
 	"github.com/ayangweb/EcoPaste/internal/storage"
 	"github.com/nsgo-dev/nsgo/core"
+	"github.com/nsgo-dev/nsgo/nsgotest"
 )
 
 func TestPanelFramesUseFixedWindowSizes(t *testing.T) {
@@ -110,4 +111,32 @@ func TestWindowsPanelFocusHostTracksGlobalShortcuts(t *testing.T) {
 	if len(host.hotKeys) != 0 {
 		t.Fatalf("host hotkeys after disabling = %+v, want empty", host.hotKeys)
 	}
+}
+
+func TestApplyThemeDefaultsToLightUnderDarkSystem(t *testing.T) {
+	darkOS := core.Environment{OS: core.OSWindows, Idiom: core.IdiomDesktop, Lifecycle: core.LifecycleActive, Dark: true}
+	var root *core.Scope
+	app := nsgotest.Start(t, func(cx *core.Scope) core.Node {
+		root = cx
+		return core.View{}
+	}, nsgotest.Environment(darkOS))
+
+	check := func(theme string, wantDark bool) {
+		t.Helper()
+		var got bool
+		app.Post(func() {
+			applyTheme(root, theme)
+			got = root.Dark()
+		})
+		app.Settle()
+		if got != wantDark {
+			t.Fatalf("applyTheme(%q) under dark OS: Dark() = %v, want %v", theme, got, wantDark)
+		}
+	}
+
+	check("", false)
+	check("light", false)
+	check("dark", true)
+	check("auto", true)
+	check("light", false)
 }

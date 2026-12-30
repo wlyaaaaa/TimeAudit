@@ -305,7 +305,9 @@ func panelGroupPrompt(cx *core.Scope, state *panelState) core.Node {
 					state.setGroupPromptOpen(false)
 				},
 				OnCancel: func() {
-					state.setGroupPromptOpen(false)
+					if !state.isIMEComposing() {
+						state.setGroupPromptOpen(false)
+					}
 				},
 				StyleFunc: promptStyle,
 				Children: []core.Node{
@@ -321,12 +323,18 @@ func panelGroupPrompt(cx *core.Scope, state *panelState) core.Node {
 						StyleFunc: func() core.Style { return core.Style{Color: colors.Text()} },
 					},
 					ui.Input{
-						Value:       state.groupPromptName.Get,
-						OnChange:    func(value string) { state.groupPromptName.Set(value) },
-						Placeholder: i18n.T(i18n.GroupNamePlaceholder),
-						TestID:      "group-name-input",
-						AutoFocus:   true,
-						OnSubmit:    func(string) { state.submitGroupPrompt() },
+						Value:               state.groupPromptName.Get,
+						OnChange:            func(value string) { state.groupPromptName.Set(value) },
+						Placeholder:         i18n.T(i18n.GroupNamePlaceholder),
+						TestID:              "group-name-input",
+						AutoFocus:           true,
+						OnCompositionChange: func(e core.Composition) { state.setIMEComposing(e.Composing) },
+						OnBlur:              func() { state.setIMEComposing(false) },
+						OnSubmit: func(string) {
+							if !state.isIMEComposing() {
+								state.submitGroupPrompt()
+							}
+						},
 						Style: core.Style{
 							Height:       core.Pt(32),
 							Padding:      core.Edges{Left: 10, Right: 10},

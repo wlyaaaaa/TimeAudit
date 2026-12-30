@@ -118,11 +118,14 @@ func panelHeader(cx *core.Scope, state *panelState) core.Node {
 		Style: core.Style{FlexGrow: 1, MinWidth: core.Pt(0), Height: core.Pt(26), Margin: core.Edges{Right: 8}},
 		Children: []core.Node{
 			ui.Input{
-				Value:       func() string { return state.query.Get() },
-				OnChange:    searchChange(state),
-				Placeholder: i18n.T(i18n.PanelSearchPlaceholder),
-				TestID:      "history-search",
-				AutoFocus:   true,
+				Value:               func() string { return state.query.Get() },
+				OnChange:            searchChange(state),
+				Disabled:            state.isLocked,
+				Placeholder:         i18n.T(i18n.PanelSearchPlaceholder),
+				TestID:              "history-search",
+				AutoFocus:           true,
+				OnCompositionChange: func(e core.Composition) { state.setIMEComposing(e.Composing) },
+				OnBlur:              func() { state.setIMEComposing(false) },
 				// Submitting keeps the field focused like the macOS search
 				// field, so Return with paste disabled or customized leaves the
 				// query ready to keep editing instead of dropping focus.

@@ -79,9 +79,9 @@ func TestPanelPersonalLockClearsAndUnlocksCleanly(t *testing.T) {
 		t.Fatal("locked panel rendered private clipboard content")
 	}
 
-	// Toolbar actions and new-group button are disabled (NSGo rejects input),
+	// Toolbar actions, search input, and new-group button are disabled (NSGo rejects input),
 	// and clicking the filter menu trigger must not open the filter popup while locked.
-	for _, id := range []string{"history-clear", "history-open-settings", "group-add"} {
+	for _, id := range []string{"history-search", "history-clear", "history-open-settings", "group-add"} {
 		view := app.WaitFor("id:"+id, 2*time.Second)
 		if !view.Props.Disabled {
 			t.Fatalf("%s Props.Disabled = false while locked, want true", id)
@@ -297,6 +297,90 @@ func TestPanelFooterTransferButtonsFitAndTriggerActions(t *testing.T) {
 	app.Press("id:transfer-fetch-phone")
 	app.WaitFor("text:已取得手机最新图片", 2*time.Second)
 	app.WaitFor("id:history-list >> text:手机新图", 2*time.Second)
+
+	// Non-success receipts (e.g. phone disconnected / timeout) show as warning alerts.
+	transfer.mu.Lock()
+	transfer.result = TransferResult{Message: "手机未连接"}
+	transfer.mu.Unlock()
+	app.Press("id:transfer-send-phone")
+	warnToast := app.WaitFor("text:手机未连接", 2*time.Second)
+	if warnToast.Text != "手机未连接" {
+		t.Fatalf("warning toast text = %q", warnToast.Text)
+	}
+	if !isTransferWarningMessage("传输超时，结果未确认") || isTransferWarningMessage("已同步到笔记本通道") {
+		t.Fatal("transfer warning classification mismatch")
+	}
+}
+
+func TestPanelChineseIMECompositionYieldsEscEnterBackspaceAndArrows(t *testing.T) {
+	history := &fakeHistory{
+		items: []presentation.HistoryItem{
+			{ID: "one", Kind: "text", Title: "第一条记录", CanDelete: true, DeleteConfirm: true},
+			{ID: "two", Kind: "text", Title: "第二条记录", CanDelete: true, DeleteConfirm: true},
+		},
+	}
+	hidden := 0
+	app := startPanel(t, Model{History: history, OnHide: func() { hidden++ }})
+	app.WaitFor("text:第一条记录", 2*time.Second)
+	waitForSearchFocus(t, app, "panel open")
+
+	// Start Chinese IME composition in an empty search field.
+	app.Compose("id:history-search", "nihao")
+
+	// Escape must NOT hide the panel while IME is composing.
+	app.Key("escape")
+	app.Settle()
+	if hidden != 0 {
+		t.Fatalf("escape hid panel %d times while IME was composing, want 0", hidden)
+	}
+
+	// Backspace and Delete must NOT open the delete confirmation dialog while composing.
+	app.Key("backspace")
+	app.Key("delete")
+	app.Settle()
+	if app.Exists("id:delete-confirm") {
+		t.Fatal("backspace/delete opened delete confirmation while IME was composing")
+	}
+
+	// Down / PageDown must NOT move selection away from the first item while composing.
+	app.Key("down")
+	app.Key("pagedown")
+	app.Settle()
+	history.mu.Lock()
+	previewed := history.previewedID
+	history.mu.Unlock()
+	if previewed != "one" {
+		t.Fatalf("selection moved to %q while IME was composing, want one", previewed)
+	}
+
+	// Enter must NOT paste while IME is composing.
+	app.Key("enter")
+	app.Settle()
+	history.mu.Lock()
+	pastedWhileComposing := history.pasteCalls
+	history.mu.Unlock()
+	if pastedWhileComposing != 0 {
+		t.Fatalf("enter pasted %d times while IME was composing, want 0", pastedWhileComposing)
+	}
+
+	// End composition: panel shortcuts immediately resume normal behavior.
+	app.Compose("id:history-search", "")
+	app.Key("down")
+	app.WaitUntil(2*time.Second, func() bool {
+		history.mu.Lock()
+		defer history.mu.Unlock()
+		return history.previewedID == "two"
+	})
+	app.Key("backspace")
+	app.WaitFor("id:delete-confirm", 2*time.Second)
+	app.Press("id:delete-cancel")
+	app.WaitForGone("id:delete-confirm", 2*time.Second)
+
+	app.Key("escape")
+	app.WaitUntil(2*time.Second, func() bool { return hidden == 1 })
+	if hidden != 1 {
+		t.Fatalf("escape after IME composition hid panel %d times, want 1", hidden)
+	}
 }
 
 func ptrBounds(b core.Bounds) *core.Bounds { return &b }

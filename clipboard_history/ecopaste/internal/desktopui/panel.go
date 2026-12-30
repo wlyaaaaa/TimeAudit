@@ -47,6 +47,7 @@ type panelState struct {
 	pinned           *core.Signal[bool]
 	unlocking        *core.Signal[bool]
 	transferBusy     *core.Signal[bool]
+	imeComposing     *core.Signal[bool]
 	searchRef        *core.Ref
 	rootRef          *core.Ref
 	listAreaRef      *core.Ref
@@ -66,6 +67,7 @@ type panelState struct {
 	shortcuts          *core.Signal[presentation.PanelShortcuts]
 	hoveredID          *core.Signal[string]
 	keyScope           *core.Scope
+	imeKeyRemovers     []func()
 	shortcutRemovers   []func()
 	searchDeleteScope  *core.Scope
 	searchDelete       []func()
@@ -104,6 +106,7 @@ func newPanelState(cx *core.Scope, model Model) *panelState {
 		pinned:            pinned,
 		unlocking:         core.NewSignal(cx, false),
 		transferBusy:      core.NewSignal(cx, false),
+		imeComposing:      core.NewSignal(cx, false),
 		searchRef:         new(core.Ref),
 		rootRef:           new(core.Ref),
 		listAreaRef:       new(core.Ref),
@@ -122,6 +125,7 @@ func newPanelState(cx *core.Scope, model Model) *panelState {
 	history.queryChanged = state.syncSearchDeleteShortcuts
 	history.refreshDisplay = state.refreshDisplay
 	history.clearOverlays = func() {
+		state.setIMEComposing(false)
 		state.filterMenuOpen.Set(false)
 		state.shortcutHelpOpen.Set(false)
 	}
@@ -153,7 +157,7 @@ func (s *panelState) deleteSelectedItem() {
 // focused overlay unmounts, matching the macOS panel returning first responder
 // to its search field. Hidden panels never take focus from the foreground app.
 func (s *panelState) restoreSearchFocus() {
-	if s.scope == nil || !s.engaged() || s.searchRef == nil {
+	if s.scope == nil || s.isLocked() || !s.engaged() || s.searchRef == nil {
 		return
 	}
 	s.searchRef.Focus()
@@ -321,6 +325,7 @@ func (s *panelState) togglePreview() {
 // closeTransient dismisses overlays and dialogs when the panel hides so the
 // next open starts with the same clean surface as the macOS panel.
 func (s *panelState) closeTransient() {
+	s.setIMEComposing(false)
 	s.cancelPendingClick()
 	s.cancelRequests()
 	s.hoveredID.Set("")
@@ -496,7 +501,7 @@ func panelMainRoot(cx *core.Scope, state *panelState, model Model) core.Node {
 				return
 			}
 			focused = true
-			if state.searchRef != nil {
+			if state.searchRef != nil && !state.isLocked() {
 				state.searchRef.Focus()
 			}
 			return

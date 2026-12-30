@@ -47,7 +47,7 @@ func (s *panelState) syncSearchDeleteShortcuts() {
 	s.clearSearchDeleteShortcuts()
 	s.searchDeleteScope = scope
 	shortcuts := s.shortcuts.Get()
-	if !shortcuts.DeleteEnabled {
+	if !shortcuts.DeleteEnabled || s.isIMEComposing() {
 		return
 	}
 	empty := s.query.Get() == ""

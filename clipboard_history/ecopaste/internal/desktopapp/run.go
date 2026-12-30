@@ -480,12 +480,12 @@ func handleOpenFiles(paths []string, showSettings func(), request func(string)) 
 
 func applyTheme(cx *core.Scope, theme string) {
 	switch theme {
-	case "light":
-		cx.SetAppearance(core.AppearanceLight)
 	case "dark":
 		cx.SetAppearance(core.AppearanceDark)
-	default:
+	case "auto":
 		cx.SetAppearance(core.AppearanceSystem)
+	default:
+		cx.SetAppearance(core.AppearanceLight)
 	}
 }
 

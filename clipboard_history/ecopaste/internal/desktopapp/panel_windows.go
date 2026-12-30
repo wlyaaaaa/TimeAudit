@@ -207,7 +207,7 @@ func panelNativeHandle(panel *desktop.Window) uintptr {
 func (h *windowsPanelFocusHost) beforeReveal(panel *desktop.Window) {
 	hwnd := panelNativeHandle(panel)
 	foreground := nativewindows.ForegroundWindow()
-	if foreground == 0 || foreground == hwnd {
+	if foreground == hwnd {
 		return
 	}
 	h.mu.Lock()

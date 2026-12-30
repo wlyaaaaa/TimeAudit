@@ -75,13 +75,26 @@ func (s *panelState) runTransfer(target, itemID string) {
 			if msg == "" {
 				msg = "操作已完成"
 			}
-			s.notices.success(transferNoticeID, msg)
+			if result.ItemID == "" && isTransferWarningMessage(msg) {
+				s.notices.notify(transferNoticeID, noticeWarning, msg, "")
+			} else {
+				s.notices.success(transferNoticeID, msg)
+			}
 			if result.ItemID != "" {
 				s.pendingSelectID = result.ItemID
 				s.reload()
 			}
 		})
 	}()
+}
+
+func isTransferWarningMessage(msg string) bool {
+	for _, token := range []string{"未连接", "超时", "失败", "不支持", "没有找到", "为空", "未确认"} {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
 }
 
 type footerActionSpec struct {
