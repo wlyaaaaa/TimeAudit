@@ -46,6 +46,8 @@
 | `system_commit_size_gb` | 系统提交（承诺给程序的）内存量 | GB |
 | `system_hard_page_faults` | 每秒需要从存储读取页面的硬缺页次数，不能单独判定内存不足 | 次/秒 |
 | `disk_max_latency_ms` | 磁盘最大响应延迟 | 毫秒（ms）|
+| `disk_read_mb_s` | 整机物理磁盘实际读取速率（基于 Windows `IOCTL_DISK_PERFORMANCE`，不含内存页缓存命中与管道 IPC）| MB/秒（MiB/s）|
+| `disk_write_mb_s` | 整机物理磁盘实际写入速率（基于 Windows `IOCTL_DISK_PERFORMANCE`，不含内存页缓存命中与管道 IPC）| MB/秒（MiB/s）|
 | `network_ping_ms` | 网络往返延迟（Ping）| 毫秒（ms）|
 | `is_packet_loss` | 是否丢包 | `1`=丢包 / `0`=正常 |
 | `network_jitter` | 网络抖动（延迟波动）| 毫秒（ms）|

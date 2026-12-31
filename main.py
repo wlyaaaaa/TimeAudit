@@ -488,6 +488,8 @@ async def ensure_fps_capture_schema(pool):
         "disk_busy_pct": "real",
         "disk_temperature_c": "real",
         "pagefile_usage_pct": "real",
+        "disk_read_mb_s": "real",
+        "disk_write_mb_s": "real",
     }
     async with pool.acquire() as conn:
         needs_migration = await conn.fetchval("""
@@ -925,6 +927,9 @@ async def _run_collector():
             print(f"[采样恢复] 前台会话截断失败: {resume_err}")
         try:
             hardware_worker.last_ctx_switches = None
+            reset_disk_io = getattr(hardware_worker, "reset_disk_io_baseline", None)
+            if callable(reset_disk_io):
+                reset_disk_io()
         except Exception as resume_err:
             print(f"[采样恢复] 硬件速率基线重置失败: {resume_err}")
         # 跨周/月要立即复查分区，保留原有汇总到期时间和失败重试。

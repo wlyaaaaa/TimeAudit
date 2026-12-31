@@ -450,6 +450,8 @@ class FpsCaptureContractTest(unittest.TestCase):
         helper_source = ast.unparse(helper)
         self.assertIn("fps_capture_status", helper_source)
         self.assertIn("fps_capture_detail", helper_source)
+        self.assertIn("disk_read_mb_s", helper_source)
+        self.assertIn("disk_write_mb_s", helper_source)
         self.assertEqual(1, sum(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
@@ -458,6 +460,8 @@ class FpsCaptureContractTest(unittest.TestCase):
         ))
         self.assertIn("fps_capture_status", schema)
         self.assertIn("fps_capture_detail", schema)
+        self.assertIn("disk_read_mb_s", schema)
+        self.assertIn("disk_write_mb_s", schema)
 
     def test_insert_carries_status_and_detail_as_two_new_parameters(self):
         worker = hardware_worker.HardwareTelemetryWorker.__new__(
@@ -480,6 +484,7 @@ class FpsCaptureContractTest(unittest.TestCase):
             "system_ram_usage_pct": 1.0, "system_commit_size_gb": 1.0,
             "system_hard_page_faults": 0, "disk_max_latency_ms": 0.0,
             "disk_busy_pct": 0.0, "disk_temperature_c": 49.0, "pagefile_usage_pct": 4.5,
+            "disk_read_mb_s": 128.5, "disk_write_mb_s": 24.25,
             "network_ping_ms": None, "is_packet_loss": False,
             "network_jitter": 0.0, "cpu_ccd0_usage": 0.0,
             "cpu_ccd1_usage": 0.0,
@@ -490,11 +495,124 @@ class FpsCaptureContractTest(unittest.TestCase):
         self.assertEqual(1, len(conn.calls))
         call = conn.calls[0]
         self.assertIn("fps_capture_status, fps_capture_detail", call[0])
-        self.assertIn("$33", call[0])
-        self.assertEqual(40, len(call))  # SQL plus 39 fact values, including provenance.
+        self.assertIn("disk_read_mb_s, disk_write_mb_s", call[0])
+        self.assertIn("$41", call[0])
+        self.assertEqual(42, len(call))  # SQL plus 41 fact values, including provenance and disk IO.
         self.assertEqual("waiting_frames", call[7])
         self.assertEqual("no_fresh_foreground_frame", call[8])
-        self.assertEqual((0.0, 49.0, 4.5), call[-3:])
+        self.assertEqual((0.0, 49.0, 4.5, 128.5, 24.25), call[-5:])
+
+        legacy_data = {k: v for k, v in data.items() if k not in ("disk_read_mb_s", "disk_write_mb_s")}
+        asyncio.run(worker.write_to_db(_Pool(conn), legacy_data, datetime.datetime.now(datetime.timezone.utc)))
+        self.assertEqual((None, None), conn.calls[1][-2:])
+
+    def test_physical_disk_io_delta_guards_and_error_isolation(self):
+        worker = hardware_worker.HardwareTelemetryWorker.__new__(
+            hardware_worker.HardwareTelemetryWorker
+        )
+        mib = 1048576
+
+        # 1. First sample establishes baseline and returns (None, None).
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=10 * mib, write_bytes=5 * mib),
+        ) as mock_io:
+            self.assertEqual((None, None), worker._sample_physical_disk_io(100.0))
+            mock_io.assert_called_once_with(perdisk=False, nowrap=False)
+
+        # 2. Normal delta calculation (including exact zero transfer).
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=30 * mib, write_bytes=10 * mib),
+        ):
+            r, w = worker._sample_physical_disk_io(102.0)
+            self.assertAlmostEqual(10.0, r)
+            self.assertAlmostEqual(2.5, w)
+
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=30 * mib, write_bytes=10 * mib),
+        ):
+            self.assertEqual((0.0, 0.0), worker._sample_physical_disk_io(103.0))
+
+        # 3. Counter wrap / hot-unplug decrease produces (None, None) and re-anchors cleanly.
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=4 * mib, write_bytes=12 * mib),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(104.0))
+
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=6 * mib, write_bytes=13 * mib),
+        ):
+            r, w = worker._sample_physical_disk_io(105.0)
+            self.assertAlmostEqual(2.0, r)
+            self.assertAlmostEqual(1.0, w)
+
+        # Write-side drop alone is also rejected cleanly.
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=8 * mib, write_bytes=1 * mib),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(106.0))
+
+        # 4. dt anomalies (<= 0, > 30, NaN) return (None, None) without spikes; dt == 30 is allowed.
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=18 * mib, write_bytes=4 * mib),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(106.0))
+            self.assertEqual((None, None), worker._sample_physical_disk_io(105.5))
+            self.assertEqual((None, None), worker._sample_physical_disk_io(float("nan")))
+            self.assertEqual((None, None), worker._sample_physical_disk_io(105.5))
+            self.assertEqual((None, None), worker._sample_physical_disk_io(136.0))
+
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=48 * mib, write_bytes=19 * mib),
+        ):
+            r, w = worker._sample_physical_disk_io(166.0)
+            self.assertAlmostEqual(1.0, r)
+            self.assertAlmostEqual(0.5, w)
+
+        # 5. Exception / None / negative raw counter fallback resets baseline cleanly.
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            side_effect=OSError("diskperf unavailable"),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(167.0))
+        self.assertIsNone(worker._disk_io_prev)
+
+        with patch.object(hardware_worker.psutil, "disk_io_counters", return_value=None):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(168.0))
+
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=-1, write_bytes=0),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(169.0))
+
+        # Recovery after failure starts with a fresh baseline, then emits clean delta.
+        with patch.object(
+            hardware_worker.psutil,
+            "disk_io_counters",
+            return_value=SimpleNamespace(read_bytes=100 * mib, write_bytes=50 * mib),
+        ):
+            self.assertEqual((None, None), worker._sample_physical_disk_io(170.0))
+
+        worker.reset_disk_io_baseline()
+        self.assertIsNone(worker._disk_io_prev)
 
     def test_storage_temperature_uses_actual_disk_sensor_and_its_main_reading(self):
         read = hardware_worker.HardwareTelemetryWorker.disk_temperature

@@ -262,6 +262,7 @@ class HardwareTelemetryWorker:
     _next_window_cleanup = 0.0
     PRESENTMON_STARTING_GRACE_SEC = 10.0
     PRESENTMON_SESSION_CLEANUP_TIMEOUT_SEC = 3.0
+    DISK_IO_MAX_DT_SECONDS = 30.0
     RTSS_SHARED_MEMORY_NAME = "RTSSSharedMemoryV2"
     RTSS_SHARED_MEMORY_SIGNATURE = 0x52545353
     RTSS_SHARED_MEMORY_MIN_VERSION = 0x00020005
@@ -305,6 +306,7 @@ class HardwareTelemetryWorker:
         self.active_foreground_app = ""
         self.active_foreground_pid = None
         self.last_ts = time.monotonic()
+        self._disk_io_prev = None
         
         self.network_metrics = {"ping_ms": None, "packet_loss": False, "jitter": 0.0}
         
@@ -2020,6 +2022,61 @@ class HardwareTelemetryWorker:
             pass
         return 0.0
 
+    def reset_disk_io_baseline(self):
+        """Clear previous physical disk counter state (e.g., on sleep/resume)."""
+        self._disk_io_prev = None
+
+    def _sample_physical_disk_io(self, now_monotonic=None):
+        """Sample host-wide physical disk read/write rates in MiB/s.
+
+        Uses Windows IOCTL_DISK_PERFORMANCE counters via psutil across all
+        physical disks (excludes file-system page-cache hits and pipe IPC).
+        Returns (None, None) on the first sample, counter wrap/drop, invalid
+        dt (<= 0 or > 30s), or any read failure; never emits negatives/spikes.
+        """
+        try:
+            counters = psutil.disk_io_counters(perdisk=False, nowrap=False)
+            now = time.perf_counter() if now_monotonic is None else float(now_monotonic)
+        except Exception:
+            self._disk_io_prev = None
+            return None, None
+
+        if counters is None or not math.isfinite(now):
+            self._disk_io_prev = None
+            return None, None
+
+        try:
+            read_bytes = int(counters.read_bytes)
+            write_bytes = int(counters.write_bytes)
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            self._disk_io_prev = None
+            return None, None
+
+        if read_bytes < 0 or write_bytes < 0:
+            self._disk_io_prev = None
+            return None, None
+
+        prev = getattr(self, "_disk_io_prev", None)
+        self._disk_io_prev = (now, read_bytes, write_bytes)
+        if prev is None:
+            return None, None
+
+        prev_ts, prev_read, prev_write = prev
+        dt = now - prev_ts
+        if not math.isfinite(dt) or dt <= 0.0 or dt > self.DISK_IO_MAX_DT_SECONDS:
+            return None, None
+
+        delta_read = read_bytes - prev_read
+        delta_write = write_bytes - prev_write
+        if delta_read < 0 or delta_write < 0:
+            return None, None
+
+        read_mb_s = delta_read / dt / 1048576.0
+        write_mb_s = delta_write / dt / 1048576.0
+        if not (math.isfinite(read_mb_s) and math.isfinite(write_mb_s)):
+            return None, None
+        return read_mb_s, write_mb_s
+
     def _game_frame_histogram(self, source, rtss_fps, is_presentmon, quality=None, game=False):
         def reject(reason):
             if quality is not None:
@@ -2232,6 +2289,11 @@ class HardwareTelemetryWorker:
         
         ram_pct = psutil.virtual_memory().percent
         commit_gb = self._get_commit_charge_gb()
+        disk_read_mb_s = disk_write_mb_s = None
+        try:
+            disk_read_mb_s, disk_write_mb_s = self._sample_physical_disk_io()
+        except Exception:
+            disk_read_mb_s = disk_write_mb_s = None
 
         system_dpc_latency = self.dpc_checker.get_latency_us()
 
@@ -2360,6 +2422,8 @@ class HardwareTelemetryWorker:
             "disk_max_latency_ms": disk_max_latency_ms,
             "disk_busy_pct": disk_busy_pct,
             "disk_temperature_c": disk_temperature if lhm_fresh else None,
+            "disk_read_mb_s": disk_read_mb_s,
+            "disk_write_mb_s": disk_write_mb_s,
             "pagefile_usage_pct": pagefile_usage_pct,
             "measurement_quality": measurement_quality,
             "network_ping_ms": net_metrics["ping_ms"],
@@ -2398,8 +2462,9 @@ class HardwareTelemetryWorker:
              system_ram_usage_pct, system_commit_size_gb, system_hard_page_faults, disk_max_latency_ms,
              network_ping_ms, is_packet_loss, network_jitter, cpu_ccd0_usage, cpu_ccd1_usage,
              measurement_quality, collector_instance_id, collector_sample_seq,
-             disk_busy_pct, disk_temperature_c, pagefile_usage_pct)
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39)
+             disk_busy_pct, disk_temperature_c, pagefile_usage_pct,
+             disk_read_mb_s, disk_write_mb_s)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41)
             ON CONFLICT ("timestamp") DO NOTHING;
         """
         head = self._hardware_args(timestamp, data)
@@ -2437,7 +2502,8 @@ class HardwareTelemetryWorker:
             1 if data["is_packet_loss"] else 0, data["network_jitter"], ccd0_load, ccd1_load,
             json.dumps(data.get("measurement_quality", {}), allow_nan=False),
             data["collector_instance_id"], data["collector_sample_seq"],
-            data.get("disk_busy_pct"), data.get("disk_temperature_c"), data.get("pagefile_usage_pct")
+            data.get("disk_busy_pct"), data.get("disk_temperature_c"), data.get("pagefile_usage_pct"),
+            data.get("disk_read_mb_s"), data.get("disk_write_mb_s")
         )
 
     def terminate(self):

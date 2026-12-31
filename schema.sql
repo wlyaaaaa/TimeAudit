@@ -204,6 +204,9 @@ CREATE TABLE IF NOT EXISTS public.fact_system_hardware (
     disk_max_latency_ms     real,
     disk_busy_pct           real,
     disk_temperature_c      real,
+    -- 整机物理磁盘硬件级读写速率（MB/s，基于 IOCTL_DISK_PERFORMANCE 差分，不含内存页缓存命中与管道 IPC）。
+    disk_read_mb_s          real,
+    disk_write_mb_s         real,
     pagefile_usage_pct      real,
     network_ping_ms         integer,
     is_packet_loss          smallint,
