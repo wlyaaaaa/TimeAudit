@@ -91,6 +91,32 @@ class SmoothHistoryTest(unittest.TestCase):
         for end in (0, 4):
             sql += games.CURRENT_SQL.replace(games.FRAME_RATE_SQL, "NULL").replace(
                 ":'after_utc'", "to_timestamp(-10)").replace(":'until_utc'", f"to_timestamp({end})")
+        hang_cte = reader.SQL[reader.SQL.index("), away AS ("):reader.SQL.index("\nSELECT jsonb_build_object(")]
+        hang_away = json.dumps([dict(s="2026-12-31T10:00:00Z", e="2026-12-31T10:00:04Z"),
+                                dict(s="2026-12-31T10:00:10Z", e="2026-12-31T10:00:12Z"),
+                                dict(s="2026-12-31T10:00:18Z", e="2026-12-31T10:00:21Z")])
+        hang_sql = """
+        CREATE TABLE fact_process_activity(timestamp timestamptz, is_not_responding int);
+        CREATE TABLE fact_window_hang_probe(slot_at timestamptz PRIMARY KEY, sample_at timestamptz NOT NULL,
+            finished_at timestamptz NOT NULL, reason text);
+        INSERT INTO fact_window_hang_probe VALUES
+          ('2026-12-31T10:00:00Z','2026-12-31T10:00:00.7Z','2026-12-31T10:00:00.8Z',NULL),
+          ('2026-12-31T10:00:03Z','2026-12-31T10:00:03.7Z','2026-12-31T10:00:03.8Z',NULL),
+          ('2026-12-31T10:00:09Z','2026-12-31T10:00:10.7Z','2026-12-31T10:00:10.8Z',NULL),
+          ('2026-12-31T10:00:12Z','2026-12-31T10:00:12.7Z','2026-12-31T10:00:12.8Z','window_scan_failed'),
+          ('2026-12-31T10:00:18Z','2026-12-31T10:00:18.7Z','2026-12-31T10:00:18.8Z',NULL);
+        """
+        hang_query = ("""
+        WITH b AS (SELECT '2026-12-30T10:00:21Z'::timestamptz AS s, '2026-12-31T10:00:21Z'::timestamptz AS e),
+        windows AS (SELECT '2026-12-31T10:00:00Z'::timestamptz AS s, '2026-12-31T10:00:21Z'::timestamptz AS e"""
+                      + hang_cte.replace("{away}", hang_away).replace(
+                          "w.s=w.upper_bound-interval '24 hours'", "true")
+                      + "\nSELECT jsonb_build_object('at', at, 'complete', complete, 'gaps', gaps) FROM sampled;")
+        sql += hang_sql
+        sql += hang_query.replace(":ta_hang_probe_source",
+                                  "SELECT slot_at,sample_at,finished_at,reason FROM fact_window_hang_probe")
+        sql += hang_query.replace(":ta_hang_probe_source", reader.NO_HANG_PROBES).replace(
+            "'probe_not_committed'", "'probe_read_failed'")
         run = subprocess.run(["docker","run","--rm","--pull=never","--network=none","--user=postgres","-i",
                               "postgres:15-alpine","sh","-ec", """
             d=$(mktemp -d)
@@ -99,11 +125,19 @@ class SmoothHistoryTest(unittest.TestCase):
             psql -h /tmp -XAtq -v ON_ERROR_STOP=1
         """], input=sql, text=True, capture_output=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stderr)
-        bands, hits, initial, later = map(json.loads, run.stdout.splitlines())
+        bands, hits, initial, later, hang_ok, hang_fallback = map(json.loads, run.stdout.splitlines())
         self.assertTrue(initial["frame"]["startup"])
         self.assertFalse(later["frame"]["startup"])
         self.assertEqual(bands, [[7,55,False],[7,54,True],[8,2,False],[8,1,False]])
         self.assertEqual(hits, [9])
+        t0 = dt.datetime(2026, 12, 31, 10, 0, tzinfo=dt.timezone.utc).timestamp()
+        self.assertEqual(hang_ok["at"], "2026-12-31T10:00:10.8+00:00")
+        self.assertFalse(hang_ok["complete"])
+        self.assertEqual([(round(g["start"]-t0), round(g["end"]-t0), g["reason"]) for g in hang_ok["gaps"]],
+                         [(6, 9, "probe_not_committed"), (12, 15, "window_scan_failed"), (15, 18, "probe_not_committed")])
+        self.assertIsNone(hang_fallback["at"])
+        self.assertEqual([(round(g["start"]-t0), round(g["end"]-t0), g["reason"]) for g in hang_fallback["gaps"]],
+                         [(4, 10, "probe_read_failed"), (12, 18, "probe_read_failed")])
 
     def test_game_focus_survives_idle_but_not_lock_or_background(self):
         now = dt.datetime(2026, 12, 10, tzinfo=dt.timezone.utc)
