@@ -291,6 +291,42 @@ class SmoothHistoryTest(unittest.TestCase):
                          [("2026-11-27", 0, True, None), ("2026-11-28", 0, False, sample_at),
                           ("2026-11-29", None, False, None)])
 
+    def test_hang_samples_straddling_away_boundary_match_probe_slot(self):
+        # 2026-12-31 10:45:00Z .. 10:46:00Z
+        now = dt.datetime(2026, 12, 31, 10, 46, tzinfo=dt.timezone.utc)
+        base = now - dt.timedelta(seconds=60)
+        t = lambda s: (base + dt.timedelta(seconds=s)).timestamp()
+        # Away covers [0, 14) (straddling slot [12, 15) sampled at 12.7)
+        # and [22, 30) (straddling slot [21, 24) sampled at 22.7).
+        # Slot [18, 21) sampled at 18.7 precedes [22, 30) cleanly.
+        evidence = [
+            (base, base + dt.timedelta(seconds=14), None, "", "away", None),
+            (base + dt.timedelta(seconds=22), base + dt.timedelta(seconds=30), None, "", "away", None),
+        ]
+        hung = [
+            [t(6.7), 1, 100, "fully_away.exe"],
+            [t(12.7), 2, 200, "forward.exe"],
+            [t(15.7), 2, 200, "forward.exe"],
+            [t(18.7), 3, 300, "backward.exe"],
+            [t(22.7), 3, 300, "backward.exe"],
+            [t(40.7), 4, 400, "only_backward.exe"],
+        ]
+        evidence.append((base + dt.timedelta(seconds=40), base + dt.timedelta(seconds=50), None, "", "away", None))
+        row = dict(games=None, hung=hung, sampled=[[now.timestamp() - 86400, None, True, []]],
+                   bands=None, apps=None, last_frame=None, recorded=None)
+        with (patch.object(reader, "read_game_evidence", return_value=evidence),
+              patch.object(reader, "query", return_value=[row]),
+              patch.object(games, "read_archive_game_sessions", return_value=[])):
+            events = [e for e in reader.read_smooth_history(now)["stutters"]["events"] if e["kind"] == "hang"]
+        self.assertEqual(
+            [(e["process_name"], e["start"], e["end"], e["samples"]) for e in events],
+            [
+                ("forward.exe", t(14), t(18.7), 2),
+                ("backward.exe", t(18.7), t(22), 2),
+                ("only_backward.exe", t(39), t(40), 1),
+            ],
+        )
+
     def test_archive_populates_sessions_without_changing_recent_coverage(self):
         now = dt.datetime(2026, 11, 28, tzinfo=dt.timezone.utc)
         recent = [(now-dt.timedelta(days=1), now, None, "", "away", None)]

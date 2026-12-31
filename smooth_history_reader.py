@@ -333,7 +333,17 @@ SQL = GAME_HISTOGRAMS + """
   :ta_hang_probe_source
 ), sampled AS (
   SELECT w.s, w.s < w.e AND proof.complete AS complete, proof.gaps,
-         greatest(proof.at, (
+         greatest((
+    SELECT hit.finished_at
+    FROM (SELECT r, lower(r) AS lo FROM unnest(w.eligible) AS u(r) ORDER BY lo DESC OFFSET 0) span
+    CROSS JOIN LATERAL (
+      SELECT p.finished_at FROM hang_probes p
+      WHERE p.slot_at >= w.s - interval '{hang_step} seconds' AND p.slot_at < w.e
+        AND p.slot_at > span.lo - interval '{hang_step} seconds' AND p.slot_at < upper(span.r)
+        AND p.reason IS NULL AND p.finished_at >= w.s AND p.finished_at <= w.e AND p.sample_at < w.e
+      ORDER BY p.slot_at DESC LIMIT 1
+    ) hit ORDER BY span.lo DESC LIMIT 1
+  ), (
     SELECT hit.at
     FROM (SELECT r, lower(r) AS lo FROM unnest(w.eligible) AS u(r) ORDER BY lo DESC OFFSET 0) span
     CROSS JOIN LATERAL (
@@ -348,12 +358,11 @@ SQL = GAME_HISTOGRAMS + """
   FROM hang_windows w
   CROSS JOIN LATERAL (
     WITH probed AS MATERIALIZED (
-      SELECT p.reason, max(p.finished_at) FILTER (WHERE p.finished_at>=w.s) AS at,
+      SELECT p.reason,
              range_agg(tstzrange(p.slot_at,p.slot_at+interval '{hang_step} seconds')) * w.eligible AS spans
       FROM hang_probes p
       WHERE p.slot_at>=w.s-interval '{hang_step} seconds' AND p.slot_at<w.e
-        AND (p.reason IS NOT NULL OR (p.finished_at<=w.e AND p.sample_at<w.e
-            AND NOT w.excluded @> p.sample_at AND NOT w.excluded @> p.finished_at))
+        AND (p.reason IS NOT NULL OR (p.finished_at<=w.e AND p.sample_at<w.e))
       GROUP BY p.reason
     ), gaps AS (
       SELECT p.reason,u.span FROM probed p CROSS JOIN LATERAL unnest(p.spans) AS u(span)
@@ -363,7 +372,7 @@ SQL = GAME_HISTOGRAMS + """
         w.eligible - coalesce((SELECT range_agg(spans) FROM probed), '{}'::tstzmultirange)
       ) AS u(span)
     )
-    SELECT (SELECT at FROM probed WHERE reason IS NULL) AS at, count(*)=0 AS complete,
+    SELECT count(*)=0 AS complete,
            coalesce(jsonb_agg(jsonb_build_object('start',extract(epoch FROM lower(span)),
              'end',extract(epoch FROM upper(span)),'reason',reason) ORDER BY span)
              FILTER (WHERE w.s=w.upper_bound-interval '24 hours'), '[]'::jsonb) AS gaps
@@ -1249,19 +1258,28 @@ def _read_smooth_history(until, timeout, parts, evidence_parts, pool):
     for at, key, pid, name in data["hung"] or []:
         i = bisect_right(starts, at) - 1
         if i >= 0 and at < away[i][1]:
-            active.pop((key,pid),None)
-            continue
-        end = min(at+HANG_STEP, until.timestamp(), away[i+1][0] if i+1 < len(away) else float("inf"))
-        prior = active.get((key,pid))
-        if (prior and 0 < at-prior["last_observed"] < HANG_STEP*1.5
-                and (i < 0 or away[i][1] <= prior["last_observed"])):
-            prior.update(end=end,last_observed=at,samples=prior["samples"]+1)
+            slot = (at // HANG_STEP) * HANG_STEP
+            slot_end = min(slot + HANG_STEP, until.timestamp())
+            j_lo = max(0, bisect_right(starts, slot) - 1)
+            j_hi = bisect_left(starts, slot_end)
+            slices = missing(away[j_lo:j_hi], slot, slot_end)
+            if not slices:
+                active.pop((key,pid),None)
+                continue
         else:
-            identity = blake2s(f"{at}/{key}/{pid}".encode(),digest_size=8).hexdigest()
-            prior = dict(id=f"hang:{identity}",kind="hang",start=at,end=end,process_name=name,
-                         last_observed=at,samples=1)
-            events.append(prior)
-        active[key,pid] = prior
+            slices = [(at, min(at+HANG_STEP, until.timestamp(), away[i+1][0] if i+1 < len(away) else float("inf")))]
+        for start, end in slices:
+            s_i = bisect_right(starts, start) - 1
+            prior = active.get((key,pid))
+            if (prior and 0 < at-prior["last_observed"] < HANG_STEP*1.5
+                    and (s_i < 0 or away[s_i][1] <= max(prior["last_observed"], prior["start"]))):
+                prior.update(end=max(prior["end"], end),last_observed=at,samples=prior["samples"]+1)
+            else:
+                identity = blake2s(f"{start}/{key}/{pid}".encode(),digest_size=8).hexdigest()
+                prior = dict(id=f"hang:{identity}",kind="hang",start=start,end=end,process_name=name,
+                             last_observed=at,samples=1)
+                events.append(prior)
+            active[key,pid] = prior
 
     known = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind in ("away","non_game"))
     unknown = merge((s.timestamp(),e.timestamp()) for s,e,_,_,kind,_ in evidence if kind == "unknown")
